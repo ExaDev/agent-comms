@@ -105,6 +105,7 @@ A test in an area the corpus covers that stays a TypeScript test is listed here 
 | `src/core/test/build-action.unit.test.ts` | `buildAction refuses parameters that fail validation > names an unknown action and where it is, instead of turning the call into whoami` | `identity` |
 | `src/core/test/build-action.unit.test.ts` | `buildAction refuses parameters that fail validation > names a parameter of the wrong type` | `identity` |
 | `src/test/mcp-tool-action-enum.unit.test.ts` | `the MCP tool's action enum > lists exactly the actions CommsTool handles` | `schema` |
+| `src/test/connection-code-bearer-hint.e2e.test.ts` | `what an agent is told about an unsigned connection code > the parameters the tool shows say that an unsigned code is refused and authenticates nothing` | `schema` |
 | `src/test/peer-link-error.integration.test.ts` | `WireMeshTransport dial failures > a refused dial is reported as a PeerLinkError carrying ECONNREFUSED` | `socket` |
 
 The reasons:
