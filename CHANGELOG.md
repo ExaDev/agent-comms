@@ -1,3 +1,9 @@
+## [10.0.17](https://github.com/ExaDev/agent-comms/compare/v10.0.16...v10.0.17) (2026-12-02)
+
+### Build
+
+* **deps:** bump cc-peer to 1.7.0 ([eb92f44](https://github.com/ExaDev/agent-comms/commit/eb92f44b70ce3d29cc05eaedb3047fcdef0a07bf))
+
 ## [10.0.16](https://github.com/ExaDev/agent-comms/compare/v10.0.15...v10.0.16) (2026-11-16)
 
 ### Build
