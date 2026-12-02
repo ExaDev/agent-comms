@@ -23,6 +23,7 @@ import {
   type CcPeerRef,
 } from "./bridge.js";
 import { wireDefaultCcPeerFront } from "./default-front.js";
+import { INFRASTRUCTURE_PEER_KIND } from "./front-runtime.js";
 
 const PID_FLAG_PREFIX = "--pid=";
 /** argv layout for `node cli.js bridge cc-peer <target-arg>`: index 0/1 are the node binary and script path, 2 is "bridge", 3 is the bridge id ("cc-peer") itself -- this bridge's own args start one past that. */
@@ -54,7 +55,10 @@ export async function run(): Promise<void> {
 
   const identitySlot: IdentitySlot = { harness: "cc-peer", cwd: process.cwd() };
   // cc-peer allows one peer per process, so this is the only one: the default front borrows it below rather than creating its own, and the front leaves this bridge's own target alone since the relay below already covers it.
-  const peer = await CcPeer.create({ name: BRIDGE_PEER_NAME });
+  const peer = await CcPeer.create({
+    name: BRIDGE_PEER_NAME,
+    kind: INFRASTRUCTURE_PEER_KIND,
+  });
   const { store, tool } = await createBridgeMesh(identitySlot);
   store.onError = createMeshErrorReporter();
   store.getCcPeerVersion = () => CC_PEER_VERSION;

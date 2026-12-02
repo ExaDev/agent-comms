@@ -34,6 +34,9 @@ import { SharedPeer } from "./shared-peer.js";
 /** cc-peer's own registered display name for the front's shared peer -- distinct from any individual fronted session's own agent-comms display name (front-relay.ts's ensureRegistered call uses the session's own cc-peer name/pid for that). */
 const FRONT_PEER_NAME = "agent-comms-front";
 
+/** The registry kind every cc-peer peer this package registers for itself (the front's shared peer, the one-shot `bridge cc-peer` peer) declares. These peers are infrastructure that relays for sessions, not a session of the user's, so they must not appear as "interactive" to tools that list sessions by kind; a non-interactive kind stays routable, since the peer receives messages through its socket either way. */
+export const INFRASTRUCTURE_PEER_KIND = "bg";
+
 /** The slice of a cc-peer peer the front uses: reading the local roster, receiving messages, and sending to a fronted session. The real CcPeer satisfies it. */
 export interface FrontCcPeer extends FrontRelayPeer {
   roster: () => Promise<readonly CcPeerRosterEntryLike[]>;
@@ -92,7 +95,10 @@ export function createDefaultCcPeerFront(
 
   const sharedPeer = new SharedPeer<FrontCcPeer>(async () => {
     if (borrowedPeer !== undefined) return borrowedPeer;
-    const peer = await CcPeer.create({ name: FRONT_PEER_NAME });
+    const peer = await CcPeer.create({
+      name: FRONT_PEER_NAME,
+      kind: INFRASTRUCTURE_PEER_KIND,
+    });
     peer.on("message", (message: Readonly<CcPeerInboundMessage>) => {
       front.handleInboundMessage(message);
     });
