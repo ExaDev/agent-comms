@@ -1,3 +1,9 @@
+## [10.0.18](https://github.com/ExaDev/agent-comms/compare/v10.0.17...v10.0.18) (2026-12-02)
+
+### Bug Fixes
+
+* **bridge:** register the front and bridge peers as non-interactive ([22100a1](https://github.com/ExaDev/agent-comms/commit/22100a18fa6a6115d97fb6945e83992e733d9dc7))
+
 ## [10.0.17](https://github.com/ExaDev/agent-comms/compare/v10.0.16...v10.0.17) (2026-12-02)
 
 ### Build
