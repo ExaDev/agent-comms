@@ -1,3 +1,9 @@
+## [10.0.19](https://github.com/ExaDev/agent-comms/compare/v10.0.18...v10.0.19) (2026-12-04)
+
+### Build
+
+* **deps:** bump wire-mesh-core to 4.3.0 ([fc9d4f8](https://github.com/ExaDev/agent-comms/commit/fc9d4f86ed3d26c46b4f85dd44d2726d19c48c44))
+
 ## [10.0.18](https://github.com/ExaDev/agent-comms/compare/v10.0.17...v10.0.18) (2026-12-02)
 
 ### Bug Fixes
