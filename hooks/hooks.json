@@ -16,8 +16,9 @@
       {
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/drain.sh",
-            "timeout": 5,
+            "asyncRewake": true,
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/drain.sh --wait",
+            "timeout": 86400,
             "type": "command"
           }
         ],
