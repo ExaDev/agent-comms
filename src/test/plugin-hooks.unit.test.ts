@@ -18,6 +18,9 @@ const hooksFile = z
   .object({ hooks: z.record(z.string(), z.array(matcherGroup).min(1)) })
   .strict();
 
+/** The timeout, in seconds, of the hooks that drain at once: they never wait, so a hung one is ended before it holds the turn up for long. */
+const IMMEDIATE_HOOK_TIMEOUT_S = 5;
+
 async function readHooksFile(): Promise<unknown> {
   const text = await readFile(
     new URL("../../hooks/hooks.json", import.meta.url),
@@ -39,13 +42,28 @@ describe("hooks/hooks.json", () => {
       "Stop",
       "UserPromptSubmit",
     ]);
-    for (const groups of Object.values(file.hooks)) {
-      for (const group of groups) {
+    for (const event of ["PostToolUse", "UserPromptSubmit"]) {
+      for (const group of file.hooks[event] ?? []) {
         for (const hook of group.hooks) {
           expect(hook.command).toBe('"${CLAUDE_PLUGIN_ROOT}"/hooks/drain.sh');
+          expect(hook.timeout).toBe(IMMEDIATE_HOOK_TIMEOUT_S);
         }
       }
     }
+  });
+
+  // Claude Code leaves an asyncRewake hook running after the turn ends and wakes the session when it exits 2, but it does enforce the hook's timeout on it (2.1.336 sent SIGTERM to a waiting Stop hook at its 5-second timeout), so the timeout bounds how long an idle session can still be woken.
+  it("runs the Stop hook as a background waiter that can wake an idle session for a day", async () => {
+    const file = hooksFile.parse(await readHooksFile());
+    const stopHooks = (file.hooks.Stop ?? []).flatMap((group) => group.hooks);
+    expect(stopHooks).toEqual([
+      {
+        type: "command",
+        command: '"${CLAUDE_PLUGIN_ROOT}"/hooks/drain.sh --wait',
+        asyncRewake: true,
+        timeout: 86_400,
+      },
+    ]);
   });
 });
 
