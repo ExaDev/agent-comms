@@ -213,8 +213,16 @@ export default function (pi: ExtensionAPI) {
     description: [
       "Cross-harness agent communication mesh. Send messages to rooms and DM other agents.",
       "Actions: register, update, whoami, create_room, list_rooms, join_room, leave_room,",
-      "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room, web_url.",
-      "Register first, then join or create rooms to communicate.",
+      "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room, web_url,",
+      "mesh_connect, mesh_accept, mesh_reject, mesh_pending, room_accept, room_reject, room_pending,",
+      "capability_accept, capability_reject, capability_pending, mesh_discover, mesh_advertise,",
+      "mesh_unadvertise, mesh_interfaces, lan_web_uis, mesh_listen, mesh_unlisten, mesh_listeners,",
+      "mesh_set_visibility, mesh_get_visibility, gateway_trust, gateway_untrust, gateway_list_trusted,",
+      "petname_set, petname_clear, petname_list, machine_name, principal_name, dm_admit, dm_use_grant,",
+      "dm_revoke, gateway_generate_connection_code, gateway_redeem_connection_code, query_version,",
+      "mesh_graph, mesh_trace.",
+      "Register first, then join or create rooms to communicate. The action set and parameters match",
+      "the core tool schema (MCP_TOOL_PARAMS in src/core/bridge.ts).",
     ].join(" "),
     promptSnippet: "Communicate with other LLM agents via rooms and DMs",
     promptGuidelines: [
@@ -239,6 +247,42 @@ export default function (pi: ExtensionAPI) {
           "kick",
           "destroy_room",
           "web_url",
+          "mesh_connect",
+          "mesh_accept",
+          "mesh_reject",
+          "mesh_pending",
+          "room_accept",
+          "room_reject",
+          "room_pending",
+          "capability_accept",
+          "capability_reject",
+          "capability_pending",
+          "mesh_discover",
+          "mesh_advertise",
+          "mesh_unadvertise",
+          "mesh_interfaces",
+          "lan_web_uis",
+          "mesh_listen",
+          "mesh_unlisten",
+          "mesh_listeners",
+          "mesh_set_visibility",
+          "mesh_get_visibility",
+          "gateway_trust",
+          "gateway_untrust",
+          "gateway_list_trusted",
+          "petname_set",
+          "petname_clear",
+          "petname_list",
+          "machine_name",
+          "principal_name",
+          "dm_admit",
+          "dm_use_grant",
+          "dm_revoke",
+          "gateway_generate_connection_code",
+          "gateway_redeem_connection_code",
+          "query_version",
+          "mesh_graph",
+          "mesh_trace",
         ],
         { description: "Action to perform" },
       ),
@@ -287,6 +331,153 @@ export default function (pi: ExtensionAPI) {
       reason: Type.Optional(
         Type.String({
           description: "Reason for declining an invite (for decline_invite)",
+        }),
+      ),
+      method: Type.Optional(
+        Type.String({
+          description:
+            "Discovery backend name (for mesh_discover and mesh_advertise)",
+        }),
+      ),
+      host: Type.Optional(
+        Type.String({
+          description:
+            "Host to connect to (mesh_connect) or bind (mesh_listen)",
+        }),
+      ),
+      port: Type.Optional(
+        Type.Number({
+          description:
+            "Port to connect to (mesh_connect) or advertise/listen on (mesh_advertise/mesh_listen)",
+        }),
+      ),
+      policy: Type.Optional(
+        Type.String({
+          description: "Connection policy (for mesh_connect/mesh_listen)",
+        }),
+      ),
+      adapter: Type.Optional(
+        Type.String({
+          description:
+            "Discovery adapter name (for mesh_advertise/mesh_set_visibility)",
+        }),
+      ),
+      id: Type.Optional(
+        Type.String({
+          description:
+            "Advertisement or listener id (for mesh_unadvertise/mesh_unlisten)",
+        }),
+      ),
+      meshVisibility: Type.Optional(
+        StringEnum(["discoverable", "quiet", "dark"], {
+          description: "Mesh visibility (for mesh_set_visibility)",
+        }),
+      ),
+      connectionId: Type.Optional(
+        Type.String({
+          description: "Pending connection id (for mesh_accept/mesh_reject)",
+        }),
+      ),
+      requesterId: Type.Optional(
+        Type.String({
+          description:
+            "Device/agent id of the requester (for room_accept/room_reject)",
+        }),
+      ),
+      requestId: Type.Optional(
+        Type.String({
+          description:
+            "Capability request id (for capability_accept/capability_reject)",
+        }),
+      ),
+      capability: Type.Optional(
+        Type.String({ description: "Capability name (for capability_accept)" }),
+      ),
+      expires: Type.Optional(
+        Type.Number({
+          description: "Delegation expiry epoch ms (for capability_accept)",
+        }),
+      ),
+      delegationsRemaining: Type.Optional(
+        Type.Number({
+          description: "Allowed further delegations (for capability_accept)",
+        }),
+      ),
+      device: Type.Optional(
+        Type.String({
+          description:
+            "A remote gateway's own device-id (hex), for gateway_trust/gateway_untrust, gateway_redeem_connection_code (the code's own embedded deviceId field), query_version, and the device-id petname_set/petname_clear labels",
+        }),
+      ),
+      code: Type.Optional(
+        Type.String({
+          description:
+            "gateway_redeem_connection_code: the code's nonce. An unsigned connection code is a bearer hint, not authentication: redeeming it trusts whatever device-id its text names, whoever wrote it, so it is not a way to establish trust in a stranger. Supply publicKey or fingerprint to require a signature from a key you already trust.",
+        }),
+      ),
+      expiresAt: Type.Optional(
+        Type.String({
+          description:
+            "ISO-8601 expiry for gateway_generate_connection_code's ttlMs override, or the redeemed code's own expiresAt field for gateway_redeem_connection_code",
+        }),
+      ),
+      ttlMs: Type.Optional(
+        Type.Number({
+          description: "ttlMs override for gateway_generate_connection_code",
+        }),
+      ),
+      privateKey: Type.Optional(
+        Type.String({
+          description:
+            "Armored PGP private key to sign a generated code with (gateway_generate_connection_code); supplied per call -- agent-comms never generates, stores, or manages PGP key material itself",
+        }),
+      ),
+      publicKey: Type.Optional(
+        Type.String({
+          description:
+            "gateway_redeem_connection_code: armored PGP public key to verify the code's signature against. Supplying it makes an unsigned code refused.",
+        }),
+      ),
+      passphrase: Type.Optional(
+        Type.String({
+          description:
+            "Passphrase for privateKey, if it is passphrase-protected (gateway_generate_connection_code)",
+        }),
+      ),
+      signature: Type.Optional(
+        Type.String({
+          description:
+            "gateway_redeem_connection_code: the code's detached PGP signature, when it has one.",
+        }),
+      ),
+      fingerprint: Type.Optional(
+        Type.String({
+          description:
+            "gateway_redeem_connection_code: a PGP fingerprint you already trust. Supplying it makes an unsigned code refused, and the signing key must match it.",
+        }),
+      ),
+      principal: Type.Optional(
+        Type.Boolean({
+          description:
+            "For gateway_trust/gateway_untrust (and dm_admit, where target names it): when true, the id names a user principal rather than a bare remote device-id",
+        }),
+      ),
+      machine: Type.Optional(
+        Type.Boolean({
+          description:
+            "For gateway_trust/gateway_untrust: when true, the id names a machine, whose devices are trusted or revoked at once",
+        }),
+      ),
+      grant: Type.Optional(
+        Type.String({
+          description:
+            "The dm:send grant text dm_admit returned, presented by dm_use_grant",
+        }),
+      ),
+      timeoutMs: Type.Optional(
+        Type.Number({
+          description:
+            "How long mesh_trace waits for a path.trace response before giving up",
         }),
       ),
       streamingBehavior: Type.Optional(
