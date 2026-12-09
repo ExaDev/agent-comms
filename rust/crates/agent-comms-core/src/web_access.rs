@@ -578,3 +578,5 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     digest
 }
+
+pub use crate::message_limits::MAX_MESSAGE_BYTES;

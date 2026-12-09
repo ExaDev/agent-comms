@@ -1,10 +1,12 @@
 /**
  * CommsTool's version-reporting formatting and query_version action handler
- * (agent-comms#198), delegating listed-agent formatting and query-version
- * outcomes to the Rust/Wasm core module (`generated/`).
+ * (agent-comms#198), delegating listed-agent, self-line, and query-version
+ * formatting to the Rust/Wasm core module (`generated/`).
  */
 import {
   formatListedAgentVersions as wasmFormatListedAgentVersions,
+  formatUpdateVersionSuffix as wasmFormatUpdateVersionSuffix,
+  formatWhoamiVersionLines as wasmFormatWhoamiVersionLines,
   handleQueryVersionOutcome,
 } from "../../generated/core.js";
 import type { CommsAction } from "./types.js";
@@ -44,20 +46,20 @@ export async function handleQueryVersion(
 export function formatSelfVersionLines(
   getCcPeerVersion: (() => string | undefined) | undefined,
 ): string[] {
-  const lines = [`Wire-mesh-core: ${getWireMeshCoreVersion()}`];
-  const ccPeerVersion = getCcPeerVersion?.();
-  if (ccPeerVersion !== undefined) lines.push(`Cc-peer: ${ccPeerVersion}`);
-  return lines;
+  return wasmFormatWhoamiVersionLines(
+    getWireMeshCoreVersion(),
+    getCcPeerVersion?.(),
+  );
 }
 
 /** Trailing ", wireMeshCore=..., ccPeer=..." fragment for update's summary line. */
 export function formatSelfVersionSuffix(
   getCcPeerVersion: (() => string | undefined) | undefined,
 ): string {
-  const ccPeerVersion = getCcPeerVersion?.();
-  const ccPeerSuffix =
-    ccPeerVersion !== undefined ? `, ccPeer=${ccPeerVersion}` : "";
-  return `, wireMeshCore=${getWireMeshCoreVersion()}${ccPeerSuffix}`;
+  return wasmFormatUpdateVersionSuffix(
+    getWireMeshCoreVersion(),
+    getCcPeerVersion?.(),
+  );
 }
 
 /** One listed agent's "agent-comms X, wire-mesh-core Y[, cc-peer Z]" summary. */

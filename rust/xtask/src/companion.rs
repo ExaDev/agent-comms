@@ -22,19 +22,21 @@ use agent_comms_core::mesh_store_shared::{
     MAX_PENDING_ROOM_REQUESTS_PER_MEMBER, MAX_QUEUED_DELIVERIES_PER_AGENT,
     PENDING_ROOM_REQUEST_TTL_MS, ROOM_TOKEN_LIFETIME_MS,
 };
+use agent_comms_core::message_limits::MAX_MESSAGE_BYTES;
 use agent_comms_core::pid_lock_file::{WRITE_LOCK_TIMEOUT, WRITE_LOCK_WAIT_MS};
 use agent_comms_core::request_timeouts::{
     APPROVAL_RESPONSE_GRACE_MS, ROOM_JOIN_APPROVAL_TIMEOUT_MS, ROOM_REQUEST_TIMEOUT_MS,
 };
 use agent_comms_core::room_wire_extensions::{INVITER_AGENT_EXT_KEY, ROOM_STATE_EXT_KEY};
+use agent_comms_core::tool_format::DEFAULT_MESH_COORDINATOR_PORT;
 use agent_comms_core::web_access::{
     ACCESS_COOKIE_PREFIX, ACCESS_QUERY_PARAM, HOSTED_DASHBOARD_ORIGIN, LOOPBACK_HOST, WEB_HOST_ENV,
 };
 use agent_comms_core::wire_protocol::{DOMAIN, FRAME_SCOPE_KIND, FRAME_VERB, PROTOCOL_VERSION};
-use agent_comms_types::MAX_DISPLAY_NAME_LENGTH;
 use agent_comms_types::schemas::{
     SCHEMAS, definitions_schema, enumerations, json_schema_of, options_of, typescript,
 };
+use agent_comms_types::{CODE_MESSAGE_TOO_LARGE, MAX_DISPLAY_NAME_LENGTH};
 use wasm_npm::{Companion, Package};
 
 /// Writes Standard Schema wrappers and core helper JS/DTS modules beside the `wasm-npm` glue.
@@ -1848,6 +1850,652 @@ export class AccountInviteTable {{
     return unwrapComms(this.#inner.commitRedeem(host, code, privateKey, displayName));
   }}
 }}
+
+export const MAX_MESSAGE_BYTES = {max_message_bytes};
+export const MESSAGE_TOO_LARGE = {message_too_large};
+
+export function requireMessageWithinLimit(content) {{
+  return unwrapComms(wasm.requireMessageWithinLimit(content));
+}}
+
+export const describeMessageDeliveryFor = wasm.describeMessageDeliveryFor;
+export const formatWhoamiVersionLines = wasm.formatWhoamiVersionLines;
+export const formatUpdateVersionSuffix = wasm.formatUpdateVersionSuffix;
+
+export function planProjectRoom(pathStyle, agentId, cwd) {{
+  return unwrapComms(wasm.planProjectRoom(pathStyle, agentId, cwd));
+}}
+
+export const drainAndFormatEvents = wasm.drainAndFormatEvents;
+
+export async function ensureProjectRoom(store, agentId, cwd, pathStyle = "posix") {{
+  const plan = planProjectRoom(pathStyle, agentId, cwd);
+  const existing = await store.getRoom(plan.roomId);
+  if (existing) {{
+    if (!existing.members.includes(agentId)) {{
+      await store.joinRoom(plan.roomId, agentId);
+    }}
+    return plan.roomId;
+  }}
+  await store.createRoom({{
+    name: plan.localName,
+    type: "public",
+    owner: agentId,
+    description: plan.description,
+  }});
+  return plan.roomId;
+}}
+
+export async function ensureRegistered(opts) {{
+  const pathStyle = opts.pathStyle ?? "posix";
+  const pid = opts.pid ?? 0;
+  await opts.store.init();
+  const identity = await opts.store.readIdentity(opts.harness, opts.cwd);
+  if (identity) {{
+    await opts.store.updateAgent(identity.id, {{ status: "active", pid }});
+    await ensureProjectRoom(opts.store, identity.id, opts.cwd, pathStyle);
+    return {{ agentId: identity.id, store: opts.store, isNew: false }};
+  }}
+  const agent = await opts.store.registerAgent({{
+    name: opts.defaultName,
+    harness: opts.harness,
+    cwd: opts.cwd,
+    pid,
+    visibility: opts.visibility ?? "visible",
+    tags: opts.tags ?? [],
+  }});
+  await ensureProjectRoom(opts.store, agent.id, opts.cwd, pathStyle);
+  return {{ agentId: agent.id, store: opts.store, isNew: true }};
+}}
+
+export async function drainAndFormat(store, agentId) {{
+  const events = await store.drainDelivery(agentId);
+  return drainAndFormatEvents(events);
+}}
+
+export const notMeshBacked = wasm.notMeshBacked;
+
+export async function tryMeshAction(verb, action) {{
+  try {{
+    return {{ content: await action(), isError: false }};
+  }} catch (err) {{
+    return wasm.formatMeshActionError(
+      verb,
+      err instanceof Error ? err.message : String(err),
+    );
+  }}
+}}
+
+function trySyncToolAction(verb, action) {{
+  try {{
+    return {{ content: action(), isError: false }};
+  }} catch (err) {{
+    return wasm.formatMeshActionError(
+      verb,
+      err instanceof Error ? err.message : String(err),
+    );
+  }}
+}}
+
+async function resolveToolNamer(naming, agentId) {{
+  return naming === undefined ? plainNamer : naming.namer(agentId);
+}}
+
+export async function handleCommsToolAction(deps, ctx, action) {{
+  const store = deps.store;
+  const discovery = deps.discovery;
+  const naming = deps.naming;
+  try {{
+    switch (action.action) {{
+      case "register": {{
+        const agent = await store.registerAgent({{
+          name: action.name,
+          harness: ctx.harness,
+          cwd: ctx.cwd,
+          pid: ctx.pid,
+          visibility: action.visibility,
+          tags: action.tags,
+        }});
+        return wasm.formatRegisterResult(agent);
+      }}
+      case "update": {{
+        const patch = {{}};
+        if (action.visibility !== undefined) patch.visibility = action.visibility;
+        if (action.status !== undefined) patch.status = action.status;
+        if (action.name !== undefined) patch.name = action.name;
+        if (action.tags !== undefined) patch.tags = action.tags;
+        const agent = await store.updateAgent(ctx.agentId, patch);
+        const unreadable = deps.getUnreadableLedgerEntries?.() ?? 0;
+        const stalled = deps.getStalledLedgerLogs?.() ?? [];
+        const newer = deps.getNewerVersionIfAny?.();
+        return wasm.formatUpdateResult(
+          agent,
+          deps.ownVersion,
+          deps.wireMeshCoreVersion,
+          store.getCcPeerVersion?.(),
+          unreadable,
+          stalled,
+          newer,
+        );
+      }}
+      case "whoami": {{
+        const agent = await store.getAgent(ctx.agentId);
+        if (!agent) return wasm.whoamiNotRegistered();
+        const principal = store.getUserPrincipalId?.();
+        const machine = store.getMachineId?.();
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const principalNamed = principal !== undefined ? namer(principal) : undefined;
+        const machineNamed = machine !== undefined ? namer(machine) : undefined;
+        const stalled = deps.getStalledLedgerLogs?.() ?? [];
+        const newer = deps.getNewerVersionIfAny?.();
+        return wasm.formatWhoamiResult(
+          agent,
+          principal,
+          principalNamed,
+          machine,
+          machineNamed,
+          deps.ownVersion,
+          deps.wireMeshCoreVersion,
+          store.getCcPeerVersion?.(),
+          stalled,
+          newer,
+        );
+      }}
+      case "web_url": {{
+        return wasm.formatWebUrlStatus(
+          deps.getWebUrlStatus?.() ?? {{ kind: "not_running" }},
+        );
+      }}
+      case "create_room": {{
+        const room = await store.createRoom({{
+          name: action.name,
+          type: action.type,
+          owner: ctx.agentId,
+          description: action.description,
+        }});
+        await store.joinRoom(room.id, ctx.agentId);
+        return wasm.formatCreateRoomResult(room);
+      }}
+      case "list_rooms": {{
+        return wasm.formatListRoomsResult(
+          await store.listRooms(ctx.agentId),
+          ctx.agentId,
+        );
+      }}
+      case "join_room": {{
+        return wasm.formatJoinRoomResult(
+          await store.joinRoom(action.room, ctx.agentId),
+        );
+      }}
+      case "leave_room": {{
+        await store.leaveRoom(action.room, ctx.agentId);
+        return wasm.formatLeaveRoomResult(action.room);
+      }}
+      case "send": {{
+        requireMessageWithinLimit(action.content);
+        const sendOpts = {{}};
+        if (action.replyTo !== undefined) sendOpts.replyTo = action.replyTo;
+        if (action.streamingBehavior !== undefined) {{
+          sendOpts.streamingBehavior = action.streamingBehavior;
+        }}
+        const {{ message, deliveries }} = await store.sendRoomMessage(
+          action.target,
+          ctx.agentId,
+          action.content,
+          sendOpts,
+        );
+        return wasm.formatSendRoomResult(action.target, message.id, deliveries);
+      }}
+      case "dm": {{
+        requireMessageWithinLimit(action.content);
+        const {{ message, delivery }} = await store.sendDm(
+          ctx.agentId,
+          action.target,
+          action.content,
+          action.streamingBehavior,
+        );
+        return wasm.formatDmResult(action.target, message.id, delivery);
+      }}
+      case "list_agents": {{
+        const agents = await store.listAgents(ctx.agentId);
+        if (agents.length === 0) {{
+          return {{ content: "No other agents online.", isError: false }};
+        }}
+        store.agentDetailsExchange?.refresh(agents, ctx.agentId);
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const agentNamesBesideId = {{}};
+        const cachedDetails = {{}};
+        const versions = {{}};
+        for (const a of agents) {{
+          agentNamesBesideId[a.id] = namer(a.id, {{
+            selfName: a.name,
+            besideFullId: true,
+          }});
+          const asked = store.agentDetailsExchange?.cached(a.id);
+          if (asked !== undefined) {{
+            cachedDetails[a.id] = {{
+              cwd: asked.cwd,
+              roomPaths: asked.rooms.map((r) => r.path),
+            }};
+          }}
+          const isSelf = a.id === ctx.agentId;
+          versions[a.id] = {{
+            agentComms: isSelf ? deps.ownVersion : store.getPeerAgentCommsVersion?.(a.id),
+            wireMeshCore: isSelf
+              ? deps.wireMeshCoreVersion
+              : store.getPeerWireMeshCoreVersion?.(a.id),
+            ccPeer: isSelf ? store.getCcPeerVersion?.() : store.getPeerCcPeerVersion?.(a.id),
+          }};
+        }}
+        const machinesMap = await store.listAgentMachines?.();
+        const ownMachine = store.getMachineId?.();
+        const machines =
+          machinesMap !== undefined ? Object.fromEntries(machinesMap) : undefined;
+        const machineLabels = {{}};
+        if (machinesMap !== undefined) {{
+          for (const machineId of machinesMap.values()) {{
+            if (!(machineId in machineLabels)) {{
+              machineLabels[machineId] = namer(machineId);
+            }}
+          }}
+        }}
+        if (ownMachine !== undefined && !(ownMachine in machineLabels)) {{
+          machineLabels[ownMachine] = namer(ownMachine);
+        }}
+        return wasm.renderAgentList({{
+          agents,
+          selfId: ctx.agentId,
+          homeDir: deps.homeDir,
+          agentNamesBesideId,
+          cachedDetails,
+          versions,
+          machines,
+          ownMachine,
+          machineLabels,
+        }});
+      }}
+      case "read_room": {{
+        return wasm.formatReadRoomResult(
+          await store.readRoomMessages(action.room, action.since),
+        );
+      }}
+      case "invite": {{
+        await store.inviteToRoom(action.room, action.agent, ctx.agentId);
+        return wasm.formatInviteResult(action.agent, action.room);
+      }}
+      case "decline_invite": {{
+        await store.declineInvite(action.room, ctx.agentId, action.reason);
+        return wasm.formatDeclineInviteResult(action.room);
+      }}
+      case "kick": {{
+        await store.kickFromRoom(action.room, action.agent, ctx.agentId);
+        return wasm.formatKickResult(action.agent, action.room);
+      }}
+      case "destroy_room": {{
+        await store.destroyRoom(action.room, ctx.agentId);
+        return wasm.formatDestroyRoomResult(action.room);
+      }}
+      case "mesh_connect": {{
+        if (!store.connectToRemote) return notMeshBacked("mesh_connect");
+        return tryMeshAction("connect", async () => {{
+          await store.connectToRemote(action.host, action.port);
+          return wasm.formatMeshConnectResult(action.host, action.port);
+        }});
+      }}
+      case "mesh_accept": {{
+        if (!store.acceptConnection) return notMeshBacked("mesh_accept");
+        return tryMeshAction("accept", async () => {{
+          await store.acceptConnection(action.connectionId);
+          return wasm.formatMeshAcceptResult(action.connectionId);
+        }});
+      }}
+      case "mesh_reject": {{
+        if (!store.rejectConnection) return notMeshBacked("mesh_reject");
+        return tryMeshAction("reject", async () => {{
+          await store.rejectConnection(action.connectionId, action.reason);
+          return wasm.formatMeshRejectResult(action.connectionId, action.reason);
+        }});
+      }}
+      case "mesh_pending": {{
+        if (!store.listPendingConnections) return notMeshBacked("mesh_pending");
+        return wasm.formatMeshPendingResult(store.listPendingConnections());
+      }}
+      case "room_accept": {{
+        if (!store.acceptRoomJoin) return notMeshBacked("room_accept");
+        return trySyncToolAction("accept", () => {{
+          store.acceptRoomJoin(action.room, action.requesterId);
+          return wasm.formatRoomAcceptResult(action.room, action.requesterId);
+        }});
+      }}
+      case "room_reject": {{
+        if (!store.rejectRoomJoin) return notMeshBacked("room_reject");
+        return trySyncToolAction("reject", () => {{
+          store.rejectRoomJoin(action.room, action.requesterId, action.reason);
+          return wasm.formatRoomRejectResult(action.room, action.requesterId);
+        }});
+      }}
+      case "room_pending": {{
+        if (!store.listPendingRoomJoins) return notMeshBacked("room_pending");
+        return wasm.formatRoomPendingResult(store.listPendingRoomJoins());
+      }}
+      case "capability_accept": {{
+        if (!store.acceptCapabilityRequest) return notMeshBacked("capability_accept");
+        return tryMeshAction("accept", async () => {{
+          await store.acceptCapabilityRequest(action.requestId, {{
+            expires: action.expires,
+            ...(action.delegationsRemaining !== undefined
+              ? {{ delegationsRemaining: action.delegationsRemaining }}
+              : {{}}),
+            ...(action.capability !== undefined
+              ? {{ capability: action.capability }}
+              : {{}}),
+          }});
+          return wasm.formatCapabilityAcceptResult(action.requestId);
+        }});
+      }}
+      case "capability_reject": {{
+        if (!store.rejectCapabilityRequest) return notMeshBacked("capability_reject");
+        return tryMeshAction("reject", async () => {{
+          await store.rejectCapabilityRequest(action.requestId, action.reason);
+          return wasm.formatCapabilityRejectResult(action.requestId);
+        }});
+      }}
+      case "capability_pending": {{
+        if (!store.listPendingCapabilityRequests) {{
+          return notMeshBacked("capability_pending");
+        }}
+        return wasm.formatCapabilityPendingResult(
+          store.listPendingCapabilityRequests(),
+        );
+      }}
+      case "mesh_discover": {{
+        if (!discovery) return wasm.discoveryUnavailable();
+        return wasm.formatMeshDiscoverResult(
+          await discovery.discover({{ backendName: action.method }}),
+        );
+      }}
+      case "mesh_advertise": {{
+        if (!discovery) return wasm.discoveryUnavailable();
+        const port = action.port ?? {default_mesh_coordinator_port};
+        const opts = {{ name: action.name, port }};
+        if (action.adapter !== undefined) opts.adapter = action.adapter;
+        const id = await discovery.advertise(action.method, opts);
+        return wasm.formatMeshAdvertiseResult(action.name, action.method, port, id);
+      }}
+      case "mesh_unadvertise": {{
+        if (!discovery) return wasm.discoveryUnavailable();
+        await discovery.stopAdvertising(action.id);
+        return wasm.formatMeshUnadvertiseResult(action.id);
+      }}
+      case "mesh_interfaces": {{
+        if (!store.getNetworkInterfaces) return notMeshBacked("mesh_interfaces");
+        return wasm.formatMeshInterfacesResult(store.getNetworkInterfaces());
+      }}
+      case "lan_web_uis": {{
+        if (!store.lanWebUis) return wasm.formatLanWebUisAction(undefined);
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const pairs = store.lanWebUis
+          .list()
+          .map((entry) => [entry, namer(entry.peerId, {{ besideFullId: true }})]);
+        return wasm.formatLanWebUisAction(pairs);
+      }}
+      case "mesh_listen": {{
+        const checked = wasm.validateListenerPolicy(action.policy);
+        if (!checked.ok) return checked.result;
+        if (!store.addListener) return notMeshBacked("mesh_listen");
+        return tryMeshAction("add listener", async () => {{
+          const id = await store.addListener(
+            action.host,
+            action.port ?? 0,
+            checked.policy,
+          );
+          return wasm.formatMeshListenResult(
+            id,
+            action.host,
+            action.port,
+            checked.policy,
+          );
+        }});
+      }}
+      case "mesh_unlisten": {{
+        if (!store.removeListener) return notMeshBacked("mesh_unlisten");
+        return tryMeshAction("remove listener", async () => {{
+          await store.removeListener(action.id);
+          return wasm.formatMeshUnlistenResult(action.id);
+        }});
+      }}
+      case "mesh_listeners": {{
+        if (!store.listListeners) return notMeshBacked("mesh_listeners");
+        return wasm.formatMeshListenersResult(store.listListeners());
+      }}
+      case "mesh_set_visibility": {{
+        if (!store.setVisibility) return wasm.visibilityUnavailable();
+        await store.setVisibility(action.visibility, action.adapter);
+        return wasm.formatMeshSetVisibilityResult(action.visibility, action.adapter);
+      }}
+      case "mesh_get_visibility": {{
+        if (!store.getVisibility) return wasm.visibilityUnavailable();
+        return wasm.formatMeshGetVisibilityResult(store.getVisibility());
+      }}
+      case "mesh_graph": {{
+        if (!store.meshGraph) return notMeshBacked("mesh_graph");
+        const graph = store.meshGraph();
+        if (graph.nodes.length === 0) return wasm.formatMeshGraphParts([], []);
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const nodes = graph.nodes.map((node) =>
+          wasm.idWithNames(node, namer(node, {{ besideFullId: true }})),
+        );
+        const edges = graph.edges.map((edge) => ({{
+          kind: edge.kind,
+          fromName: namer(edge.from),
+          toName: namer(edge.to),
+          ...(edge.kind === "relay" && edge.via !== undefined
+            ? {{ viaName: namer(edge.via) }}
+            : {{}}),
+        }}));
+        return wasm.formatMeshGraphParts(nodes, edges);
+      }}
+      case "mesh_trace": {{
+        if (!store.meshTrace) return notMeshBacked("mesh_trace");
+        return tryMeshAction(`trace ${{action.target}}`, async () => {{
+          const result = await store.meshTrace(action.target, action.timeoutMs);
+          const rendered = wasm.formatMeshTraceResult(action.target, result);
+          if (!rendered.ok) throw new Error(rendered.error);
+          return rendered.value;
+        }});
+      }}
+      case "gateway_trust": {{
+        const checked = wasm.validateGatewayTrustInput(
+          action.device,
+          action.principal,
+          action.machine,
+        );
+        if (!checked.ok) return checked.result;
+        if (checked.target === "machine") {{
+          if (!store.addTrustedGatewayMachine) return wasm.gatewayTrustUnavailable();
+          store.addTrustedGatewayMachine(action.device);
+        }} else if (checked.target === "principal") {{
+          if (!store.addTrustedGatewayPrincipal) return wasm.gatewayTrustUnavailable();
+          store.addTrustedGatewayPrincipal(action.device);
+        }} else {{
+          if (!store.addTrustedGateway) return wasm.gatewayTrustUnavailable();
+          store.addTrustedGateway(action.device);
+        }}
+        return wasm.formatGatewayTrustResult(checked.target, action.device);
+      }}
+      case "gateway_untrust": {{
+        const listed =
+          action.machine === true
+            ? store.listTrustedGatewayMachines?.()
+            : action.principal === true
+              ? store.listTrustedGatewayPrincipals?.()
+              : store.listTrustedGateways?.();
+        const checked = wasm.validateGatewayUntrustInput(
+          action.device,
+          action.principal,
+          action.machine,
+          listed,
+        );
+        if (!checked.ok) return checked.result;
+        if (checked.target === "machine") {{
+          if (!store.removeTrustedGatewayMachine) return wasm.gatewayTrustUnavailable();
+          store.removeTrustedGatewayMachine(action.device);
+        }} else if (checked.target === "principal") {{
+          if (!store.removeTrustedGatewayPrincipal) {{
+            return wasm.gatewayTrustUnavailable();
+          }}
+          store.removeTrustedGatewayPrincipal(action.device);
+        }} else {{
+          if (!store.removeTrustedGateway) return wasm.gatewayTrustUnavailable();
+          store.removeTrustedGateway(action.device);
+        }}
+        return wasm.formatGatewayUntrustResult(checked.target, action.device);
+      }}
+      case "gateway_list_trusted": {{
+        if (!store.listTrustedGateways) return wasm.gatewayTrustUnavailable();
+        const devices = store.listTrustedGateways();
+        const principals = store.listTrustedGatewayPrincipals?.() ?? [];
+        const machines = store.listTrustedGatewayMachines?.() ?? [];
+        const members = store.listVerifiedMembers?.() ?? [];
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const fmtEntry = (id) =>
+          wasm.idWithNames(id, namer(id, {{ besideFullId: true }}));
+        const principalMembers = members
+          .filter((m) => m.kind === "principal")
+          .map((m) => ({{ entry: fmtEntry(m.device), issuer: namer(m.issuer) }}));
+        const machineMembers = members
+          .filter((m) => m.kind === "machine")
+          .map((m) => ({{ entry: fmtEntry(m.device), issuer: namer(m.issuer) }}));
+        return wasm.formatGatewayListTrustedParts(
+          devices.map(fmtEntry),
+          principals.map(fmtEntry),
+          machines.map(fmtEntry),
+          principalMembers,
+          machineMembers,
+        );
+      }}
+      case "petname_set": {{
+        if (naming === undefined) return wasm.namingUnavailable();
+        const label = naming.setPetname(action.device, action.name);
+        return wasm.formatPetnameSet(action.device, label);
+      }}
+      case "petname_clear": {{
+        if (naming === undefined) return wasm.namingUnavailable();
+        return wasm.formatPetnameClear(
+          action.device,
+          naming.clearPetname(action.device),
+        );
+      }}
+      case "petname_list": {{
+        if (naming === undefined) return wasm.namingUnavailable();
+        const namer = await resolveToolNamer(naming, ctx.agentId);
+        const entries = [...naming.listPetnames().keys()].map((id) => [
+          id,
+          namer(id, {{ besideFullId: true }}),
+        ]);
+        return wasm.formatPetnameList(entries);
+      }}
+      case "machine_name": {{
+        if (naming === undefined) return wasm.namingUnavailable();
+        return wasm.formatMachineName(await naming.setMachineName(action.name));
+      }}
+      case "principal_name": {{
+        if (naming === undefined) return wasm.namingUnavailable();
+        return wasm.formatPrincipalName(await naming.setPrincipalName(action.name));
+      }}
+      case "dm_admit": {{
+        if (!store.admitAgentForDm) return dmGrantsUnavailable();
+        const principal = action.principal === true;
+        const grant = await store.admitAgentForDm(
+          action.target,
+          dmAdmitDelegationDepth(principal),
+        );
+        return formatDmAdmitResult(action.target, principal, ctx.agentId, grant);
+      }}
+      case "dm_use_grant": {{
+        if (!store.presentDmGrant) return dmGrantsUnavailable();
+        const grant = parseDmUseGrant(action.grant);
+        await store.presentDmGrant(action.target, grant);
+        return formatDmUseGrantResult(action.target);
+      }}
+      case "dm_revoke": {{
+        if (!store.revokeAgentDmAccess) return dmGrantsUnavailable();
+        const {{ unreadable }} = await store.revokeAgentDmAccess(action.target);
+        return formatDmRevokeResult(action.target, unreadable);
+      }}
+      case "gateway_generate_connection_code": {{
+        if (!store.generateConnectionCode) return wasm.connectionCodesUnavailable();
+        return tryMeshAction("generate connection code", async () => {{
+          const code = await store.generateConnectionCode({{
+            ...(action.ttlMs !== undefined && {{ ttlMs: action.ttlMs }}),
+            ...(action.privateKey !== undefined && {{
+              privateKeyArmored: action.privateKey,
+            }}),
+            ...(action.passphrase !== undefined && {{
+              passphrase: action.passphrase,
+            }}),
+          }});
+          const rendered = wasm.formatGenerateConnectionCodeResult(code);
+          if (!rendered.ok) throw new Error(rendered.error);
+          return rendered.value;
+        }});
+      }}
+      case "gateway_redeem_connection_code": {{
+        if (!store.redeemConnectionCode) return wasm.connectionCodesUnavailable();
+        const candidate = {{
+          code: action.code,
+          expiresAt: action.expiresAt,
+          deviceId: action.device,
+          ...(action.signature !== undefined && {{ signature: action.signature }}),
+        }};
+        let publicKeyArmored = action.publicKey;
+        if (
+          candidate.signature !== undefined &&
+          publicKeyArmored === undefined &&
+          action.fingerprint !== undefined
+        ) {{
+          try {{
+            publicKeyArmored = await deps.fetchPgpPublicKeyByFingerprint(
+              action.fingerprint,
+            );
+          }} catch (err) {{
+            return wasm.formatPgpFetchError(
+              action.fingerprint,
+              err instanceof Error ? err.message : String(err),
+            );
+          }}
+        }}
+        return tryMeshAction("redeem connection code", async () => {{
+          const result = await store.redeemConnectionCode(candidate, {{
+            ...(publicKeyArmored !== undefined && {{ publicKeyArmored }}),
+            ...(action.fingerprint !== undefined && {{
+              expectedFingerprint: action.fingerprint,
+            }}),
+          }});
+          return wasm.formatRedeemConnectionCodeResult(result);
+        }});
+      }}
+      case "query_version": {{
+        if (!store.queryVersion) {{
+          return handleQueryVersionOutcome(false, undefined, undefined, action.device);
+        }}
+        const result = await store.queryVersion(action.device);
+        return "error" in result
+          ? handleQueryVersionOutcome(true, undefined, result.error, action.device)
+          : handleQueryVersionOutcome(true, result.version, undefined, action.device);
+      }}
+      default:
+        return wasm.formatUnknownActionError(JSON.stringify(action) ?? "");
+    }}
+  }} catch (err) {{
+    if (err instanceof CommsError) {{
+      return wasm.formatCommsToolError(err.code, err.message);
+    }}
+    return wasm.formatInternalToolError(
+      err instanceof Error ? err.message : String(err),
+    );
+  }}
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -1869,6 +2517,9 @@ export class AccountInviteTable {{
         write_lock_timeout = js_str(WRITE_LOCK_TIMEOUT),
         identity_record_unusable = js_str(IDENTITY_RECORD_UNUSABLE),
         account_bundle_prefix = js_str(ACCOUNT_BUNDLE_PREFIX),
+        max_message_bytes = MAX_MESSAGE_BYTES,
+        message_too_large = js_str(CODE_MESSAGE_TOO_LARGE),
+        default_mesh_coordinator_port = DEFAULT_MESH_COORDINATOR_PORT,
     )
 }
 
@@ -1881,6 +2532,7 @@ fn core_dts() -> String {
   DeliveryEvent,
   DmMessage,
   MeshMessage,
+  MeshVisibility,
   MessageDelivery,
   NetworkInterface,
   PeerInfo,
@@ -4910,6 +5562,324 @@ export declare class AccountInviteTable {
     displayName?: string | undefined,
   ): string;
 }
+
+export declare const MAX_MESSAGE_BYTES: number;
+export declare const MESSAGE_TOO_LARGE: string;
+export declare function requireMessageWithinLimit(content: string): void;
+export declare function describeMessageDeliveryFor(
+  delivery: Readonly<MessageDelivery>,
+  agent: string,
+): string;
+export declare function formatWhoamiVersionLines(
+  wireMeshCore: string,
+  ccPeer: string | undefined,
+): string[];
+export declare function formatUpdateVersionSuffix(
+  wireMeshCore: string,
+  ccPeer: string | undefined,
+): string;
+
+export interface CoreProjectRoomPlan {
+  readonly localName: string;
+  readonly roomId: string;
+  readonly description: string;
+}
+
+export declare function planProjectRoom(
+  pathStyle: "posix" | "windows",
+  agentId: string,
+  cwd: string,
+): CoreProjectRoomPlan;
+
+export declare function drainAndFormatEvents(
+  events: readonly Readonly<DeliveryEvent>[],
+): string[];
+
+export interface CoreBridgeStoreAdapter {
+  readIdentity(harness: string, cwd: string): Promise<{ id: string } | undefined>;
+  registerAgent(
+    opts: Readonly<{
+      name: string;
+      harness: string;
+      cwd: string;
+      pid: number;
+      visibility: Visibility;
+      tags: string[];
+    }>,
+  ): Promise<AgentIdentity>;
+  updateAgent(
+    id: string,
+    patch: Partial<
+      Pick<AgentIdentity, "name" | "visibility" | "status" | "tags" | "pid">
+    >,
+  ): Promise<AgentIdentity>;
+  getRoom(id: string): Promise<Room | undefined>;
+  joinRoom(roomId: string, agentId: string): Promise<Room>;
+  createRoom(
+    opts: Readonly<{
+      name: string;
+      type: RoomType;
+      owner: string;
+      description: string;
+    }>,
+  ): Promise<Room>;
+  drainDelivery(agentId: string): Promise<DeliveryEvent[]>;
+  init(): Promise<void>;
+}
+
+export declare function ensureProjectRoom(
+  store: Readonly<CoreBridgeStoreAdapter>,
+  agentId: string,
+  cwd: string,
+  pathStyle?: "posix" | "windows" | undefined,
+): Promise<string>;
+
+export declare function ensureRegistered<S extends CoreBridgeStoreAdapter>(
+  opts: Readonly<{
+    store: S;
+    harness: string;
+    cwd: string;
+    defaultName: string;
+    visibility?: Visibility | undefined;
+    tags?: string[] | undefined;
+    pid?: number | undefined;
+    pathStyle?: "posix" | "windows" | undefined;
+  }>,
+): Promise<{ agentId: string; store: S; isNew: boolean }>;
+
+export declare function drainAndFormat(
+  store: Readonly<CoreBridgeStoreAdapter>,
+  agentId: string,
+): Promise<string[]>;
+
+export interface CoreToolContext {
+  readonly agentId: string;
+  readonly harness: string;
+  readonly cwd: string;
+  readonly pid: number;
+}
+
+export type CoreWebUrlStatus =
+  | { kind: "not_running" }
+  | { kind: "pending" }
+  | { kind: "ready"; url: string };
+
+export declare function notMeshBacked(action: string): CoreToolActionResult;
+export declare function tryMeshAction(
+  verb: string,
+  action: () => Promise<string>,
+): Promise<CoreToolActionResult>;
+
+export interface CoreToolDiscoveryAdapter {
+  discover(options?: {
+    backendName?: string | undefined;
+    timeout?: number | undefined;
+  }): Promise<
+    readonly Readonly<{
+      host: string;
+      port: number;
+      name: string;
+      agentCount?: number | undefined;
+    }>[]
+  >;
+  advertise(
+    backendName: string,
+    opts: Readonly<{
+      name: string;
+      port: number;
+      adapter?: string;
+      policy?: "full" | "name-only";
+    }>,
+  ): Promise<string>;
+  stopAdvertising(id: string): Promise<void>;
+}
+
+export interface CoreToolNamingAdapter {
+  setPetname(deviceHex: string, name: string): string;
+  clearPetname(deviceHex: string): boolean;
+  listPetnames(): Map<string, string>;
+  setMachineName(name: string | undefined): Promise<string | undefined>;
+  setPrincipalName(name: string | undefined): Promise<string | undefined>;
+  namer(
+    requesterId: string,
+  ): Promise<
+    (
+      id: string,
+      options?: Readonly<{
+        selfName?: string | undefined;
+        besideFullId?: boolean | undefined;
+      }>,
+    ) => string
+  >;
+}
+
+export interface CoreToolStoreAdapter extends CoreBridgeStoreAdapter {
+  getAgent(id: string): Promise<AgentIdentity | undefined>;
+  listAgents(requesterId: string): Promise<AgentIdentity[]>;
+  listRooms(requesterId: string): Promise<Room[]>;
+  leaveRoom(roomId: string, agentId: string): Promise<void>;
+  inviteToRoom(roomId: string, targetId: string, inviterId: string): Promise<void>;
+  declineInvite(roomId: string, agentId: string, reason: string): Promise<void>;
+  kickFromRoom(roomId: string, targetId: string, kickerId: string): Promise<void>;
+  destroyRoom(roomId: string, agentId: string): Promise<void>;
+  sendRoomMessage(
+    roomId: string,
+    from: string,
+    content: string,
+    options?: Readonly<CoreSendRoomMessageOptions>,
+  ): Promise<CoreSentRoomMessage>;
+  readRoomMessages(roomId: string, since?: string): Promise<RoomMessage[]>;
+  sendDm(
+    from: string,
+    to: string,
+    content: string,
+    streamingBehavior?: StreamingBehavior,
+  ): Promise<CoreSentDm>;
+
+  addListener?: ((host: string, port: number, policy: string) => Promise<string>) | undefined;
+  removeListener?: ((id: string) => Promise<void>) | undefined;
+  listListeners?:
+    | (() => readonly Readonly<{
+        id: string;
+        host: string;
+        port: number;
+        policy: string;
+        isDefault: boolean;
+      }>[])
+    | undefined;
+  getNetworkInterfaces?: (() => readonly NetworkInterface[]) | undefined;
+  acceptConnection?: ((connectionId: string) => Promise<void>) | undefined;
+  rejectConnection?: ((connectionId: string, reason: string) => Promise<void>) | undefined;
+  listPendingConnections?:
+    | (() => readonly Readonly<{
+        connectionId: string;
+        peerId: string;
+        dataPort: number;
+        name: string;
+        fingerprint: string;
+      }>[])
+    | undefined;
+  acceptRoomJoin?: ((roomPath: string, requesterId: string) => void) | undefined;
+  rejectRoomJoin?:
+    | ((roomPath: string, requesterId: string, reason?: string) => void)
+    | undefined;
+  listPendingRoomJoins?:
+    | (() => readonly Readonly<{ roomPath: string; requesterId: string }>[])
+    | undefined;
+  acceptCapabilityRequest?:
+    | ((
+        requestId: string,
+        options: Readonly<{
+          expires: number;
+          delegationsRemaining?: number;
+          capability?: string;
+        }>,
+      ) => Promise<void>)
+    | undefined;
+  rejectCapabilityRequest?:
+    | ((requestId: string, reason?: string) => Promise<void>)
+    | undefined;
+  listPendingCapabilityRequests?:
+    | (() => readonly Readonly<CorePendingCapabilityRequest>[])
+    | undefined;
+  connectToRemote?: ((host: string, port: number) => Promise<void>) | undefined;
+  setVisibility?:
+    | ((level: MeshVisibility, adapter?: string) => Promise<void>)
+    | undefined;
+  getVisibility?: ((adapter?: string) => MeshVisibility) | undefined;
+  addTrustedGateway?: ((deviceHex: string) => void) | undefined;
+  removeTrustedGateway?: ((deviceHex: string) => void) | undefined;
+  listTrustedGateways?: (() => readonly string[]) | undefined;
+  addTrustedGatewayPrincipal?: ((deviceHex: string) => void) | undefined;
+  removeTrustedGatewayPrincipal?: ((deviceHex: string) => void) | undefined;
+  listTrustedGatewayPrincipals?: (() => readonly string[]) | undefined;
+  addTrustedGatewayMachine?: ((deviceHex: string) => void) | undefined;
+  removeTrustedGatewayMachine?: ((deviceHex: string) => void) | undefined;
+  listTrustedGatewayMachines?: (() => readonly string[]) | undefined;
+  listVerifiedMembers?: (() => readonly Readonly<CoreVerifiedMember>[]) | undefined;
+  generateConnectionCode?:
+    | ((options: Readonly<CoreGenerateConnectionCodeOptions>) => Promise<ConnectionCode>)
+    | undefined;
+  redeemConnectionCode?:
+    | ((
+        candidate: Readonly<ConnectionCode>,
+        options: Readonly<CoreRedeemConnectionCodeOptions>,
+      ) => Promise<CoreRedeemConnectionCodeResult>)
+    | undefined;
+  admitAgentForDm?:
+    | ((bearerId: string, delegationsRemaining?: number) => Promise<CoreCapabilityTokenInput>)
+    | undefined;
+  presentDmGrant?:
+    | ((counterpart: string, grant: CoreCapabilityToken) => Promise<void>)
+    | undefined;
+  revokeAgentDmAccess?:
+    | ((bearerId: string) => Promise<{ readonly unreadable: number }>)
+    | undefined;
+  getUserPrincipalId?: (() => string | undefined) | undefined;
+  getMachineId?: (() => string | undefined) | undefined;
+  listAgentMachines?: (() => Promise<Map<string, string>>) | undefined;
+  getPeerAgentCommsVersion?: ((deviceId: string) => string | undefined) | undefined;
+  getPeerCcPeerVersion?: ((deviceId: string) => string | undefined) | undefined;
+  getPeerWireMeshCoreVersion?: ((deviceId: string) => string | undefined) | undefined;
+  getCcPeerVersion?: (() => string | undefined) | undefined;
+  queryVersion?:
+    | ((deviceId: string) => Promise<{ version: string } | { error: string }>)
+    | undefined;
+  lanWebUis?:
+    | Readonly<{ list: () => readonly Readonly<CoreLanWebUiEntry>[] }>
+    | undefined;
+  agentDetailsExchange?:
+    | Readonly<{
+        refresh: (
+          agents: readonly Readonly<AgentIdentity>[],
+          requesterId: string,
+        ) => void;
+        cached: (
+          agentId: string,
+        ) =>
+          | Readonly<{ cwd: string; rooms: readonly Readonly<{ path: string }>[] }>
+          | undefined;
+      }>
+    | undefined;
+  meshGraph?: (() => CoreMeshGraph) | undefined;
+  meshTrace?:
+    | ((
+        target: string,
+        timeoutMs?: number,
+      ) => Promise<
+        Readonly<{
+          rttMs: number;
+          local: Readonly<{ relayed: boolean; hubAddress?: string | undefined }>;
+          remote?:
+            | Readonly<{ relayed: boolean; hubAddress?: string | undefined }>
+            | undefined;
+          outcome: Readonly<CoreManageOutcome>;
+        }>
+      >)
+    | undefined;
+}
+
+export interface CoreCommsToolDeps {
+  readonly store: CoreToolStoreAdapter;
+  readonly discovery: CoreToolDiscoveryAdapter | undefined;
+  readonly naming: CoreToolNamingAdapter | undefined;
+  readonly getWebUrlStatus: (() => CoreWebUrlStatus) | undefined;
+  readonly getNewerVersionIfAny: (() => string | undefined) | undefined;
+  readonly getUnreadableLedgerEntries: (() => number) | undefined;
+  readonly getStalledLedgerLogs:
+    | (() => readonly Readonly<CoreStalledLedgerLog>[])
+    | undefined;
+  readonly fetchPgpPublicKeyByFingerprint: (fingerprint: string) => Promise<string>;
+  readonly ownVersion: string;
+  readonly wireMeshCoreVersion: string;
+  readonly homeDir: string;
+}
+
+export declare function handleCommsToolAction(
+  deps: Readonly<CoreCommsToolDeps>,
+  ctx: Readonly<CoreToolContext>,
+  action: CommsAction,
+): Promise<CoreToolActionResult>;
 "#
         .to_owned()
 }

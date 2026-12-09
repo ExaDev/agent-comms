@@ -1,11 +1,12 @@
 /**
  * send-outcome -- classifies directed room-domain manage outcomes and formats
- * refusals (delegated to `generated/core.js`) and delivery status summaries.
+ * refusals and delivery status summaries (delegated to `generated/core.js`).
  */
 
 import type { ManageOutcome } from "wire-mesh-core/domain/mesh-session";
 import {
   classifyManageOutcome as wasmClassifyManageOutcome,
+  describeMessageDeliveryFor as wasmDescribeMessageDeliveryFor,
   describeRefusal as wasmDescribeRefusal,
 } from "../../generated/core.js";
 import type { MessageDelivery, TransientSendFailure } from "./types.js";
@@ -45,20 +46,5 @@ export function describeDeliveryFor(
   delivery: Readonly<MessageDelivery>,
   agent: string,
 ): string {
-  switch (delivery.status) {
-    case "delivered":
-      return `delivered to ${agent}`;
-    case "read":
-      return `read by ${agent}`;
-    case "queued":
-      return `queued for ${agent} (${delivery.reason}), not yet delivered`;
-    case "refused":
-      return `refused by ${agent} (${delivery.code})`;
-    case "dropped":
-      return `dropped for ${agent}, never delivered`;
-    case "expired":
-      return `expired for ${agent}, never delivered`;
-    default:
-      return delivery satisfies never;
-  }
+  return wasmDescribeMessageDeliveryFor(delivery, agent);
 }

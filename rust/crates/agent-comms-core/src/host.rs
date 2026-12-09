@@ -228,6 +228,32 @@ pub fn dirname_path(style: PathStyle, path: &str) -> String {
     ".".to_owned()
 }
 
+/// Returns the final path component of `path`, matching Node's `path.basename`.
+#[must_use]
+pub fn basename_path(style: PathStyle, path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let without_drive = if style == PathStyle::Windows
+        && path.len() >= 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        &path[2..]
+    } else {
+        path
+    };
+    let trimmed = without_drive.trim_end_matches(|c| is_sep(style, c));
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(pos) = trimmed.rfind(|c| is_sep(style, c)) {
+        trimmed[pos + 1..].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// In-memory file metadata exposed for unit tests.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryFile {
@@ -737,5 +763,18 @@ mod tests {
             r"C:\dir"
         );
         assert_eq!(dirname_path(PathStyle::Windows, r"C:\file.json"), r"C:\");
+
+        assert_eq!(basename_path(PathStyle::Posix, ""), "");
+        assert_eq!(basename_path(PathStyle::Posix, "/"), "");
+        assert_eq!(basename_path(PathStyle::Posix, "///"), "");
+        assert_eq!(basename_path(PathStyle::Posix, "/a/b/"), "b");
+        assert_eq!(basename_path(PathStyle::Posix, "/a/b"), "b");
+        assert_eq!(basename_path(PathStyle::Posix, "b"), "b");
+        assert_eq!(basename_path(PathStyle::Windows, ""), "");
+        assert_eq!(basename_path(PathStyle::Windows, r"C:\"), "");
+        assert_eq!(basename_path(PathStyle::Windows, "C:"), "");
+        assert_eq!(basename_path(PathStyle::Windows, r"C:\a\b\"), "b");
+        assert_eq!(basename_path(PathStyle::Windows, "C:foo"), "foo");
+        assert_eq!(basename_path(PathStyle::Windows, r"\\"), "");
     }
 }

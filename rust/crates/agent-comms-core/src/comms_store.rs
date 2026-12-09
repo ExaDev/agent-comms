@@ -304,3 +304,219 @@ pub trait CommsStore {
     /// Propagates host mkdir errors.
     fn init(&self) -> Result<(), StoreError>;
 }
+
+/// Asynchronous counterpart to [`CommsStore`] for JS/Wasm stores and async native runtimes.
+#[async_trait::async_trait(?Send)]
+pub trait AsyncCommsStore {
+    async fn read_identity(
+        &self,
+        harness: &str,
+        cwd: &str,
+    ) -> Result<Option<StoredIdentityRef>, StoreError>;
+
+    async fn write_identity(&self, harness: &str, cwd: &str, id: &str) -> Result<(), StoreError>;
+
+    async fn register_agent(&self, opts: RegisterAgentOptions)
+    -> Result<AgentIdentity, StoreError>;
+
+    async fn get_agent(&self, id: &str) -> Result<Option<AgentIdentity>, StoreError>;
+
+    async fn update_agent(&self, id: &str, patch: AgentPatch) -> Result<AgentIdentity, StoreError>;
+
+    async fn list_agents(&self, requester_id: &str) -> Result<Vec<AgentIdentity>, StoreError>;
+
+    async fn set_agent_offline(&self, id: &str) -> Result<(), StoreError>;
+
+    async fn create_room(&self, opts: CreateRoomOptions) -> Result<Room, StoreError>;
+
+    async fn get_room(&self, id: &str) -> Result<Option<Room>, StoreError>;
+
+    async fn list_rooms(&self, requester_id: &str) -> Result<Vec<Room>, StoreError>;
+
+    async fn join_room(&self, room_id: &str, agent_id: &str) -> Result<Room, StoreError>;
+
+    async fn leave_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError>;
+
+    async fn invite_to_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        inviter_id: &str,
+    ) -> Result<(), StoreError>;
+
+    async fn decline_invite(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError>;
+
+    async fn kick_from_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        kicker_id: &str,
+    ) -> Result<(), StoreError>;
+
+    async fn destroy_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError>;
+
+    async fn send_room_message(
+        &self,
+        room_id: &str,
+        from: &str,
+        content: &str,
+        options: Option<&SendRoomMessageOptions>,
+    ) -> Result<SentRoomMessage, StoreError>;
+
+    async fn read_room_messages(
+        &self,
+        room_id: &str,
+        since: Option<&str>,
+    ) -> Result<Vec<RoomMessage>, StoreError>;
+
+    async fn send_dm(
+        &self,
+        from: &str,
+        to: &str,
+        content: &str,
+        streaming_behavior: Option<StreamingBehavior>,
+    ) -> Result<SentDm, StoreError>;
+
+    async fn deliver(&self, agent_id: &str, event: &DeliveryEvent) -> Result<(), StoreError>;
+
+    async fn drain_delivery(&self, agent_id: &str) -> Result<Vec<DeliveryEvent>, StoreError>;
+
+    async fn init(&self) -> Result<(), StoreError>;
+}
+
+/// Adapts any synchronous [`CommsStore`] into an [`AsyncCommsStore`].
+pub struct SyncCommsStore<T>(pub T);
+
+#[async_trait::async_trait(?Send)]
+impl<T: CommsStore + ?Sized> AsyncCommsStore for SyncCommsStore<&T> {
+    async fn read_identity(
+        &self,
+        harness: &str,
+        cwd: &str,
+    ) -> Result<Option<StoredIdentityRef>, StoreError> {
+        self.0.read_identity(harness, cwd)
+    }
+
+    async fn write_identity(&self, harness: &str, cwd: &str, id: &str) -> Result<(), StoreError> {
+        self.0.write_identity(harness, cwd, id)
+    }
+
+    async fn register_agent(
+        &self,
+        opts: RegisterAgentOptions,
+    ) -> Result<AgentIdentity, StoreError> {
+        self.0.register_agent(opts)
+    }
+
+    async fn get_agent(&self, id: &str) -> Result<Option<AgentIdentity>, StoreError> {
+        self.0.get_agent(id)
+    }
+
+    async fn update_agent(&self, id: &str, patch: AgentPatch) -> Result<AgentIdentity, StoreError> {
+        self.0.update_agent(id, patch)
+    }
+
+    async fn list_agents(&self, requester_id: &str) -> Result<Vec<AgentIdentity>, StoreError> {
+        self.0.list_agents(requester_id)
+    }
+
+    async fn set_agent_offline(&self, id: &str) -> Result<(), StoreError> {
+        self.0.set_agent_offline(id)
+    }
+
+    async fn create_room(&self, opts: CreateRoomOptions) -> Result<Room, StoreError> {
+        self.0.create_room(opts)
+    }
+
+    async fn get_room(&self, id: &str) -> Result<Option<Room>, StoreError> {
+        self.0.get_room(id)
+    }
+
+    async fn list_rooms(&self, requester_id: &str) -> Result<Vec<Room>, StoreError> {
+        self.0.list_rooms(requester_id)
+    }
+
+    async fn join_room(&self, room_id: &str, agent_id: &str) -> Result<Room, StoreError> {
+        self.0.join_room(room_id, agent_id)
+    }
+
+    async fn leave_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError> {
+        self.0.leave_room(room_id, agent_id)
+    }
+
+    async fn invite_to_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        inviter_id: &str,
+    ) -> Result<(), StoreError> {
+        self.0.invite_to_room(room_id, target_id, inviter_id)
+    }
+
+    async fn decline_invite(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.0.decline_invite(room_id, agent_id, reason)
+    }
+
+    async fn kick_from_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        kicker_id: &str,
+    ) -> Result<(), StoreError> {
+        self.0.kick_from_room(room_id, target_id, kicker_id)
+    }
+
+    async fn destroy_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError> {
+        self.0.destroy_room(room_id, agent_id)
+    }
+
+    async fn send_room_message(
+        &self,
+        room_id: &str,
+        from: &str,
+        content: &str,
+        options: Option<&SendRoomMessageOptions>,
+    ) -> Result<SentRoomMessage, StoreError> {
+        self.0.send_room_message(room_id, from, content, options)
+    }
+
+    async fn read_room_messages(
+        &self,
+        room_id: &str,
+        since: Option<&str>,
+    ) -> Result<Vec<RoomMessage>, StoreError> {
+        self.0.read_room_messages(room_id, since)
+    }
+
+    async fn send_dm(
+        &self,
+        from: &str,
+        to: &str,
+        content: &str,
+        streaming_behavior: Option<StreamingBehavior>,
+    ) -> Result<SentDm, StoreError> {
+        self.0.send_dm(from, to, content, streaming_behavior)
+    }
+
+    async fn deliver(&self, agent_id: &str, event: &DeliveryEvent) -> Result<(), StoreError> {
+        self.0.deliver(agent_id, event)
+    }
+
+    async fn drain_delivery(&self, agent_id: &str) -> Result<Vec<DeliveryEvent>, StoreError> {
+        self.0.drain_delivery(agent_id)
+    }
+
+    async fn init(&self) -> Result<(), StoreError> {
+        self.0.init()
+    }
+}

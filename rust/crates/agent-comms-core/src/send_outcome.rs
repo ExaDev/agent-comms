@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use agent_comms_types::TransientSendFailure;
+use agent_comms_types::{MessageDelivery, TransientSendFailure};
 
 /// Outcome of delivering a wire-mesh `manage` command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -78,5 +78,86 @@ pub fn describe_delivery_for(target: &str, outcome: &SendOutcome) -> String {
                 describe_refusal(code, message.as_deref())
             )
         }
+    }
+}
+
+/// Formats a one-line, human-readable rendering of a [`MessageDelivery`] for one recipient.
+#[must_use]
+pub fn describe_message_delivery_for(delivery: &MessageDelivery, agent: &str) -> String {
+    match delivery {
+        MessageDelivery::Delivered => format!("delivered to {agent}"),
+        MessageDelivery::Read => format!("read by {agent}"),
+        MessageDelivery::Queued { reason } => {
+            let label = match reason {
+                TransientSendFailure::Timeout => "timeout",
+                TransientSendFailure::NotConnected => "not_connected",
+                TransientSendFailure::ConnectionLost => "connection_lost",
+            };
+            format!("queued for {agent} ({label}), not yet delivered")
+        }
+        MessageDelivery::Refused { code } => format!("refused by {agent} ({code})"),
+        MessageDelivery::Dropped => format!("dropped for {agent}, never delivered"),
+        MessageDelivery::Expired => format!("expired for {agent}, never delivered"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_all_six_message_delivery_variants() {
+        assert_eq!(
+            describe_message_delivery_for(&MessageDelivery::Delivered, "alice"),
+            "delivered to alice"
+        );
+        assert_eq!(
+            describe_message_delivery_for(&MessageDelivery::Read, "alice"),
+            "read by alice"
+        );
+        assert_eq!(
+            describe_message_delivery_for(
+                &MessageDelivery::Queued {
+                    reason: TransientSendFailure::Timeout
+                },
+                "alice"
+            ),
+            "queued for alice (timeout), not yet delivered"
+        );
+        assert_eq!(
+            describe_message_delivery_for(
+                &MessageDelivery::Queued {
+                    reason: TransientSendFailure::NotConnected
+                },
+                "bob"
+            ),
+            "queued for bob (not_connected), not yet delivered"
+        );
+        assert_eq!(
+            describe_message_delivery_for(
+                &MessageDelivery::Queued {
+                    reason: TransientSendFailure::ConnectionLost
+                },
+                "bob"
+            ),
+            "queued for bob (connection_lost), not yet delivered"
+        );
+        assert_eq!(
+            describe_message_delivery_for(
+                &MessageDelivery::Refused {
+                    code: "NO_GRANT".to_owned()
+                },
+                "alice"
+            ),
+            "refused by alice (NO_GRANT)"
+        );
+        assert_eq!(
+            describe_message_delivery_for(&MessageDelivery::Dropped, "alice"),
+            "dropped for alice, never delivered"
+        );
+        assert_eq!(
+            describe_message_delivery_for(&MessageDelivery::Expired, "alice"),
+            "expired for alice, never delivered"
+        );
     }
 }

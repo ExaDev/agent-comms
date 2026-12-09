@@ -75,3 +75,51 @@ pub fn handle_query_version(
         },
     }
 }
+
+/// Formats version lines included in `whoami` tool output.
+#[must_use]
+pub fn format_whoami_version_lines(wire_mesh_core: &str, cc_peer: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("Wire-mesh-core: {wire_mesh_core}")];
+    if let Some(cc) = cc_peer {
+        lines.push(format!("Cc-peer: {cc}"));
+    }
+    lines
+}
+
+/// Formats the `, wireMeshCore=...` and optional `, ccPeer=...` suffix appended to `update` output.
+#[must_use]
+pub fn format_update_version_suffix(wire_mesh_core: &str, cc_peer: Option<&str>) -> String {
+    match cc_peer {
+        Some(cc) => format!(", wireMeshCore={wire_mesh_core}, ccPeer={cc}"),
+        None => format!(", wireMeshCore={wire_mesh_core}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoami_version_lines_omit_absent_cc_peer() {
+        assert_eq!(
+            format_whoami_version_lines("0.9.0", None),
+            vec!["Wire-mesh-core: 0.9.0"]
+        );
+        assert_eq!(
+            format_whoami_version_lines("0.9.0", Some("1.2.3")),
+            vec!["Wire-mesh-core: 0.9.0", "Cc-peer: 1.2.3"]
+        );
+    }
+
+    #[test]
+    fn update_version_suffix_includes_cc_peer_only_when_present() {
+        assert_eq!(
+            format_update_version_suffix("0.9.0", None),
+            ", wireMeshCore=0.9.0"
+        );
+        assert_eq!(
+            format_update_version_suffix("0.9.0", Some("1.2.3")),
+            ", wireMeshCore=0.9.0, ccPeer=1.2.3"
+        );
+    }
+}
