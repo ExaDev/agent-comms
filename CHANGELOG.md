@@ -1,3 +1,9 @@
+## [11.1.1](https://github.com/ExaDev/agent-comms/compare/v11.1.0...v11.1.1) (2026-12-09)
+
+### Build
+
+* **deps:** apply pending npm dependency updates ([e79493d](https://github.com/ExaDev/agent-comms/commit/e79493db7a3903686827db632f099127d2f7c8a0)), references [#465](https://github.com/ExaDev/agent-comms/issues/465) [#465](https://github.com/ExaDev/agent-comms/issues/465) [#457](https://github.com/ExaDev/agent-comms/issues/457) [#461](https://github.com/ExaDev/agent-comms/issues/461) [#557](https://github.com/ExaDev/agent-comms/issues/557) [#558](https://github.com/ExaDev/agent-comms/issues/558) [#559](https://github.com/ExaDev/agent-comms/issues/559) [#457](https://github.com/ExaDev/agent-comms/issues/457) [#461](https://github.com/ExaDev/agent-comms/issues/461) [#465](https://github.com/ExaDev/agent-comms/issues/465) [#557](https://github.com/ExaDev/agent-comms/issues/557) [#558](https://github.com/ExaDev/agent-comms/issues/558)
+
 ## [11.1.0](https://github.com/ExaDev/agent-comms/compare/v11.0.0...v11.1.0) (2026-12-09)
 
 ### Features
