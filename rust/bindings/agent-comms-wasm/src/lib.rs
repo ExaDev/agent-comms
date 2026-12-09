@@ -1,5 +1,8 @@
 //! WebAssembly bindings exposing `agent-comms-types` schemas and `agent-comms-core` pure logic.
 
+mod wave2a;
+pub use wave2a::*;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 

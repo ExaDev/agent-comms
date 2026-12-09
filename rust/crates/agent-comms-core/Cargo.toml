@@ -10,9 +10,15 @@ publish = false
 
 [dependencies]
 agent-comms-types.workspace = true
+p256.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 trilean-json-shape.workspace = true
+wire-mesh-core.workspace = true
+wire-mesh-wire.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

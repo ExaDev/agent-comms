@@ -16,13 +16,15 @@ all-features = true
 [advisories]
 # A published advisory against any crate in the graph fails the check. There is no ignore list: an advisory is
 # fixed by updating or replacing the crate, or recorded here with its id and a reason.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via ed25519-dalek 2.2 in wire-mesh-core) only enables the vulnerable AVX-512 backend on nightly compilers; rust-toolchain.toml pins stable." },
+]
 
 [licenses]
 # Only permissive licences, so nothing in the graph restricts how the crates are redistributed. A licence that no
 # crate in the graph uses fails the check, so this list is the set in use.
 unused-allowed-license = "deny"
-allow = ["MIT", "Unicode-3.0"]
+allow = ["BlueOak-1.0.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
 
 [bans]
 multiple-versions = "deny"
@@ -33,34 +35,115 @@ allow-wildcard-paths = true
 # Dependency layer restrictions (async runtime, HTTP stack, wasm-bindgen family) live in deny-boundaries.toml.
 
 allow = [
+    { crate = "aead", reason = "AEAD traits used by wire-mesh-core's aes-gcm transport encryption." },
+    { crate = "aes", reason = "AES block cipher used by wire-mesh-core's aes-gcm with round-key zeroization." },
+    { crate = "aes-gcm", reason = "AES-GCM authenticated encryption used by wire-mesh-core." },
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
     { crate = "agent-comms-core", reason = "Sans-IO core protocol logic and pure helpers for agent-comms." },
     { crate = "agent-comms-types", reason = "Protocol entities, action unions, wire messages, errors, and schema definitions." },
     { crate = "agent-comms-wasm", reason = "WebAssembly binding crate exposing schemas and core logic to JS and browsers." },
+    { crate = "async-trait", reason = "Dyn-compatible async traits used by wire-mesh-core ports." },
+    { crate = "autocfg", reason = "Compiler feature detection build helper used by num-traits." },
+    { crate = "base16ct", reason = "Constant-time hex encoding used by sec1." },
+    { crate = "block-buffer", reason = "Fixed block buffering used by digest and RustCrypto hash crates." },
     { crate = "bumpalo", reason = "Arena allocator used internally by wasm-bindgen." },
     { crate = "cfg-if", reason = "Conditional compilation helper used by wasm-bindgen." },
+    { crate = "cipher", reason = "Block and stream cipher traits used by aes and aes-gcm." },
+    { crate = "cmov", reason = "Constant-time conditional moves used by crypto-bigint." },
+    { crate = "const-oid", reason = "Compile-time ASN.1 OID constants used by p256, sec1, and spki." },
+    { crate = "cpubits", reason = "Target pointer-width constants used by ctutils." },
+    { crate = "cpufeatures", reason = "Runtime SIMD feature detection used by aes and polyval." },
+    { crate = "crypto-bigint", reason = "Fixed-width big integers used by p256 and elliptic-curve." },
+    { crate = "crypto-common", reason = "Common traits shared across RustCrypto digest and cipher crates." },
+    { crate = "ctr", reason = "CTR block mode used by aes-gcm." },
+    { crate = "ctutils", reason = "Constant-time helper traits used by digest 0.11 and sec1." },
+    { crate = "curve25519-dalek", reason = "Curve25519 arithmetic used by ed25519-dalek in wire-mesh-core." },
+    { crate = "curve25519-dalek-derive", reason = "SIMD backend selector proc-macro used by curve25519-dalek." },
+    { crate = "der", reason = "ASN.1 DER encoding/decoding used by p256, sec1, and spki." },
+    { crate = "digest", reason = "Cryptographic digest traits used by sha1, sha2, hmac, and ecdsa." },
+    { crate = "ecdsa", reason = "ECDSA signing and verification used by p256." },
+    { crate = "ed25519", reason = "Ed25519 signature types used by ed25519-dalek in wire-mesh-core." },
+    { crate = "ed25519-dalek", reason = "Ed25519 keys and signatures used by wire-mesh-core." },
+    { crate = "elliptic-curve", reason = "Generic elliptic-curve primitives used by p256." },
+    { crate = "ff", reason = "Finite-field arithmetic traits used by elliptic-curve and p256." },
+    { crate = "fiat-crypto", reason = "Formally verified field arithmetic used by p256 and curve25519-dalek." },
+    { crate = "futures-core", reason = "Core async stream traits used by wire-mesh-core." },
+    { crate = "futures-task", reason = "Future task waker utilities used by futures-util." },
+    { crate = "futures-util", reason = "Async combinators used by js-sys on Wasm targets." },
+    { crate = "generic-array", reason = "Type-level fixed arrays used by digest 0.10 and aead." },
+    { crate = "getrandom", reason = "OS and Wasm entropy source used by rand_core and rfc6979 in wire-mesh-core." },
+    { crate = "ghash", reason = "GHASH universal hash used by aes-gcm." },
+    { crate = "group", reason = "Elliptic-curve group traits used by elliptic-curve and p256." },
+    { crate = "hkdf", reason = "HKDF key derivation used by wire-mesh-core." },
+    { crate = "hmac", reason = "HMAC construction used by hkdf and rfc6979." },
+    { crate = "hybrid-array", reason = "Fixed arrays used by digest 0.11 and elliptic-curve 0.14." },
+    { crate = "inout", reason = "In-place/out-place buffer helpers used by cipher and aes." },
     { crate = "itoa", reason = "serde_json formats integers with it." },
     { crate = "js-sys", reason = "Standard ECMAScript bindings used at the agent-comms-wasm boundary." },
+    { crate = "libc", reason = "Platform C bindings used by getrandom on Unix targets." },
     { crate = "memchr", reason = "serde_json scans strings with it." },
+    { crate = "minicbor", reason = "Canonical CBOR codec used by wire-mesh-wire and wire-mesh-core." },
+    { crate = "num-traits", reason = "Numeric traits used by crypto-bigint in wasm/crypto dependencies." },
+    { crate = "opaque-debug", reason = "Redacted Debug formatting used by RustCrypto cipher and digest types." },
+    { crate = "p256", reason = "NIST P-256 ECDSA and ECDH shared with wire-mesh-core." },
+    { crate = "pin-project-lite", reason = "Pin projection macro used by futures-util." },
+    { crate = "polyval", reason = "POLYVAL universal hash used by ghash in aes-gcm." },
+    { crate = "ppv-lite86", reason = "SIMD vector helpers used by rand_chacha." },
+    { crate = "primefield", reason = "Prime-field arithmetic helpers used by p256." },
+    { crate = "primeorder", reason = "Prime-order Weierstrass curve formulas used by p256." },
     { crate = "proc-macro2", reason = "Token stream support for serde_derive, syn, and trilean-json-shape-derive." },
     { crate = "quote", reason = "Quasiquoting macros used by derive and wasm-bindgen proc-macros." },
+    { crate = "r-efi", reason = "UEFI definitions transitive under wasi/getrandom target graphs." },
+    { crate = "rand", reason = "RNG trait facade used by wire-mesh-core." },
+    { crate = "rand_chacha", reason = "ChaCha PRNG used by rand." },
+    { crate = "rand_core", reason = "RNG core traits used by ed25519-dalek and p256/rfc6979." },
+    { crate = "rfc6979", reason = "Deterministic ECDSA nonce generation used by ecdsa and p256." },
+    { crate = "rustc_version", reason = "Rustc version probe used by curve25519-dalek build script." },
     { crate = "rustversion", reason = "Compiler version check used internally by wasm-bindgen." },
+    { crate = "sec1", reason = "SEC1 elliptic-curve key codec used by p256 and elliptic-curve." },
+    { crate = "semver", reason = "SemVer parser used by rustc_version." },
     { crate = "serde", reason = "Serialisation framework used by domain types and JSON boundaries." },
     { crate = "serde_core", reason = "The serialisation traits serde_json is written against." },
     { crate = "serde_derive", reason = "Derive macros for serde Serialize/Deserialize." },
     { crate = "serde_json", reason = "Reads the JSON the corpus and its manifest are written in." },
+    { crate = "sha1", reason = "Legacy SHA-1 hash used strictly in agent-comms-core X.509 SKI compat." },
+    { crate = "sha2", reason = "SHA-256 hash used by agent-comms-core and wire-mesh-core." },
+    { crate = "signature", reason = "Signing and verifying traits used by ecdsa and ed25519." },
+    { crate = "slab", reason = "Pre-allocated slab storage used by futures-util." },
+    { crate = "spki", reason = "SubjectPublicKeyInfo DER codec used by ecdsa and p256." },
+    { crate = "subtle", reason = "Constant-time primitives used by RustCrypto crates." },
     { crate = "syn", reason = "Rust syntax parser used by derive and wasm-bindgen proc-macros." },
     { crate = "trilean-json-shape", reason = "Schema validation, normalisation, JSON Schema, and TS declaration generator." },
     { crate = "trilean-json-shape-derive", reason = "Derive macro implementing trilean_json_shape::Shape." },
     { crate = "trilean-json-shape-pattern", reason = "Pattern matching helper used internally by trilean-json-shape." },
+    { crate = "typenum", reason = "Type-level integers used by generic-array and hybrid-array." },
     { crate = "unicode-ident", reason = "Unicode identifier validation used by syn and proc-macro2." },
+    { crate = "universal-hash", reason = "Universal hash traits used by ghash and polyval." },
+    { crate = "version_check", reason = "Compiler version probe used by generic-array build script." },
+    { crate = "wasi", reason = "WASI target bindings transitive under getrandom 0.2." },
     { crate = "wasm-bindgen", reason = "Rust/Wasm-to-JS ABI generator for agent-comms-wasm." },
     { crate = "wasm-bindgen-macro", reason = "Proc-macro attribute #[wasm_bindgen] for agent-comms-wasm." },
     { crate = "wasm-bindgen-macro-support", reason = "Codegen helper for wasm-bindgen-macro." },
     { crate = "wasm-bindgen-shared", reason = "Shared ABI metadata between wasm-bindgen and its proc-macro." },
     { crate = "wasm-npm", reason = "Generator building the npm-consumable generated/ glue and #init loaders." },
+    { crate = "wire-mesh-core", reason = "Wire-mesh protocol domain logic and Identity port shared with agent-comms-core." },
+    { crate = "wire-mesh-wire", reason = "Wire-mesh canonical CBOR codec and capability token wire types." },
+    { crate = "wnaf", reason = "Windowed NAF scalar multiplication used by primeorder and p256." },
     { crate = "xtask", reason = "Workspace build task invoking wasm-npm and emitting generated/ schemas and core wrappers." },
+    { crate = "zerocopy", reason = "Zero-copy byte conversions used by ppv-lite86." },
+    { crate = "zeroize", reason = "Memory zeroization on drop for secret keys and scalars." },
     { crate = "zmij", reason = "serde_json formats floating point numbers with it." },
+]
+skip = [
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10 (used by ed25519-dalek 2.2) uses block-buffer 0.10 while digest 0.11 (p256 0.14 / sha2 0.11) uses 0.12." },
+    { crate = "cpufeatures@0.2.17", reason = "aes 0.8 and sha2 0.10 use cpufeatures 0.2 while sha2 0.11 uses 0.3." },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 / aead 0.5 use crypto-common 0.1 while digest 0.11 uses 0.2." },
+    { crate = "digest@0.10.7", reason = "ed25519-dalek 2.2 pins digest 0.10 while p256 0.14 / sha2 0.11 / sha1 0.11 use digest 0.11." },
+    { crate = "getrandom@0.2.17", reason = "rand_core 0.6 (ed25519-dalek / rand 0.8) uses getrandom 0.2 while crypto-bigint / rfc6979 0.6 pull getrandom 0.4." },
+    { crate = "rand_core@0.6.4", reason = "ed25519-dalek 2.2 / rand 0.8 use rand_core 0.6 while signature 3.0 / ecdsa 0.17 / rfc6979 0.6 pull rand_core 0.10." },
+    { crate = "sha2@0.10.9", reason = "ed25519-dalek 2.2 depends on sha2 0.10 while wire-mesh-core HKDF, p256 0.14, and agent-comms-core use sha2 0.11." },
+    { crate = "signature@2.2.0", reason = "ed25519 2.2 uses signature 2.2 while ecdsa 0.17 uses signature 3.0." },
+    { crate = "syn@2.0.119", reason = "curve25519-dalek-derive uses syn 2 while serde_derive, async-trait, and wasm-bindgen use syn 3." },
 ]
 
 [sources]

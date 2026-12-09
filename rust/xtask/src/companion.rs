@@ -6,16 +6,20 @@ use std::path::Path;
 use agent_comms_core::bind_retry::{
     BECOME_COORDINATOR_BIND_RETRIES, BECOME_COORDINATOR_BIND_RETRY_DELAY_MS,
 };
+use agent_comms_core::data_directory::DATA_DIR_ENV_VAR;
 use agent_comms_core::display_name::SHORT_ID_LENGTH;
 use agent_comms_core::gossip_extensions::{
     AGENT_SELF_GOSSIP_KEY, DEFAULT_PRESENCE_STALE_AFTER_MS, HOSTED_ROOMS_GOSSIP_KEY,
     PRESENCE_GOSSIP_KEY, PRESENCE_READVERTISE_INTERVAL_MS,
 };
+use agent_comms_core::identity::CERTIFICATE_VALIDITY_MS;
+use agent_comms_core::issuer_identity_file::IDENTITY_RECORD_UNUSABLE;
 use agent_comms_core::mesh_store_shared::{
     COORDINATOR_HOST, DEFAULT_HUB_URL, DM_SEND_GRANT_LIFETIME_MS, HUB_URL_ENV_VAR,
     MAX_PENDING_ROOM_REQUESTS_PER_MEMBER, MAX_QUEUED_DELIVERIES_PER_AGENT,
     PENDING_ROOM_REQUEST_TTL_MS, ROOM_TOKEN_LIFETIME_MS,
 };
+use agent_comms_core::pid_lock_file::{WRITE_LOCK_TIMEOUT, WRITE_LOCK_WAIT_MS};
 use agent_comms_core::request_timeouts::{
     APPROVAL_RESPONSE_GRACE_MS, ROOM_JOIN_APPROVAL_TIMEOUT_MS, ROOM_REQUEST_TIMEOUT_MS,
 };
@@ -396,6 +400,390 @@ export const buildProjectTree = wasm.buildProjectTree;
 export const parseDeepLink = wasm.parseDeepLink;
 export const resolveParsedDeepLink = wasm.resolveParsedDeepLink;
 export const syncUrl = wasm.syncUrl;
+
+export const DATA_DIR_ENV_VAR = {data_dir_env_var};
+export const WRITE_LOCK_WAIT_MS = {WRITE_LOCK_WAIT_MS};
+export const WRITE_LOCK_TIMEOUT = {write_lock_timeout};
+export const CERTIFICATE_VALIDITY_MS = {CERTIFICATE_VALIDITY_MS};
+export const IDENTITY_RECORD_UNUSABLE = {identity_record_unusable};
+
+export class WriteLockTimeoutError extends CommsError {{
+  file;
+  constructor(file) {{
+    super(
+      `Timed out waiting for another process to finish writing ${{file}}; nothing was written. If no other agent-comms process is running, remove ${{wasm.writeLockFor(file)}}.`,
+      WRITE_LOCK_TIMEOUT,
+    );
+    this.name = "WriteLockTimeoutError";
+    this.file = file;
+  }}
+}}
+
+export class UnusableIdentityRecordError extends CommsError {{
+  file;
+  reason;
+  constructor(file, reason) {{
+    super(
+      `${{file}} exists but does not hold a usable identity record (${{reason}}). It has been left as it was. Restore it from a backup, or move it aside to start a new identity, which changes this identity's id for every peer that knows it.`,
+      IDENTITY_RECORD_UNUSABLE,
+    );
+    this.name = "UnusableIdentityRecordError";
+    this.file = file;
+    this.reason = reason;
+  }}
+}}
+
+function unwrapWave2A(res) {{
+  if (res.ok) return res.value;
+  if (res.kind === "write_lock_timeout") throw new WriteLockTimeoutError(res.file);
+  if (res.kind === "unusable") throw new UnusableIdentityRecordError(res.file, res.reason);
+  if (res.kind === "comms") throw new CommsError(res.message, res.code);
+  if (res.kind === "host") {{
+    const err = new Error(res.message);
+    if (res.code !== undefined) err.code = res.code;
+    throw err;
+  }}
+  throw new Error(res.message);
+}}
+
+export function resolveDataDir(host, options) {{
+  return unwrapWave2A(wasm.resolveDataDir(host, options));
+}}
+
+export function writeFileAtomic(host, filePath, content, mode) {{
+  return unwrapWave2A(wasm.writeFileAtomic(host, filePath, content, mode));
+}}
+
+export function createFileExclusive(host, filePath, content, mode) {{
+  return unwrapWave2A(wasm.createFileExclusive(host, filePath, content, mode));
+}}
+
+export function isPidAlive(host, pid) {{
+  return wasm.isPidAlive(host, pid);
+}}
+
+export function liveLockHolder(host, lockFile) {{
+  return unwrapWave2A(wasm.liveLockHolder(host, lockFile));
+}}
+
+export function tryAcquireLock(host, lockFile) {{
+  return unwrapWave2A(wasm.tryAcquireLock(host, lockFile));
+}}
+
+export function releaseLockFile(host, lockFile) {{
+  return unwrapWave2A(wasm.releaseLockFile(host, lockFile));
+}}
+
+export const writeLockFor = wasm.writeLockFor;
+
+export function sleepSync(host, ms) {{
+  host.sleepMs(ms);
+}}
+
+export function withWriteLock(host, file, action) {{
+  const lockFile = wasm.writeLockFor(file);
+  const deadline = wasm.writeLockDeadline(host);
+  for (;;) {{
+    const step = unwrapWave2A(wasm.writeLockStep(host, file, deadline));
+    if (step.status === "acquired") break;
+    host.sleepMs(step.delayMs);
+  }}
+  try {{
+    return action();
+  }} finally {{
+    unwrapWave2A(wasm.releaseLockFile(host, lockFile));
+  }}
+}}
+
+export async function withWriteLockAsync(host, file, action) {{
+  const lockFile = wasm.writeLockFor(file);
+  const deadline = wasm.writeLockDeadline(host);
+  for (;;) {{
+    const step = unwrapWave2A(wasm.writeLockStep(host, file, deadline));
+    if (step.status === "acquired") break;
+    await new Promise((resolve) => setTimeout(resolve, step.delayMs));
+  }}
+  try {{
+    return action();
+  }} finally {{
+    unwrapWave2A(wasm.releaseLockFile(host, lockFile));
+  }}
+}}
+
+export async function claimLedgerLock(host, lockFile) {{
+  const deadline = wasm.ledgerLockDeadline(host);
+  for (;;) {{
+    const step = unwrapWave2A(wasm.ledgerLockStep(host, lockFile, deadline));
+    if (step.status === "acquired") return;
+    await new Promise((resolve) => setTimeout(resolve, step.delayMs));
+  }}
+}}
+
+export function generateIdentity(host) {{
+  return unwrapWave2A(wasm.generateIdentity(host));
+}}
+
+export function certifyKeyPair(host, privateKeyPem) {{
+  return unwrapWave2A(wasm.certifyKeyPair(host, privateKeyPem));
+}}
+
+export const getCertificateFingerprint = wasm.getCertificateFingerprint;
+export const fingerprintDer = wasm.fingerprintDer;
+
+export function rawPublicKeyFromPrivateKey(privateKeyPem) {{
+  return unwrapWave2A(wasm.rawPublicKeyFromPrivateKey(privateKeyPem));
+}}
+
+export function pkcs8DerFromPrivateKey(privateKeyPem) {{
+  return unwrapWave2A(wasm.pkcs8DerFromPrivateKey(privateKeyPem));
+}}
+
+export function deriveDeviceId(privateKeyPem) {{
+  return unwrapWave2A(wasm.deriveDeviceId(privateKeyPem));
+}}
+
+export const isStoredIssuerKey = wasm.isStoredIssuerKey;
+
+export function readIssuerRecord(host, file, guard) {{
+  return unwrapWave2A(wasm.readIssuerRecord(host, file, guard));
+}}
+
+export function writeIssuerRecord(host, file, record) {{
+  return unwrapWave2A(wasm.writeIssuerRecord(host, file, record));
+}}
+
+export function issuerPeerIdentity(stored) {{
+  return unwrapWave2A(wasm.issuerPeerIdentity(stored));
+}}
+
+export function issuerKeyRecord(host, identity) {{
+  return unwrapWave2A(wasm.issuerKeyRecord(host, identity));
+}}
+
+export function loadOrCreateIssuerIdentity(host, file, guard) {{
+  return unwrapWave2A(wasm.loadOrCreateIssuerIdentity(host, file, guard));
+}}
+
+export const isSerializedCapabilityToken = wasm.isSerializedCapabilityToken;
+
+export function serializeToken(token) {{
+  return unwrapWave2A(wasm.serializeToken(token));
+}}
+
+export function deserializeToken(serialized) {{
+  return unwrapWave2A(wasm.deserializeToken(serialized));
+}}
+
+export function oplogDirFor(host, slot) {{
+  return unwrapWave2A(wasm.oplogDirFor(host, slot));
+}}
+
+export function loadOrCreateIdentity(host, slot) {{
+  return unwrapWave2A(wasm.loadOrCreateIdentity(host, slot));
+}}
+
+export function probeSlotOwner(host, slot) {{
+  return unwrapWave2A(wasm.probeSlotOwner(host, slot));
+}}
+
+export function loadIdentityForFront(host, slot) {{
+  return unwrapWave2A(wasm.loadIdentityForFront(host, slot));
+}}
+
+export function releaseIdentityLock(host, slot) {{
+  return unwrapWave2A(wasm.releaseIdentityLock(host, slot));
+}}
+
+async function waitForConcurrentCreate(host, slot) {{
+  const deadline = wasm.concurrentCreateDeadline(host);
+  for (;;) {{
+    const step = unwrapWave2A(wasm.concurrentCreateStep(host, slot, deadline));
+    if (step.status === "done") return;
+    await new Promise((resolve) => setTimeout(resolve, step.delayMs));
+  }}
+}}
+
+async function runSlotTokenUpdate(host, slot, requireIdentity, applyFn) {{
+  if (unwrapWave2A(wasm.isSlotEphemeral(host, slot))) {{
+    applyFn();
+    return;
+  }}
+  if (requireIdentity) {{
+    await waitForConcurrentCreate(host, slot);
+  }}
+  const idFile = unwrapWave2A(wasm.slotIdentityFile(host, slot));
+  await withWriteLockAsync(host, idFile, applyFn);
+}}
+
+export function loadRoomTokens(host, slot) {{
+  return unwrapWave2A(wasm.loadRoomTokens(host, slot));
+}}
+
+export async function saveRoomToken(host, slot, roomPath, token) {{
+  await runSlotTokenUpdate(host, slot, true, () =>
+    unwrapWave2A(wasm.applySaveRoomToken(host, slot, roomPath, token)),
+  );
+}}
+
+export async function deleteRoomToken(host, slot, roomPath) {{
+  await runSlotTokenUpdate(host, slot, false, () =>
+    unwrapWave2A(wasm.applyDeleteRoomToken(host, slot, roomPath)),
+  );
+}}
+
+export function loadGroupTokens(host, slot) {{
+  return unwrapWave2A(wasm.loadGroupTokens(host, slot));
+}}
+
+export async function saveGroupToken(host, slot, groupPath, token) {{
+  await runSlotTokenUpdate(host, slot, true, () =>
+    unwrapWave2A(wasm.applySaveGroupToken(host, slot, groupPath, token)),
+  );
+}}
+
+export async function deleteGroupToken(host, slot, groupPath) {{
+  await runSlotTokenUpdate(host, slot, false, () =>
+    unwrapWave2A(wasm.applyDeleteGroupToken(host, slot, groupPath)),
+  );
+}}
+
+export function loadIssuedRoomGrant(host, slot, roomPath, memberDeviceHex) {{
+  return unwrapWave2A(wasm.loadIssuedRoomGrant(host, slot, roomPath, memberDeviceHex));
+}}
+
+export async function saveIssuedRoomGrant(host, slot, roomPath, memberDeviceHex, tokenId) {{
+  await runSlotTokenUpdate(host, slot, true, () =>
+    unwrapWave2A(wasm.applySaveIssuedRoomGrant(host, slot, roomPath, memberDeviceHex, tokenId)),
+  );
+}}
+
+export async function deleteIssuedRoomGrant(host, slot, roomPath, memberDeviceHex) {{
+  await runSlotTokenUpdate(host, slot, false, () =>
+    unwrapWave2A(wasm.applyDeleteIssuedRoomGrant(host, slot, roomPath, memberDeviceHex)),
+  );
+}}
+
+export function loadGatewayTrust(host, location) {{
+  return unwrapWave2A(wasm.loadGatewayTrust(host, location));
+}}
+
+export function saveGatewayTrust(host, location, trust) {{
+  return unwrapWave2A(wasm.saveGatewayTrust(host, location, trust));
+}}
+
+export function gatewayTrustStamp(host, location) {{
+  return unwrapWave2A(wasm.gatewayTrustStamp(host, location));
+}}
+
+export function loadConnectionCodeLedger(host, slot) {{
+  return unwrapWave2A(wasm.loadConnectionCodeLedger(host, slot));
+}}
+
+export function saveConnectionCodeLedger(host, slot, ledger) {{
+  return unwrapWave2A(wasm.saveConnectionCodeLedger(host, slot, ledger));
+}}
+
+export function userIdentityDir(host, options) {{
+  return unwrapWave2A(wasm.userIdentityDir(host, options));
+}}
+
+export function loadOrCreateUserIdentity(host, options) {{
+  return unwrapWave2A(wasm.loadOrCreateUserIdentity(host, options));
+}}
+
+export async function loadOrCreateLedgerWriterNonce(host, options, generate) {{
+  const existing = unwrapWave2A(wasm.readExistingLedgerWriterNonce(host, options));
+  if (existing !== undefined) return existing;
+  const file = unwrapWave2A(wasm.userIdentityFile(host, options));
+  return withWriteLockAsync(host, file, () => {{
+    const again = unwrapWave2A(wasm.readExistingLedgerWriterNonce(host, options));
+    if (again !== undefined) return again;
+    return unwrapWave2A(wasm.applyLedgerWriterNonce(host, options, Uint8Array.from(generate())));
+  }});
+}}
+
+export function readLegacyIssuedGrants(host, options) {{
+  return unwrapWave2A(wasm.readLegacyIssuedGrants(host, options));
+}}
+
+export async function clearLegacyIssuedGrants(host, options, migrated) {{
+  const file = unwrapWave2A(wasm.userIdentityFile(host, options));
+  await withWriteLockAsync(host, file, () =>
+    unwrapWave2A(wasm.applyClearLegacyIssuedGrants(host, options, migrated)),
+  );
+}}
+
+export function loadUserDisplayName(host, options) {{
+  return unwrapWave2A(wasm.loadUserDisplayName(host, options));
+}}
+
+export async function saveUserDisplayName(host, options, displayName) {{
+  const file = unwrapWave2A(wasm.userIdentityFile(host, options));
+  await withWriteLockAsync(host, file, () =>
+    unwrapWave2A(wasm.applySaveUserDisplayName(host, options, displayName)),
+  );
+}}
+
+export function readAccountContents(host, options) {{
+  return unwrapWave2A(wasm.readAccountContents(host, options));
+}}
+
+export function replacedUserIdentityFile(host, options, replaced) {{
+  return unwrapWave2A(wasm.replacedUserIdentityFile(host, options, replaced));
+}}
+
+export async function importAccountKey(host, options, contents) {{
+  const prepared = unwrapWave2A(wasm.prepareImportAccountKey(host, options, contents));
+  const file = unwrapWave2A(wasm.userIdentityFile(host, options));
+  return withWriteLockAsync(host, file, () =>
+    unwrapWave2A(wasm.applyImportAccountKey(host, options, contents, prepared)),
+  );
+}}
+
+export function machineIdentityFile(host, options) {{
+  return unwrapWave2A(wasm.machineIdentityFile(host, options));
+}}
+
+export function loadOrCreateMachineIdentity(host, options) {{
+  return unwrapWave2A(wasm.loadOrCreateMachineIdentity(host, options));
+}}
+
+export function loadMachineDisplayName(host, options) {{
+  return unwrapWave2A(wasm.loadMachineDisplayName(host, options));
+}}
+
+export async function saveMachineDisplayName(host, options, displayName) {{
+  const file = unwrapWave2A(wasm.machineIdentityFile(host, options));
+  await withWriteLockAsync(host, file, () =>
+    unwrapWave2A(wasm.applySaveMachineDisplayName(host, options, displayName)),
+  );
+}}
+
+export function createPetnames(host, location) {{
+  const file =
+    location === undefined
+      ? undefined
+      : unwrapWave2A(wasm.petnamesFilePath(host, location));
+  const memory = new Map();
+  return {{
+    list: () =>
+      file === undefined
+        ? new Map(memory)
+        : new Map(unwrapWave2A(wasm.petnamesListFile(host, file))),
+    set: (deviceHex, name) => {{
+      if (file !== undefined) {{
+        return unwrapWave2A(wasm.petnamesSetFile(host, file, deviceHex, name));
+      }}
+      const [device, label] = unwrapWave2A(wasm.petnamesValidateSet(deviceHex, name));
+      memory.set(device, label);
+      return label;
+    }},
+    clear: (deviceHex) =>
+      file === undefined
+        ? memory.delete(deviceHex.toLowerCase())
+        : unwrapWave2A(wasm.petnamesClearFile(host, file, deviceHex)),
+  }};
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -413,6 +801,9 @@ export const syncUrl = wasm.syncUrl;
         cookie_prefix = js_str(ACCESS_COOKIE_PREFIX),
         query_param = js_str(ACCESS_QUERY_PARAM),
         hosted_origin = js_str(HOSTED_DASHBOARD_ORIGIN),
+        data_dir_env_var = js_str(DATA_DIR_ENV_VAR),
+        write_lock_timeout = js_str(WRITE_LOCK_TIMEOUT),
+        identity_record_unusable = js_str(IDENTITY_RECORD_UNUSABLE),
     )
 }
 
@@ -805,6 +1196,367 @@ export declare function syncUrl(state: {
   readonly currentRoom?: string | null | undefined;
   readonly dmTarget?: string | null | undefined;
 }): string;
+
+export interface HostStat {
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly isDir: boolean;
+}
+
+export interface HostAdapter {
+  readonly pathStyle: () => "posix" | "windows";
+  readonly homeDir: () => string;
+  readonly envVar: (name: string) => string | undefined;
+  readonly hostname: () => string;
+  readonly pid: () => number;
+  readonly isPidAlive: (pid: number) => boolean;
+  readonly processStartMarker: (pid: number) => string | undefined;
+  readonly nowMs: () => number;
+  readonly fillRandom: (dest: Uint8Array) => void;
+  readonly sleepMs: (ms: number) => void;
+  readonly logStderr: (message: string) => void;
+  readonly exists: (path: string) => boolean;
+  readonly readText: (path: string) => string;
+  readonly writeText: (path: string, content: string, mode: number | undefined) => void;
+  readonly rename: (from: string, to: string) => void;
+  readonly link: (src: string, dst: string) => void;
+  readonly unlink: (path: string) => void;
+  readonly rmForce: (path: string) => void;
+  readonly mkdirP: (dir: string, mode: number | undefined) => void;
+  readonly stat: (path: string) => HostStat;
+}
+
+export declare const DATA_DIR_ENV_VAR: "AGENT_COMMS_DATA_DIR";
+export interface CoreDataDirectoryLocation {
+  dataDir?: string;
+}
+export declare function resolveDataDir(
+  host: HostAdapter,
+  options?: Readonly<{
+    dir?: string | undefined;
+    env?: Readonly<Record<string, string | undefined>>;
+  }>,
+): string;
+
+export declare function writeFileAtomic(
+  host: HostAdapter,
+  filePath: string,
+  content: string,
+  mode: number,
+): void;
+export declare function createFileExclusive(
+  host: HostAdapter,
+  filePath: string,
+  content: string,
+  mode: number,
+): boolean;
+
+export declare const WRITE_LOCK_WAIT_MS: number;
+export declare const WRITE_LOCK_TIMEOUT: "WRITE_LOCK_TIMEOUT";
+export declare class WriteLockTimeoutError extends CommsError {
+  readonly file: string;
+  constructor(file: string);
+}
+export declare function isPidAlive(host: HostAdapter, pid: number): boolean;
+export declare function liveLockHolder(host: HostAdapter, lockFile: string): number | undefined;
+export declare function tryAcquireLock(
+  host: HostAdapter,
+  lockFile: string,
+): { acquired: true } | { acquired: false; heldBy: number | undefined };
+export declare function releaseLockFile(host: HostAdapter, lockFile: string): void;
+export declare function writeLockFor(file: string): string;
+export declare function sleepSync(host: HostAdapter, ms: number): void;
+export declare function withWriteLock<T>(host: HostAdapter, file: string, action: () => T): T;
+export declare function withWriteLockAsync<T>(
+  host: HostAdapter,
+  file: string,
+  action: () => T,
+): Promise<T>;
+export declare function claimLedgerLock(host: HostAdapter, lockFile: string): Promise<void>;
+
+export declare const CERTIFICATE_VALIDITY_MS: number;
+export interface CorePeerIdentity {
+  privateKey: string;
+  certificate: string;
+  fingerprint: string;
+  deviceId: Uint8Array<ArrayBuffer>;
+}
+export declare function generateIdentity(host: HostAdapter): CorePeerIdentity;
+export declare function certifyKeyPair(
+  host: HostAdapter,
+  privateKeyPem: string,
+): CorePeerIdentity;
+export declare function getCertificateFingerprint(certificate: string): string;
+export declare function fingerprintDer(der: Uint8Array): string;
+export declare function rawPublicKeyFromPrivateKey(privateKeyPem: string): Uint8Array<ArrayBuffer>;
+export declare function pkcs8DerFromPrivateKey(privateKeyPem: string): Uint8Array<ArrayBuffer>;
+export declare function deriveDeviceId(privateKeyPem: string): Uint8Array<ArrayBuffer>;
+
+export declare const IDENTITY_RECORD_UNUSABLE: "IDENTITY_RECORD_UNUSABLE";
+export interface CoreStoredIssuerKey {
+  privateKey: string;
+  certificate: string;
+  expiresAt: string;
+}
+export declare class UnusableIdentityRecordError extends CommsError {
+  readonly file: string;
+  readonly reason: string;
+  constructor(file: string, reason: string);
+}
+export declare function isStoredIssuerKey(value: unknown): value is CoreStoredIssuerKey;
+export declare function readIssuerRecord<T>(
+  host: HostAdapter,
+  file: string,
+  guard: (value: unknown) => value is T,
+): T | undefined;
+export declare function writeIssuerRecord(
+  host: HostAdapter,
+  file: string,
+  record: Readonly<CoreStoredIssuerKey>,
+): void;
+export declare function issuerPeerIdentity(stored: Readonly<CoreStoredIssuerKey>): CorePeerIdentity;
+export declare function issuerKeyRecord(
+  host: HostAdapter,
+  identity: Readonly<{ privateKey: string; certificate: string }>,
+): CoreStoredIssuerKey;
+export declare function loadOrCreateIssuerIdentity(
+  host: HostAdapter,
+  file: string,
+  guard: (value: unknown) => value is CoreStoredIssuerKey,
+): CorePeerIdentity;
+
+export interface CoreIdentitySlot extends CoreDataDirectoryLocation {
+  harness: string;
+  cwd: string;
+  dir?: string;
+}
+export type CoreSerializedCapabilityToken = [
+  string,
+  { "1"?: number; "4"?: string; [key: string]: unknown },
+  string | null,
+  string,
+];
+export type CoreCapabilityToken = [
+  Uint8Array<ArrayBuffer>,
+  { "1"?: number; "4"?: Uint8Array<ArrayBuffer>; [key: string]: unknown },
+  Uint8Array<ArrayBuffer> | null,
+  Uint8Array<ArrayBuffer>,
+];
+export type CoreCapabilityTokenInput = [
+  Uint8Array,
+  { "1"?: number | undefined; "4"?: Uint8Array | undefined; [key: string]: unknown },
+  Uint8Array | null,
+  Uint8Array,
+];
+export declare function isSerializedCapabilityToken(
+  value: unknown,
+): value is CoreSerializedCapabilityToken;
+export declare function serializeToken(token: CoreCapabilityTokenInput): CoreSerializedCapabilityToken;
+export declare function deserializeToken(
+  serialized: CoreSerializedCapabilityToken,
+): CoreCapabilityToken;
+export declare function oplogDirFor(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): string;
+export declare function loadOrCreateIdentity(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): CorePeerIdentity;
+export declare function probeSlotOwner(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): number | undefined;
+export declare function loadIdentityForFront(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): CorePeerIdentity;
+export declare function releaseIdentityLock(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): void;
+export declare function loadRoomTokens(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): Record<string, CoreCapabilityToken>;
+export declare function saveRoomToken(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  roomPath: string,
+  token: CoreCapabilityTokenInput,
+): Promise<void>;
+export declare function deleteRoomToken(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  roomPath: string,
+): Promise<void>;
+export declare function loadGroupTokens(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): Record<string, CoreCapabilityToken>;
+export declare function saveGroupToken(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  groupPath: string,
+  token: CoreCapabilityTokenInput,
+): Promise<void>;
+export declare function deleteGroupToken(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  groupPath: string,
+): Promise<void>;
+export declare function loadIssuedRoomGrant(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  roomPath: string,
+  memberDeviceHex: string,
+): Uint8Array<ArrayBuffer> | undefined;
+export declare function saveIssuedRoomGrant(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  roomPath: string,
+  memberDeviceHex: string,
+  tokenId: Uint8Array,
+): Promise<void>;
+export declare function deleteIssuedRoomGrant(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  roomPath: string,
+  memberDeviceHex: string,
+): Promise<void>;
+export interface CoreLoadedGatewayTrust {
+  devices: string[];
+  principals: string[];
+  machines: string[];
+}
+export declare function loadGatewayTrust(
+  host: HostAdapter,
+  location: Readonly<Pick<CoreIdentitySlot, "dir" | "dataDir">>,
+): CoreLoadedGatewayTrust;
+export declare function saveGatewayTrust(
+  host: HostAdapter,
+  location: Readonly<Pick<CoreIdentitySlot, "dir" | "dataDir">>,
+  trust: Readonly<CoreLoadedGatewayTrust>,
+): void;
+export declare function gatewayTrustStamp(
+  host: HostAdapter,
+  location: Readonly<Pick<CoreIdentitySlot, "dir" | "dataDir">>,
+): string;
+export interface CoreStoredConnectionCode {
+  expiresAt: string;
+  deviceId: string;
+  signature?: string;
+}
+export interface CoreConnectionCodeLedgerData {
+  issued: Record<string, CoreStoredConnectionCode>;
+  redeemed: Record<string, string>;
+}
+export declare function loadConnectionCodeLedger(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+): CoreConnectionCodeLedgerData;
+export declare function saveConnectionCodeLedger(
+  host: HostAdapter,
+  slot: Readonly<CoreIdentitySlot>,
+  ledger: Readonly<CoreConnectionCodeLedgerData>,
+): void;
+
+export interface CoreUserIdentityOptions {
+  dir?: string;
+}
+export interface CoreLegacyIssuedGrant {
+  kind: "device" | "dm";
+  subject: string;
+  tokenId: Uint8Array<ArrayBuffer>;
+}
+export interface CoreAccountContents {
+  privateKey: string;
+  displayName?: string;
+}
+export declare function userIdentityDir(
+  host: HostAdapter,
+  options?: Readonly<CoreUserIdentityOptions>,
+): string;
+export declare function loadOrCreateUserIdentity(
+  host: HostAdapter,
+  options?: Readonly<CoreUserIdentityOptions>,
+): CorePeerIdentity;
+export declare function loadOrCreateLedgerWriterNonce(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+  generate: () => Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>>;
+export declare function readLegacyIssuedGrants(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+): CoreLegacyIssuedGrant[];
+export declare function clearLegacyIssuedGrants(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+  migrated: readonly Readonly<{
+    kind: "device" | "dm";
+    subject: string;
+    tokenId: Uint8Array;
+  }>[],
+): Promise<void>;
+export declare function loadUserDisplayName(
+  host: HostAdapter,
+  options?: Readonly<CoreUserIdentityOptions>,
+): string | undefined;
+export declare function saveUserDisplayName(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+  displayName: string | undefined,
+): Promise<void>;
+export declare function readAccountContents(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+): CoreAccountContents;
+export declare function replacedUserIdentityFile(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+  replaced: Readonly<{ deviceId: Uint8Array }>,
+): string;
+export declare function importAccountKey(
+  host: HostAdapter,
+  options: Readonly<CoreUserIdentityOptions> | undefined,
+  contents: Readonly<CoreAccountContents>,
+): Promise<{ identity: CorePeerIdentity; replacedFile?: string }>;
+
+export interface CoreMachineIdentityOptions {
+  dir?: string;
+}
+export declare function machineIdentityFile(
+  host: HostAdapter,
+  options?: Readonly<CoreMachineIdentityOptions>,
+): string;
+export declare function loadOrCreateMachineIdentity(
+  host: HostAdapter,
+  options?: Readonly<CoreMachineIdentityOptions>,
+): CorePeerIdentity;
+export declare function loadMachineDisplayName(
+  host: HostAdapter,
+  options?: Readonly<CoreMachineIdentityOptions>,
+): string | undefined;
+export declare function saveMachineDisplayName(
+  host: HostAdapter,
+  options: Readonly<CoreMachineIdentityOptions> | undefined,
+  displayName: string | undefined,
+): Promise<void>;
+
+export interface CorePetnamesLocation extends CoreDataDirectoryLocation {
+  dir?: string | undefined;
+}
+export interface CorePetnamesStore {
+  list: () => Map<string, string>;
+  set: (deviceHex: string, name: string) => string;
+  clear: (deviceHex: string) => boolean;
+}
+export declare function createPetnames(
+  host: HostAdapter,
+  location?: Readonly<CorePetnamesLocation>,
+): CorePetnamesStore;
 "#
     .to_owned()
 }
