@@ -3,11 +3,14 @@
 use std::fs;
 use std::path::Path;
 
+use agent_comms_core::account_bundle::{ACCOUNT_BUNDLE_PREFIX, MIN_ACCOUNT_PASSPHRASE_LENGTH};
 use agent_comms_core::bind_retry::{
     BECOME_COORDINATOR_BIND_RETRIES, BECOME_COORDINATOR_BIND_RETRY_DELAY_MS,
 };
+use agent_comms_core::connection_code::DEFAULT_CONNECTION_CODE_TTL_MS;
 use agent_comms_core::data_directory::DATA_DIR_ENV_VAR;
 use agent_comms_core::display_name::SHORT_ID_LENGTH;
+use agent_comms_core::gateway_trust::TRUST_FILE_RECHECK_INTERVAL_MS;
 use agent_comms_core::gossip_extensions::{
     AGENT_SELF_GOSSIP_KEY, DEFAULT_PRESENCE_STALE_AFTER_MS, HOSTED_ROOMS_GOSSIP_KEY,
     PRESENCE_GOSSIP_KEY, PRESENCE_READVERTISE_INTERVAL_MS,
@@ -433,10 +436,20 @@ export class UnusableIdentityRecordError extends CommsError {{
   }}
 }}
 
+export class ConnectionCodeError extends Error {{
+  reason;
+  constructor(reason, message) {{
+    super(message);
+    this.name = "ConnectionCodeError";
+    this.reason = reason;
+  }}
+}}
+
 function unwrapWave2A(res) {{
   if (res.ok) return res.value;
   if (res.kind === "write_lock_timeout") throw new WriteLockTimeoutError(res.file);
   if (res.kind === "unusable") throw new UnusableIdentityRecordError(res.file, res.reason);
+  if (res.kind === "connection_code") throw new ConnectionCodeError(res.reason, res.message);
   if (res.kind === "comms") throw new CommsError(res.message, res.code);
   if (res.kind === "host") {{
     const err = new Error(res.message);
@@ -784,6 +797,274 @@ export function createPetnames(host, location) {{
         : unwrapWave2A(wasm.petnamesClearFile(host, file, deviceHex)),
   }};
 }}
+
+export const ACCOUNT_BUNDLE_PREFIX = {account_bundle_prefix};
+export const MIN_ACCOUNT_PASSPHRASE_LENGTH = {MIN_ACCOUNT_PASSPHRASE_LENGTH};
+export const TRUST_FILE_RECHECK_INTERVAL_MS = {TRUST_FILE_RECHECK_INTERVAL_MS};
+export const DEFAULT_CONNECTION_CODE_TTL_MS = {DEFAULT_CONNECTION_CODE_TTL_MS};
+
+export function sealAccountBundle(host, contents, passphrase) {{
+  return unwrapWave2A(wasm.sealAccountBundle(host, contents, passphrase));
+}}
+
+export function openAccountBundle(bundle, passphrase) {{
+  return unwrapWave2A(wasm.openAccountBundle(bundle, passphrase));
+}}
+
+export function sealAccountKeyForInvite(host, contents, invite) {{
+  return unwrapWave2A(wasm.sealAccountKeyForInvite(host, contents, invite));
+}}
+
+export function openAccountKeyFromInvite(sealed, invite) {{
+  return unwrapWave2A(wasm.openAccountKeyFromInvite(sealed, invite));
+}}
+
+export async function fetchPgpPublicKeyByFingerprint(fingerprint, fetchImpl = fetch) {{
+  const req = wasm.pgpKeyserverPrepare(fingerprint);
+  const response = await fetchImpl(req.url);
+  const body = response.ok ? await response.text() : "";
+  return unwrapWave2A(
+    wasm.pgpKeyserverFinish(req.segment, Boolean(response.ok), response.status, body),
+  );
+}}
+
+export class GatewayTrust {{
+  #inner;
+  #clock;
+  #backend;
+  constructor(options = {{}}) {{
+    this.#clock = options.clock ?? {{ now: () => Date.now() }};
+    if (options.backend !== undefined) {{
+      this.#backend = {{ kind: "callbacks", ...options.backend }};
+    }} else if (options.location !== undefined && options.host !== undefined) {{
+      this.#backend = {{
+        kind: "host",
+        host: options.host,
+        dir: options.location.dir,
+        dataDir: options.location.dataDir,
+      }};
+    }} else {{
+      this.#backend = undefined;
+    }}
+    this.#inner = new wasm.WasmGatewayTrust(this.#clock.now(), this.#backend);
+  }}
+  add(deviceHex) {{
+    this.#inner.add(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  remove(deviceHex) {{
+    this.#inner.remove(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  list() {{
+    return this.#inner.list(this.#clock.now(), this.#backend);
+  }}
+  isTrusted(deviceHex) {{
+    return this.#inner.isTrusted(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  isReachable(deviceHex) {{
+    return this.#inner.isReachable(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  isVouchedBy(deviceHex, kind) {{
+    return this.#inner.isVouchedBy(this.#clock.now(), this.#backend, deviceHex, kind);
+  }}
+  noteVerifiedMember(deviceHex, voucher, expiresAt) {{
+    this.#inner.noteVerifiedMember(
+      this.#clock.now(),
+      deviceHex,
+      voucher.kind,
+      voucher.issuer,
+      expiresAt,
+    );
+  }}
+  listVerifiedMembers() {{
+    return this.#inner.listVerifiedMembers(this.#clock.now(), this.#backend);
+  }}
+  addPrincipal(deviceHex) {{
+    this.#inner.addPrincipal(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  removePrincipal(deviceHex) {{
+    this.#inner.removePrincipal(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  listPrincipals() {{
+    return this.#inner.listPrincipals(this.#clock.now(), this.#backend);
+  }}
+  isTrustedPrincipal(deviceHex) {{
+    return this.#inner.isTrustedPrincipal(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  addMachine(deviceHex) {{
+    this.#inner.addMachine(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  removeMachine(deviceHex) {{
+    this.#inner.removeMachine(this.#clock.now(), this.#backend, deviceHex);
+  }}
+  listMachines() {{
+    return this.#inner.listMachines(this.#clock.now(), this.#backend);
+  }}
+  isTrustedFor(bearerHex, rootIssuerHex) {{
+    return this.#inner.isTrustedFor(this.#clock.now(), this.#backend, bearerHex, rootIssuerHex);
+  }}
+  hasAny() {{
+    return this.#inner.hasAny(this.#clock.now(), this.#backend);
+  }}
+}}
+
+export class ConnectionCodeLedger {{
+  #inner;
+  #host;
+  #signer;
+  constructor(host, slot, signer) {{
+    this.#host = host;
+    this.#signer = signer;
+    this.#inner = new wasm.WasmConnectionCodeLedger(host, slot);
+  }}
+  async generate(deviceId, options = {{}}) {{
+    const pending = unwrapWave2A(
+      this.#inner.beginGenerate(this.#host, deviceId, options.ttlMs, options.now),
+    );
+    let signature;
+    if (options.privateKeyArmored !== undefined) {{
+      if (!this.#signer) {{
+        throw new Error("Cannot sign connection code without an OpenPGP signer");
+      }}
+      signature = await this.#signer.signDetached(
+        pending.message,
+        options.privateKeyArmored,
+        options.passphrase,
+      );
+    }}
+    return unwrapWave2A(this.#inner.finishGenerate(this.#host, pending, signature));
+  }}
+  async redeem(candidate, options = {{}}) {{
+    const step = unwrapWave2A(
+      this.#inner.beginRedeem(
+        this.#host,
+        candidate,
+        options.publicKeyArmored,
+        options.expectedFingerprint,
+        options.now,
+      ),
+    );
+    if (step.done) return step.result;
+    if (!this.#signer) {{
+      throw new Error("Cannot verify signed connection code without an OpenPGP signer");
+    }}
+    const verification = await this.#signer.verifyDetached(
+      step.message,
+      candidate.signature,
+      options.publicKeyArmored,
+    );
+    return unwrapWave2A(
+      this.#inner.finishRedeemVerified(
+        this.#host,
+        candidate,
+        options.expectedFingerprint,
+        Boolean(verification.valid),
+        verification.fingerprint,
+      ),
+    );
+  }}
+}}
+
+export class FileStore {{
+  root;
+  #host;
+  constructor(root, host) {{
+    if (host === undefined) {{
+      throw new Error("FileStore requires a HostAdapter");
+    }}
+    this.#host = host;
+    this.root = root !== undefined ? root : unwrapWave2A(wasm.fileStoreDefaultRoot(host));
+  }}
+  agentPath(id) {{
+    return wasm.fileStoreAgentPath(this.#host, this.root, id);
+  }}
+  roomPath(id) {{
+    return wasm.fileStoreRoomPath(this.#host, this.root, id);
+  }}
+  roomMessagesDir(id) {{
+    return wasm.fileStoreRoomMessagesDir(this.#host, this.root, id);
+  }}
+  dmDir(a, b) {{
+    return wasm.fileStoreDmDir(this.#host, this.root, a, b);
+  }}
+  deliveryDir(id) {{
+    return wasm.fileStoreDeliveryDir(this.#host, this.root, id);
+  }}
+  identityPath(harness, cwd) {{
+    return wasm.fileStoreIdentityPath(this.#host, this.root, harness, cwd);
+  }}
+  async readIdentity(harness, cwd) {{
+    return unwrapWave2A(wasm.fileStoreReadIdentity(this.#host, this.root, harness, cwd));
+  }}
+  async writeIdentity(harness, cwd, id) {{
+    unwrapWave2A(wasm.fileStoreWriteIdentity(this.#host, this.root, harness, cwd, id));
+  }}
+  async registerAgent(opts) {{
+    return unwrapWave2A(wasm.fileStoreRegisterAgent(this.#host, this.root, opts));
+  }}
+  async getAgent(id) {{
+    return unwrapWave2A(wasm.fileStoreGetAgent(this.#host, this.root, id));
+  }}
+  async updateAgent(id, patch) {{
+    return unwrapWave2A(wasm.fileStoreUpdateAgent(this.#host, this.root, id, patch));
+  }}
+  async listAgents(requesterId) {{
+    return unwrapWave2A(wasm.fileStoreListAgents(this.#host, this.root, requesterId));
+  }}
+  async setAgentOffline(id) {{
+    unwrapWave2A(wasm.fileStoreSetAgentOffline(this.#host, this.root, id));
+  }}
+  async createRoom(opts) {{
+    return unwrapWave2A(wasm.fileStoreCreateRoom(this.#host, this.root, opts));
+  }}
+  async getRoom(id) {{
+    return unwrapWave2A(wasm.fileStoreGetRoom(this.#host, this.root, id));
+  }}
+  async listRooms(requesterId) {{
+    return unwrapWave2A(wasm.fileStoreListRooms(this.#host, this.root, requesterId));
+  }}
+  async joinRoom(roomId, agentId) {{
+    return unwrapWave2A(wasm.fileStoreJoinRoom(this.#host, this.root, roomId, agentId));
+  }}
+  async leaveRoom(roomId, agentId) {{
+    unwrapWave2A(wasm.fileStoreLeaveRoom(this.#host, this.root, roomId, agentId));
+  }}
+  async inviteToRoom(roomId, targetId, inviterId) {{
+    unwrapWave2A(
+      wasm.fileStoreInviteToRoom(this.#host, this.root, roomId, targetId, inviterId),
+    );
+  }}
+  async declineInvite(roomId, agentId, reason) {{
+    unwrapWave2A(wasm.fileStoreDeclineInvite(this.#host, this.root, roomId, agentId, reason));
+  }}
+  async kickFromRoom(roomId, targetId, kickerId) {{
+    unwrapWave2A(wasm.fileStoreKickFromRoom(this.#host, this.root, roomId, targetId, kickerId));
+  }}
+  async destroyRoom(roomId, agentId) {{
+    unwrapWave2A(wasm.fileStoreDestroyRoom(this.#host, this.root, roomId, agentId));
+  }}
+  async sendRoomMessage(roomId, from, content, options) {{
+    return unwrapWave2A(
+      wasm.fileStoreSendRoomMessage(this.#host, this.root, roomId, from, content, options),
+    );
+  }}
+  async readRoomMessages(roomId, since) {{
+    return unwrapWave2A(wasm.fileStoreReadRoomMessages(this.#host, this.root, roomId, since));
+  }}
+  async sendDm(from, to, content, streamingBehavior) {{
+    return unwrapWave2A(
+      wasm.fileStoreSendDm(this.#host, this.root, from, to, content, streamingBehavior),
+    );
+  }}
+  async deliver(agentId, event) {{
+    unwrapWave2A(wasm.fileStoreDeliver(this.#host, this.root, agentId, event));
+  }}
+  async drainDelivery(agentId) {{
+    return unwrapWave2A(wasm.fileStoreDrainDelivery(this.#host, this.root, agentId));
+  }}
+  async init() {{
+    unwrapWave2A(wasm.fileStoreInit(this.#host, this.root));
+  }}
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -804,15 +1085,20 @@ export function createPetnames(host, location) {{
         data_dir_env_var = js_str(DATA_DIR_ENV_VAR),
         write_lock_timeout = js_str(WRITE_LOCK_TIMEOUT),
         identity_record_unusable = js_str(IDENTITY_RECORD_UNUSABLE),
+        account_bundle_prefix = js_str(ACCOUNT_BUNDLE_PREFIX),
     )
 }
 
 fn core_dts() -> String {
     r#"import type {
+  AgentIdentity,
   AgentStatus,
   CommsAction,
+  ConnectionCode,
   DeliveryEvent,
+  DmMessage,
   MeshMessage,
+  MessageDelivery,
   NetworkInterface,
   Room,
   RoomMessage,
@@ -821,6 +1107,7 @@ fn core_dts() -> String {
   StandardSchemaV1,
   StreamingBehavior,
   TransientSendFailure,
+  Visibility,
 } from "./schemas.js";
 
 export declare const MAX_DISPLAY_NAME_LENGTH: number;
@@ -1216,13 +1503,16 @@ export interface HostAdapter {
   readonly fillRandom: (dest: Uint8Array) => void;
   readonly sleepMs: (ms: number) => void;
   readonly logStderr: (message: string) => void;
+  readonly writeStderr?: ((chunk: string) => void) | undefined;
   readonly exists: (path: string) => boolean;
   readonly readText: (path: string) => string;
+  readonly readDir: (dir: string) => string[];
   readonly writeText: (path: string, content: string, mode: number | undefined) => void;
   readonly rename: (from: string, to: string) => void;
   readonly link: (src: string, dst: string) => void;
   readonly unlink: (path: string) => void;
   readonly rmForce: (path: string) => void;
+  readonly rmRecursive: (path: string) => void;
   readonly mkdirP: (dir: string, mode: number | undefined) => void;
   readonly stat: (path: string) => HostStat;
 }
@@ -1557,6 +1847,224 @@ export declare function createPetnames(
   host: HostAdapter,
   location?: Readonly<CorePetnamesLocation>,
 ): CorePetnamesStore;
+
+export declare const ACCOUNT_BUNDLE_PREFIX: string;
+export declare const MIN_ACCOUNT_PASSPHRASE_LENGTH: number;
+export interface CoreAccountInviteSecret {
+  code: string;
+  expiresAt: string;
+  deviceId: string;
+}
+export declare function sealAccountBundle(
+  host: HostAdapter,
+  contents: Readonly<CoreAccountContents>,
+  passphrase: string,
+): string;
+export declare function openAccountBundle(
+  bundle: string,
+  passphrase: string,
+): CoreAccountContents;
+export declare function sealAccountKeyForInvite(
+  host: HostAdapter,
+  contents: Readonly<CoreAccountContents>,
+  invite: Readonly<CoreAccountInviteSecret>,
+): string;
+export declare function openAccountKeyFromInvite(
+  sealed: string,
+  invite: Readonly<CoreAccountInviteSecret>,
+): CoreAccountContents;
+
+export type CoreFetchLike = (url: string) => Promise<Response>;
+export declare function fetchPgpPublicKeyByFingerprint(
+  fingerprint: string,
+  fetchImpl?: CoreFetchLike,
+): Promise<string>;
+
+export declare const TRUST_FILE_RECHECK_INTERVAL_MS: number;
+export type CoreGroupKind = "principal" | "machine";
+export interface CoreVoucher {
+  kind: CoreGroupKind;
+  issuer: string;
+}
+export interface CoreVerifiedMember extends CoreVoucher {
+  device: string;
+}
+export interface CoreGatewayTrustBackend {
+  readonly stamp: () => string;
+  readonly load: () => CoreLoadedGatewayTrust;
+  readonly save: (trust: Readonly<CoreLoadedGatewayTrust>) => void;
+}
+export interface CoreGatewayTrustOptions {
+  host?: HostAdapter | undefined;
+  location?: Readonly<Pick<CoreIdentitySlot, "dir" | "dataDir">> | undefined;
+  clock?: { readonly now: () => number } | undefined;
+  backend?: CoreGatewayTrustBackend | undefined;
+}
+export declare class GatewayTrust {
+  constructor(options?: Readonly<CoreGatewayTrustOptions>);
+  add(deviceHex: string): void;
+  remove(deviceHex: string): void;
+  list(): string[];
+  isTrusted(deviceHex: string): boolean;
+  isReachable(deviceHex: string): boolean;
+  isVouchedBy(deviceHex: string, kind: CoreGroupKind): boolean;
+  noteVerifiedMember(
+    deviceHex: string,
+    voucher: Readonly<CoreVoucher>,
+    expiresAt: number,
+  ): void;
+  listVerifiedMembers(): CoreVerifiedMember[];
+  addPrincipal(deviceHex: string): void;
+  removePrincipal(deviceHex: string): void;
+  listPrincipals(): string[];
+  isTrustedPrincipal(deviceHex: string): boolean;
+  addMachine(deviceHex: string): void;
+  removeMachine(deviceHex: string): void;
+  listMachines(): string[];
+  isTrustedFor(bearerHex: string, rootIssuerHex: string): boolean;
+  hasAny(): boolean;
+}
+
+export declare const DEFAULT_CONNECTION_CODE_TTL_MS: number;
+export type CoreConnectionCodeInvalidReason =
+  | "expired"
+  | "already_redeemed"
+  | "invalid_expiry"
+  | "signature_required"
+  | "signature_missing"
+  | "signature_invalid"
+  | "fingerprint_mismatch";
+export declare class ConnectionCodeError extends Error {
+  readonly reason: CoreConnectionCodeInvalidReason;
+  constructor(reason: CoreConnectionCodeInvalidReason, message: string);
+}
+export interface CoreOpenPgpVerifyResult {
+  valid: boolean;
+  fingerprint?: string | undefined;
+}
+export interface CoreOpenPgpSigner {
+  readonly signDetached: (
+    message: string,
+    privateKeyArmored: string,
+    passphrase?: string,
+  ) => Promise<string>;
+  readonly verifyDetached: (
+    message: string,
+    signatureArmored: string,
+    publicKeyArmored: string,
+  ) => Promise<CoreOpenPgpVerifyResult>;
+}
+export interface CoreGenerateConnectionCodeOptions {
+  ttlMs?: number;
+  privateKeyArmored?: string;
+  passphrase?: string;
+  now?: number;
+}
+export interface CoreRedeemConnectionCodeOptions {
+  publicKeyArmored?: string;
+  expectedFingerprint?: string;
+  now?: number;
+}
+export interface CoreRedeemConnectionCodeResult {
+  deviceId: string;
+  fingerprint?: string;
+}
+export declare class ConnectionCodeLedger {
+  constructor(
+    host: HostAdapter,
+    slot?: Readonly<CoreIdentitySlot>,
+    signer?: CoreOpenPgpSigner,
+  );
+  generate(
+    deviceId: string,
+    options?: Readonly<CoreGenerateConnectionCodeOptions>,
+  ): Promise<ConnectionCode>;
+  redeem(
+    candidate: Readonly<ConnectionCode>,
+    options?: Readonly<CoreRedeemConnectionCodeOptions>,
+  ): Promise<CoreRedeemConnectionCodeResult>;
+}
+
+export interface CoreSendRoomMessageOptions {
+  replyTo?: string | undefined;
+  streamingBehavior?: StreamingBehavior | undefined;
+  durable?: boolean | undefined;
+}
+export interface CoreMemberDelivery {
+  member: string;
+  delivery: MessageDelivery;
+}
+export interface CoreSentRoomMessage {
+  message: RoomMessage;
+  deliveries: CoreMemberDelivery[];
+}
+export interface CoreSentDm {
+  message: DmMessage;
+  delivery: MessageDelivery;
+}
+export declare class FileStore {
+  readonly root: string;
+  constructor(root?: string, host?: HostAdapter);
+  agentPath(id: string): string;
+  roomPath(id: string): string;
+  roomMessagesDir(id: string): string;
+  dmDir(a: string, b: string): string;
+  deliveryDir(id: string): string;
+  identityPath(harness: string, cwd: string): string;
+  readIdentity(harness: string, cwd: string): Promise<{ id: string } | undefined>;
+  writeIdentity(harness: string, cwd: string, id: string): Promise<void>;
+  registerAgent(
+    opts: Readonly<{
+      name: string;
+      harness: string;
+      cwd: string;
+      pid: number;
+      visibility: Visibility;
+      tags: string[];
+    }>,
+  ): Promise<AgentIdentity>;
+  getAgent(id: string): Promise<AgentIdentity | undefined>;
+  updateAgent(
+    id: string,
+    patch: Partial<
+      Pick<AgentIdentity, "name" | "visibility" | "status" | "tags" | "pid">
+    >,
+  ): Promise<AgentIdentity>;
+  listAgents(requesterId: string): Promise<AgentIdentity[]>;
+  setAgentOffline(id: string): Promise<void>;
+  createRoom(
+    opts: Readonly<{
+      name: string;
+      type: RoomType;
+      owner: string;
+      description: string;
+    }>,
+  ): Promise<Room>;
+  getRoom(id: string): Promise<Room | undefined>;
+  listRooms(requesterId: string): Promise<Room[]>;
+  joinRoom(roomId: string, agentId: string): Promise<Room>;
+  leaveRoom(roomId: string, agentId: string): Promise<void>;
+  inviteToRoom(roomId: string, targetId: string, inviterId: string): Promise<void>;
+  declineInvite(roomId: string, agentId: string, reason: string): Promise<void>;
+  kickFromRoom(roomId: string, targetId: string, kickerId: string): Promise<void>;
+  destroyRoom(roomId: string, agentId: string): Promise<void>;
+  sendRoomMessage(
+    roomId: string,
+    from: string,
+    content: string,
+    options?: CoreSendRoomMessageOptions,
+  ): Promise<CoreSentRoomMessage>;
+  readRoomMessages(roomId: string, since?: string): Promise<RoomMessage[]>;
+  sendDm(
+    from: string,
+    to: string,
+    content: string,
+    streamingBehavior?: StreamingBehavior,
+  ): Promise<CoreSentDm>;
+  deliver(agentId: string, event: DeliveryEvent): Promise<void>;
+  drainDelivery(agentId: string): Promise<DeliveryEvent[]>;
+  init(): Promise<void>;
+}
 "#
     .to_owned()
 }

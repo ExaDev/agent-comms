@@ -1,7 +1,9 @@
 //! WebAssembly bindings exposing `agent-comms-types` schemas and `agent-comms-core` pure logic.
 
 mod wave2a;
+mod wave2b;
 pub use wave2a::*;
+pub use wave2b::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -391,18 +393,18 @@ fn shape_to_serde(value: &ShapeValue) -> serde_json::Value {
     }
 }
 
-fn js_to_shape(value: &JsValue) -> Result<ShapeValue, JsValue> {
+pub(crate) fn js_to_shape(value: &JsValue) -> Result<ShapeValue, JsValue> {
     read_shape_value(value, &mut Vec::new(), 0, &mut Budget::default())
         .map_err(|issue| js_sys::Error::new(&issue.message).into())
 }
 
-fn js_to_serde<T: DeserializeOwned>(value: &JsValue) -> Result<T, JsValue> {
+pub(crate) fn js_to_serde<T: DeserializeOwned>(value: &JsValue) -> Result<T, JsValue> {
     let shape = js_to_shape(value)?;
     serde_json::from_value(shape_to_serde(&shape))
         .map_err(|err| js_sys::Error::new(&err.to_string()).into())
 }
 
-fn serde_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+pub(crate) fn serde_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
     let json = serde_json::to_value(value).map_err(|err| js_sys::Error::new(&err.to_string()))?;
     Ok(write_shape_value(&serde_to_shape(&json)))
 }

@@ -14,4 +14,5 @@ deny = [
     { crate = "web-sys", wrappers = ["agent-comms-ui", "agent-comms-web"], reason = "Browser APIs belong to the rendering layer and the dashboard." },
     { crate = "wasm-bindgen-futures", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
     { crate = "sha1", wrappers = ["agent-comms-core"], reason = "Legacy SHA-1 only inside agent-comms-core X.509 SubjectKeyIdentifier derivation." },
+    { crate = "scrypt", wrappers = ["agent-comms-core"], reason = "Legacy passphrase-bundle key derivation confined strictly to agent-comms-core." },
 ]

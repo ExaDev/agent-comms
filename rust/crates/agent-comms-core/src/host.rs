@@ -124,14 +124,19 @@ pub trait Host {
     fn fill_random(&self, dest: &mut [u8]) -> Result<(), HostError>;
     fn sleep_ms(&self, ms: u64);
     fn log_stderr(&self, message: &str);
+    fn write_stderr(&self, chunk: &str) {
+        self.log_stderr(chunk.trim_end_matches('\n'));
+    }
 
     fn exists(&self, path: &str) -> bool;
     fn read_text(&self, path: &str) -> Result<String, HostError>;
+    fn read_dir(&self, dir: &str) -> Result<Vec<String>, HostError>;
     fn write_text(&self, path: &str, content: &str, mode: Option<u32>) -> Result<(), HostError>;
     fn rename(&self, from: &str, to: &str) -> Result<(), HostError>;
     fn link(&self, src: &str, dst: &str) -> Result<(), HostError>;
     fn unlink(&self, path: &str) -> Result<(), HostError>;
     fn rm_force(&self, path: &str) -> Result<(), HostError>;
+    fn rm_recursive(&self, path: &str) -> Result<(), HostError>;
     fn mkdir_p(&self, dir: &str, mode: Option<u32>) -> Result<(), HostError>;
     fn stat(&self, path: &str) -> Result<FileStat, HostError>;
 }
@@ -250,6 +255,7 @@ struct MemoryState {
     dir_modes: HashMap<String, u32>,
     stderr: Vec<String>,
     read_errors: HashMap<String, HostError>,
+    unlink_errors: HashMap<String, HostError>,
     fail_next_link: Option<HostError>,
     on_read: Option<OnReadHook>,
     on_link: Option<OnLinkHook>,
@@ -290,6 +296,7 @@ impl MemoryHost {
                 dir_modes: HashMap::new(),
                 stderr: Vec::new(),
                 read_errors: HashMap::new(),
+                unlink_errors: HashMap::new(),
                 fail_next_link: None,
                 on_read: None,
                 on_link: None,
@@ -347,6 +354,18 @@ impl MemoryHost {
             }
             None => {
                 st.read_errors.remove(&normalize(path));
+            }
+        }
+    }
+
+    pub fn set_unlink_error(&self, path: &str, err: Option<HostError>) {
+        let mut st = self.state.borrow_mut();
+        match err {
+            Some(e) => {
+                st.unlink_errors.insert(normalize(path), e);
+            }
+            None => {
+                st.unlink_errors.remove(&normalize(path));
             }
         }
     }
@@ -468,6 +487,10 @@ impl Host for MemoryHost {
         self.state.borrow_mut().stderr.push(message.to_owned());
     }
 
+    fn write_stderr(&self, chunk: &str) {
+        self.state.borrow_mut().stderr.push(chunk.to_owned());
+    }
+
     fn exists(&self, path: &str) -> bool {
         let key = normalize(path);
         let st = self.state.borrow();
@@ -494,6 +517,38 @@ impl Host for MemoryHost {
             .get(&key)
             .map(|f| f.content.clone())
             .ok_or_else(|| HostError::not_found(path))
+    }
+
+    fn read_dir(&self, dir: &str) -> Result<Vec<String>, HostError> {
+        let key = normalize(dir);
+        let st = self.state.borrow();
+        if st.files.contains_key(&key) {
+            return Err(HostError::new(
+                HostErrorKind::NotADirectory,
+                Some("ENOTDIR"),
+                format!("ENOTDIR: not a directory, scandir '{dir}'"),
+            ));
+        }
+        if !st.dirs.contains(&key) {
+            return Err(HostError::not_found(dir));
+        }
+        let prefix = if key == "/" {
+            "/".to_owned()
+        } else {
+            format!("{key}/")
+        };
+        let mut names = HashSet::new();
+        for path in st.files.keys().chain(st.dirs.iter()) {
+            if let Some(rest) = path.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                names.insert(rest.to_owned());
+            }
+        }
+        let mut entries: Vec<String> = names.into_iter().collect();
+        entries.sort();
+        Ok(entries)
     }
 
     fn write_text(&self, path: &str, content: &str, mode: Option<u32>) -> Result<(), HostError> {
@@ -561,6 +616,9 @@ impl Host for MemoryHost {
     fn unlink(&self, path: &str) -> Result<(), HostError> {
         let key = normalize(path);
         let mut st = self.state.borrow_mut();
+        if let Some(err) = st.unlink_errors.get(&key) {
+            return Err(err.clone());
+        }
         if st.dirs.contains(&key) {
             return Err(HostError::new(
                 HostErrorKind::PermissionDenied,
@@ -579,6 +637,25 @@ impl Host for MemoryHost {
         let mut st = self.state.borrow_mut();
         st.files.remove(&key);
         st.dirs.remove(&key);
+        Ok(())
+    }
+
+    fn rm_recursive(&self, path: &str) -> Result<(), HostError> {
+        let key = normalize(path);
+        let prefix = if key == "/" {
+            "/".to_owned()
+        } else {
+            format!("{key}/")
+        };
+        let mut st = self.state.borrow_mut();
+        st.files.retain(|p, _| p != &key && !p.starts_with(&prefix));
+        st.dirs.retain(|p| p != &key && !p.starts_with(&prefix));
+        st.dir_modes
+            .retain(|p, _| p != &key && !p.starts_with(&prefix));
+        st.read_errors
+            .retain(|p, _| p != &key && !p.starts_with(&prefix));
+        st.unlink_errors
+            .retain(|p, _| p != &key && !p.starts_with(&prefix));
         Ok(())
     }
 

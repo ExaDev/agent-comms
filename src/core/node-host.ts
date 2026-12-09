@@ -55,8 +55,12 @@ export const nodeHost: HostAdapter = {
   logStderr: (message: string): void => {
     console.error(message);
   },
+  writeStderr: (chunk: string): void => {
+    process.stderr.write(chunk);
+  },
   exists: (filePath: string): boolean => fs.existsSync(filePath),
   readText: (filePath: string): string => fs.readFileSync(filePath, "utf-8"),
+  readDir: (dir: string): string[] => fs.readdirSync(dir),
   writeText: (
     filePath: string,
     content: string,
@@ -79,6 +83,9 @@ export const nodeHost: HostAdapter = {
   },
   rmForce: (filePath: string): void => {
     fs.rmSync(filePath, { force: true });
+  },
+  rmRecursive: (filePath: string): void => {
+    fs.rmSync(filePath, { recursive: true, force: true });
   },
   mkdirP: (dir: string, mode: number | undefined): void => {
     if (mode === undefined) {

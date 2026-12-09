@@ -21,6 +21,22 @@ impl<T> From<Vec<(String, T)>> for OrderedMap<T> {
     }
 }
 
+impl<T> OrderedMap<T> {
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&T> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn set(&mut self, key: impl Into<String>, value: T) {
+        let key = key.into();
+        if let Some((_, slot)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            *slot = value;
+        } else {
+            self.0.push((key, value));
+        }
+    }
+}
+
 impl<T> Deref for OrderedMap<T> {
     type Target = Vec<(String, T)>;
     fn deref(&self) -> &Self::Target {

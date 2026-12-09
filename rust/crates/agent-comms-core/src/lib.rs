@@ -1,16 +1,21 @@
 //! Sans-IO domain logic, formatting, authorisation, and pure helpers for `agent-comms`.
 
+pub mod account_bundle;
 pub mod agent_table;
 pub mod atomic_file;
 pub mod bind_retry;
 pub mod bridge_pure;
 pub mod claude_command;
+pub mod comms_store;
+pub mod connection_code;
 pub mod dashboard_pure;
 pub mod data_directory;
 pub mod default_command;
 pub mod delegation_policy;
 pub mod display_name;
 pub mod error_reporting;
+pub mod file_store;
+pub mod gateway_trust;
 pub mod gossip_extensions;
 pub mod host;
 pub mod identity;
@@ -20,10 +25,12 @@ pub mod ledger_lock;
 pub mod machine_identity;
 pub mod machine_list_groups;
 pub mod mesh_store_shared;
+pub mod nanoid;
 pub mod ordered_json;
 pub mod ordering;
 pub mod peer_link_error;
 pub mod petnames;
+pub mod pgp_keyserver;
 pub mod pid_lock_file;
 pub mod relay_selection;
 pub mod request_timeouts;

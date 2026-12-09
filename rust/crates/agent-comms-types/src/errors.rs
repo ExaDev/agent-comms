@@ -16,6 +16,9 @@ pub const CODE_NOT_OWNER: &str = "NOT_OWNER";
 pub const CODE_NOT_MEMBER: &str = "NOT_MEMBER";
 pub const CODE_INVALID_POLICY: &str = "INVALID_POLICY";
 pub const CODE_AMBIGUOUS_ROOM_NAME: &str = "AMBIGUOUS_ROOM_NAME";
+pub const CODE_WEAK_PASSPHRASE: &str = "WEAK_PASSPHRASE";
+pub const CODE_INVALID_BUNDLE: &str = "INVALID_BUNDLE";
+pub const CODE_WRONG_PASSPHRASE: &str = "WRONG_PASSPHRASE";
 
 /// Domain error raised by agent-comms operations; `code` stays an open string so peer-returned codes pass through unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]

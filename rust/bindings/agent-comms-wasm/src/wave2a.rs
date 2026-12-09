@@ -54,11 +54,11 @@ thread_local! {
     static SLOT_STORE: RefCell<SlotStore> = RefCell::new(SlotStore::new());
 }
 
-fn prop_get(obj: &JsValue, key: &str) -> Result<JsValue, JsValue> {
+pub(crate) fn prop_get(obj: &JsValue, key: &str) -> Result<JsValue, JsValue> {
     Reflect::get(obj, &JsValue::from_str(key))
 }
 
-fn prop_set(obj: &Object, key: &str, value: &JsValue) {
+pub(crate) fn prop_set(obj: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(obj, &JsValue::from_str(key), value);
 }
 
@@ -78,10 +78,10 @@ fn js_val_to_host_err(err: JsValue) -> HostError {
     HostError::new(kind, code, message)
 }
 
-struct JsHost<'a>(&'a Object);
+pub(crate) struct JsHost<'a>(pub(crate) &'a Object);
 
 impl<'a> JsHost<'a> {
-    fn invoke(&self, method: &str, args: &[&JsValue]) -> Result<JsValue, HostError> {
+    pub(crate) fn invoke(&self, method: &str, args: &[&JsValue]) -> Result<JsValue, HostError> {
         let fn_val =
             Reflect::get(self.0, &JsValue::from_str(method)).map_err(js_val_to_host_err)?;
         let func = fn_val
@@ -170,6 +170,16 @@ impl Host for JsHost<'_> {
         let _ = self.invoke("logStderr", &[&JsValue::from_str(message)]);
     }
 
+    fn write_stderr(&self, chunk: &str) {
+        if let Ok(fn_val) = Reflect::get(self.0, &JsValue::from_str("writeStderr"))
+            && fn_val.is_function()
+        {
+            let _ = self.invoke("writeStderr", &[&JsValue::from_str(chunk)]);
+        } else {
+            self.log_stderr(chunk.trim_end_matches('\n'));
+        }
+    }
+
     fn exists(&self, path: &str) -> bool {
         self.invoke("exists", &[&JsValue::from_str(path)])
             .ok()
@@ -181,6 +191,22 @@ impl Host for JsHost<'_> {
         self.invoke("readText", &[&JsValue::from_str(path)])?
             .as_string()
             .ok_or_else(|| HostError::other("host.readText did not return a string"))
+    }
+
+    fn read_dir(&self, dir: &str) -> Result<Vec<String>, HostError> {
+        let res = self.invoke("readDir", &[&JsValue::from_str(dir)])?;
+        if !Array::is_array(&res) {
+            return Err(HostError::other("host.readDir did not return an array"));
+        }
+        let arr = Array::from(&res);
+        let mut entries = Vec::with_capacity(arr.length() as usize);
+        for item in arr.iter() {
+            let name = item
+                .as_string()
+                .ok_or_else(|| HostError::other("host.readDir entry is not a string"))?;
+            entries.push(name);
+        }
+        Ok(entries)
     }
 
     fn write_text(&self, path: &str, content: &str, mode: Option<u32>) -> Result<(), HostError> {
@@ -219,6 +245,11 @@ impl Host for JsHost<'_> {
         Ok(())
     }
 
+    fn rm_recursive(&self, path: &str) -> Result<(), HostError> {
+        self.invoke("rmRecursive", &[&JsValue::from_str(path)])?;
+        Ok(())
+    }
+
     fn mkdir_p(&self, dir: &str, mode: Option<u32>) -> Result<(), HostError> {
         let mode_js = mode.map_or(JsValue::UNDEFINED, |m| JsValue::from_f64(f64::from(m)));
         self.invoke("mkdirP", &[&JsValue::from_str(dir), &mode_js])?;
@@ -254,14 +285,14 @@ impl Host for JsHost<'_> {
 
 // ─── Result Envelopes ────────────────────────────────────────────────────────
 
-fn ok_js(value: &JsValue) -> JsValue {
+pub(crate) fn ok_js(value: &JsValue) -> JsValue {
     let obj = Object::new();
     prop_set(&obj, "ok", &JsValue::TRUE);
     prop_set(&obj, "value", value);
     obj.into()
 }
 
-fn err_msg(message: &str) -> JsValue {
+pub(crate) fn err_msg(message: &str) -> JsValue {
     let obj = Object::new();
     prop_set(&obj, "ok", &JsValue::FALSE);
     prop_set(&obj, "kind", &JsValue::from_str("error"));
@@ -269,7 +300,7 @@ fn err_msg(message: &str) -> JsValue {
     obj.into()
 }
 
-fn err_host(err: &HostError) -> JsValue {
+pub(crate) fn err_host(err: &HostError) -> JsValue {
     if let Some(ref code) = err.code {
         let obj = Object::new();
         prop_set(&obj, "ok", &JsValue::FALSE);
@@ -282,7 +313,7 @@ fn err_host(err: &HostError) -> JsValue {
     }
 }
 
-fn err_comms(err: &CommsError) -> JsValue {
+pub(crate) fn err_comms(err: &CommsError) -> JsValue {
     let obj = Object::new();
     prop_set(&obj, "ok", &JsValue::FALSE);
     prop_set(&obj, "kind", &JsValue::from_str("comms"));
@@ -341,7 +372,7 @@ fn err_petnames(err: &PetnamesError) -> JsValue {
 
 // ─── Marshalling Helpers ─────────────────────────────────────────────────────
 
-fn require_host(host: &JsValue) -> Result<Object, JsValue> {
+pub(crate) fn require_host(host: &JsValue) -> Result<Object, JsValue> {
     host.clone()
         .dyn_into::<Object>()
         .map_err(|_| js_sys::Error::new("expected HostAdapter object").into())
@@ -378,7 +409,7 @@ fn js_to_ordered_object(val: &JsValue) -> Result<OrderedJsonObject, String> {
         .ok_or_else(|| "expected a JSON object".to_owned())
 }
 
-fn optional_str_prop(obj: &JsValue, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn optional_str_prop(obj: &JsValue, key: &str) -> Result<Option<String>, String> {
     let val = prop_get(obj, key).map_err(|_| format!("failed to read {key}"))?;
     if val.is_undefined() || val.is_null() {
         return Ok(None);
@@ -388,11 +419,11 @@ fn optional_str_prop(obj: &JsValue, key: &str) -> Result<Option<String>, String>
         .ok_or_else(|| format!("expected string for {key}"))
 }
 
-fn required_str_prop(obj: &JsValue, key: &str) -> Result<String, String> {
+pub(crate) fn required_str_prop(obj: &JsValue, key: &str) -> Result<String, String> {
     optional_str_prop(obj, key)?.ok_or_else(|| format!("missing string property {key}"))
 }
 
-fn parse_identity_slot(val: &JsValue) -> Result<IdentitySlot, String> {
+pub(crate) fn parse_identity_slot(val: &JsValue) -> Result<IdentitySlot, String> {
     Ok(IdentitySlot {
         harness: required_str_prop(val, "harness")?,
         cwd: required_str_prop(val, "cwd")?,

@@ -1,155 +1,86 @@
 /**
- * Filesystem layout for agent comms.
- *
- * All paths are relative to a configurable comms root (default: ~/.agents/comms/).
- * Every operation is a file read/write — no server process needed.
- * JSON.parse boundaries use Zod schemas for type-safe parsing.
+ * Filesystem layout for agent comms (`~/.agents/comms`), delegated to Rust/Wasm (`#499`).
  */
 
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { nanoid } from "./nanoid.js";
-
-/** Swallow expected filesystem errors (e.g. file already deleted). */
-function swallow(_error: unknown): void {
-  /* intentionally empty — expected failure */
-}
-
 import * as generatedCore from "../../generated/core.js";
-
-const CommsErrorClass = generatedCore.CommsError;
-export type CommsError = generatedCore.CommsError;
-export { CommsErrorClass as CommsError };
-export const requireAgentName = generatedCore.requireAgentName;
-export const requireDisplayName = generatedCore.requireDisplayName;
-import { parseStandardSchema } from "./zod-adapter.js";
-import {
-  AgentIdentitySchema,
-  DeliveryEventSchema,
-  RoomMessageSchema,
-  RoomSchema,
-} from "./types.js";
-import { compareCodeUnits } from "./ordering.js";
-import type {
-  AgentIdentity,
-  DeliveryEvent,
-  DmMessage,
-  Room,
-  RoomMessage,
-  RoomType,
-  StreamingBehavior,
-  Visibility,
-} from "./types.js";
+import type { HostAdapter } from "../../generated/core.js";
 import type {
   CommsStore,
   SendRoomMessageOptions,
   SentDm,
   SentRoomMessage,
 } from "./comms-store.js";
+import { nodeHost } from "./node-host.js";
+import type {
+  AgentIdentity,
+  DeliveryEvent,
+  Room,
+  RoomMessage,
+  RoomType,
+  StreamingBehavior,
+  Visibility,
+} from "./types.js";
 
-// ---------------------------------------------------------------------------
-// CommsError
-// ---------------------------------------------------------------------------
+const CommsErrorClass = generatedCore.CommsError;
+export type CommsError = generatedCore.CommsError;
+export { CommsErrorClass as CommsError };
+export const requireAgentName = generatedCore.requireAgentName;
+export const requireDisplayName = generatedCore.requireDisplayName;
 
-/** Length of the random suffix used for a freshly minted agent id. */
-const AGENT_ID_LENGTH = 8;
-
-/** Length of the random suffix appended to a `<timestamp>-<suffix>` message/event id, to disambiguate ids minted within the same millisecond. */
-const MESSAGE_ID_SUFFIX_LENGTH = 6;
-
-/** The delivery files already reported by this process, each with the reason given, so a file that stays where it is is reported once and not on every drain. */
-const reportedDeliveryFiles = new Set<string>();
-
-function reportDeliveryFileOnce(filePath: string, problem: string): void {
-  const key = `${filePath}\n${problem}`;
-  if (reportedDeliveryFiles.has(key)) return;
-  reportedDeliveryFiles.add(key);
-  process.stderr.write(`agent-comms: ${filePath} ${problem}\n`);
+export interface FileStoreOptions {
+  root?: string | undefined;
+  host?: HostAdapter | undefined;
 }
 
-// ---------------------------------------------------------------------------
-// FileStore
-// ---------------------------------------------------------------------------
-
 export class FileStore implements CommsStore {
-  constructor(
-    public readonly root: string = path.join(os.homedir(), ".agents", "comms"),
-  ) {}
+  private readonly inner: generatedCore.FileStore;
+  readonly root: string;
 
-  // -------------------------------------------------------------------------
-  // Paths
-  // -------------------------------------------------------------------------
+  constructor(rootOrOptions?: string | Readonly<FileStoreOptions>) {
+    const root =
+      typeof rootOrOptions === "string" ? rootOrOptions : rootOrOptions?.root;
+    const host =
+      typeof rootOrOptions === "string"
+        ? nodeHost
+        : (rootOrOptions?.host ?? nodeHost);
+    this.inner = new generatedCore.FileStore(root, host);
+    this.root = this.inner.root;
+  }
 
   agentPath(id: string): string {
-    return path.join(this.root, "registry", "agents", `${id}.json`);
+    return this.inner.agentPath(id);
   }
 
   roomPath(id: string): string {
-    return path.join(this.root, "registry", "rooms", `${id}.json`);
+    return this.inner.roomPath(id);
   }
 
   roomMessagesDir(id: string): string {
-    return path.join(this.root, "rooms", id);
+    return this.inner.roomMessagesDir(id);
   }
 
   dmDir(a: string, b: string): string {
-    const sorted = [a, b].sort();
-    const first = sorted[0] ?? a;
-    const second = sorted[1] ?? b;
-    return path.join(this.root, "dms", `${first}--${second}`);
+    return this.inner.dmDir(a, b);
   }
 
   deliveryDir(id: string): string {
-    return path.join(this.root, "delivery", id);
+    return this.inner.deliveryDir(id);
   }
 
   identityPath(harness: string, cwd: string): string {
-    const slug = cwd.replace(/[^a-zA-Z0-9]/g, "_");
-    return path.join(this.root, "identity", `${harness}--${slug}.json`);
+    return this.inner.identityPath(harness, cwd);
   }
-
-  // -------------------------------------------------------------------------
-  // Helpers
-  // -------------------------------------------------------------------------
-
-  private async readJsonFile(filePath: string): Promise<unknown> {
-    const raw = await fs.readFile(filePath, "utf-8");
-    return JSON.parse(raw);
-  }
-
-  private async writeJsonFile(filePath: string, data: unknown): Promise<void> {
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf-8");
-  }
-
-  // -------------------------------------------------------------------------
-  // Identity
-  // -------------------------------------------------------------------------
 
   async readIdentity(
     harness: string,
     cwd: string,
   ): Promise<{ id: string } | undefined> {
-    try {
-      const raw = await this.readJsonFile(this.identityPath(harness, cwd));
-      if (typeof raw === "object" && raw !== null && "id" in raw) {
-        const id = raw.id;
-        if (typeof id === "string") return { id };
-      }
-      return undefined;
-    } catch {
-      return undefined;
-    }
+    return await this.inner.readIdentity(harness, cwd);
   }
 
   async writeIdentity(harness: string, cwd: string, id: string): Promise<void> {
-    await this.writeJsonFile(this.identityPath(harness, cwd), { id });
+    await this.inner.writeIdentity(harness, cwd, id);
   }
-
-  // -------------------------------------------------------------------------
-  // Agent registry
-  // -------------------------------------------------------------------------
 
   async registerAgent(opts: {
     name: string;
@@ -159,47 +90,11 @@ export class FileStore implements CommsStore {
     visibility: Visibility;
     tags: string[];
   }): Promise<AgentIdentity> {
-    const name = requireAgentName(opts.name);
-    const existing = await this.readIdentity(opts.harness, opts.cwd);
-    if (existing) {
-      return this.updateAgent(existing.id, {
-        name,
-        visibility: opts.visibility,
-        tags: opts.tags,
-        status: "active",
-        pid: opts.pid,
-      });
-    }
-
-    const id = nanoid(AGENT_ID_LENGTH);
-    const agent: AgentIdentity = {
-      id,
-      version: 1,
-      name,
-      harness: opts.harness,
-      cwd: opts.cwd,
-      pid: opts.pid,
-      startedAt: new Date().toISOString(),
-      visibility: opts.visibility,
-      status: "active",
-      tags: opts.tags,
-      subscribedRooms: [],
-    };
-
-    await this.writeJsonFile(this.agentPath(id), agent);
-    await this.writeIdentity(opts.harness, opts.cwd, id);
-    return agent;
+    return await this.inner.registerAgent(opts);
   }
 
   async getAgent(id: string): Promise<AgentIdentity | undefined> {
-    try {
-      return parseStandardSchema(
-        AgentIdentitySchema,
-        await this.readJsonFile(this.agentPath(id)),
-      );
-    } catch {
-      return undefined;
-    }
+    return await this.inner.getAgent(id);
   }
 
   async updateAgent(
@@ -208,60 +103,16 @@ export class FileStore implements CommsStore {
       Pick<AgentIdentity, "name" | "visibility" | "status" | "tags" | "pid">
     >,
   ): Promise<AgentIdentity> {
-    const agent = await this.getAgent(id);
-    if (!agent)
-      throw new CommsErrorClass(`Agent ${id} not found`, "AGENT_NOT_FOUND");
-
-    const updated: AgentIdentity = {
-      ...agent,
-      ...patch,
-      ...(patch.name === undefined
-        ? {}
-        : { name: requireAgentName(patch.name) }),
-      version: agent.version + 1,
-    };
-    await this.writeJsonFile(this.agentPath(id), updated);
-    return updated;
+    return await this.inner.updateAgent(id, patch);
   }
 
   async listAgents(requesterId: string): Promise<AgentIdentity[]> {
-    const dir = path.join(this.root, "registry", "agents");
-    let files: string[];
-    try {
-      files = await fs.readdir(dir);
-    } catch (err) {
-      // A store with no registry yet legitimately lists no agents; a record
-      // that fails to parse is a real failure and must surface (#32).
-      if (err instanceof Error && "code" in err && err.code === "ENOENT") {
-        return [];
-      }
-      throw err;
-    }
-    const agents: AgentIdentity[] = [];
-    for (const file of files) {
-      if (!file.endsWith(".json")) continue;
-      const agent = parseStandardSchema(
-        AgentIdentitySchema,
-        await this.readJsonFile(path.join(dir, file)),
-      );
-      if (agent.visibility === "ghost" && agent.id !== requesterId) continue;
-      agents.push(agent);
-    }
-    return agents;
+    return await this.inner.listAgents(requesterId);
   }
 
   async setAgentOffline(id: string): Promise<void> {
-    const agent = await this.getAgent(id);
-    if (agent) {
-      agent.status = "offline";
-      agent.version += 1;
-      await this.writeJsonFile(this.agentPath(id), agent);
-    }
+    await this.inner.setAgentOffline(id);
   }
-
-  // -------------------------------------------------------------------------
-  // Rooms
-  // -------------------------------------------------------------------------
 
   async createRoom(
     opts: Readonly<{
@@ -271,134 +122,23 @@ export class FileStore implements CommsStore {
       description: string;
     }>,
   ): Promise<Room> {
-    const id = opts.type === "secret" ? `_${opts.name}` : opts.name;
-    const existing = await this.getRoom(id);
-    if (existing)
-      throw new CommsErrorClass(`Room ${id} already exists`, "ROOM_EXISTS");
-
-    const room: Room = {
-      id,
-      version: 1,
-      name: opts.name,
-      type: opts.type,
-      owner: opts.owner,
-      createdAt: new Date().toISOString(),
-      description: opts.description,
-      members: [opts.owner],
-      invited: [],
-      memberJoins: { [opts.owner]: 1 },
-      memberLeaves: {},
-      invitedJoins: {},
-      invitedLeaves: {},
-    };
-
-    await this.writeJsonFile(this.roomPath(id), room);
-    await fs.mkdir(this.roomMessagesDir(id), { recursive: true });
-    return room;
+    return await this.inner.createRoom(opts);
   }
 
   async getRoom(id: string): Promise<Room | undefined> {
-    try {
-      return parseStandardSchema(
-        RoomSchema,
-        await this.readJsonFile(this.roomPath(id)),
-      );
-    } catch {
-      return undefined;
-    }
+    return await this.inner.getRoom(id);
   }
 
   async listRooms(requesterId: string): Promise<Room[]> {
-    const dir = path.join(this.root, "registry", "rooms");
-    try {
-      const files = await fs.readdir(dir);
-      const rooms: Room[] = [];
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue;
-        const room = parseStandardSchema(
-          RoomSchema,
-          await this.readJsonFile(path.join(dir, file)),
-        );
-        if (room.type === "secret" && !room.members.includes(requesterId))
-          continue;
-        rooms.push(room);
-      }
-      return rooms;
-    } catch {
-      return [];
-    }
+    return await this.inner.listRooms(requesterId);
   }
 
   async joinRoom(roomId: string, agentId: string): Promise<Room> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-
-    if (
-      room.type !== "public" &&
-      !room.invited.includes(agentId) &&
-      room.owner !== agentId &&
-      !room.members.includes(agentId)
-    ) {
-      throw new CommsErrorClass(`Not invited to room ${roomId}`, "NOT_INVITED");
-    }
-
-    room.version += 1;
-    room.memberJoins[agentId] = room.version;
-    room.invitedLeaves[agentId] = room.version;
-    room.members = Object.keys(room.memberJoins).filter(
-      (id) => (room.memberJoins[id] ?? 0) > (room.memberLeaves[id] ?? 0),
-    );
-    room.invited = Object.keys(room.invitedJoins).filter(
-      (id) => (room.invitedJoins[id] ?? 0) > (room.invitedLeaves[id] ?? 0),
-    );
-    await this.writeJsonFile(this.roomPath(roomId), room);
-
-    const agent = await this.getAgent(agentId);
-    if (agent && !agent.subscribedRooms.includes(roomId)) {
-      agent.subscribedRooms.push(roomId);
-      await this.writeJsonFile(this.agentPath(agentId), agent);
-    }
-
-    await this.deliverToMembers(
-      roomId,
-      { type: "member_joined", room: roomId, agent: agentId },
-      agentId,
-    );
-
-    return room;
+    return await this.inner.joinRoom(roomId, agentId);
   }
 
   async leaveRoom(roomId: string, agentId: string): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-
-    room.version += 1;
-    room.memberLeaves[agentId] = room.version;
-    room.members = Object.keys(room.memberJoins).filter(
-      (id) => (room.memberJoins[id] ?? 0) > (room.memberLeaves[id] ?? 0),
-    );
-
-    await this.writeJsonFile(this.roomPath(roomId), room);
-
-    const agent = await this.getAgent(agentId);
-    if (agent) {
-      agent.subscribedRooms = agent.subscribedRooms.filter(
-        (id) => id !== roomId,
-      );
-      await this.writeJsonFile(this.agentPath(agentId), agent);
-    }
-
-    await this.deliverToMembers(
-      roomId,
-      { type: "member_left", room: roomId, agent: agentId },
-      agentId,
-    );
-
-    if (room.members.length === 0 && room.owner === agentId) {
-      await this.destroyRoom(roomId, agentId);
-    }
+    await this.inner.leaveRoom(roomId, agentId);
   }
 
   async inviteToRoom(
@@ -406,30 +146,7 @@ export class FileStore implements CommsStore {
     targetId: string,
     inviterId: string,
   ): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== inviterId)
-      throw new CommsErrorClass("Only the room owner can invite", "NOT_OWNER");
-
-    if (!room.invited.includes(targetId) && !room.members.includes(targetId)) {
-      room.version += 1;
-      room.invitedJoins[targetId] = room.version;
-      room.invited = Object.keys(room.invitedJoins).filter(
-        (id) => (room.invitedJoins[id] ?? 0) > (room.invitedLeaves[id] ?? 0),
-      );
-    }
-    await this.writeJsonFile(this.roomPath(roomId), room);
-
-    const inviter = await this.getAgent(inviterId);
-    await this.deliver(targetId, {
-      type: "room_invite",
-      room: roomId,
-      roomDescription: room.description,
-      from: inviterId,
-      fromName: inviter?.name ?? inviterId,
-      fromCwd: inviter?.cwd ?? "",
-    });
+    await this.inner.inviteToRoom(roomId, targetId, inviterId);
   }
 
   async declineInvite(
@@ -437,31 +154,7 @@ export class FileStore implements CommsStore {
     agentId: string,
     reason: string,
   ): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-
-    if (!room.invited.includes(agentId))
-      throw new CommsErrorClass(
-        `Agent ${agentId} was not invited to ${roomId}`,
-        "NOT_INVITED",
-      );
-
-    room.version += 1;
-    room.invitedLeaves[agentId] = room.version;
-    room.invited = Object.keys(room.invitedJoins).filter(
-      (id) => (room.invitedJoins[id] ?? 0) > (room.invitedLeaves[id] ?? 0),
-    );
-    await this.writeJsonFile(this.roomPath(roomId), room);
-
-    const decliner = await this.getAgent(agentId);
-    await this.deliver(room.owner, {
-      type: "invite_declined",
-      room: roomId,
-      agent: agentId,
-      agentName: decliner?.name ?? agentId,
-      reason,
-    });
+    await this.inner.declineInvite(roomId, agentId, reason);
   }
 
   async kickFromRoom(
@@ -469,51 +162,12 @@ export class FileStore implements CommsStore {
     targetId: string,
     kickerId: string,
   ): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== kickerId)
-      throw new CommsErrorClass("Only the room owner can kick", "NOT_OWNER");
-
-    room.version += 1;
-    room.memberLeaves[targetId] = room.version;
-    room.invitedLeaves[targetId] = room.version;
-    room.members = Object.keys(room.memberJoins).filter(
-      (id) => (room.memberJoins[id] ?? 0) > (room.memberLeaves[id] ?? 0),
-    );
-    room.invited = Object.keys(room.invitedJoins).filter(
-      (id) => (room.invitedJoins[id] ?? 0) > (room.invitedLeaves[id] ?? 0),
-    );
-
-    await this.writeJsonFile(this.roomPath(roomId), room);
+    await this.inner.kickFromRoom(roomId, targetId, kickerId);
   }
 
   async destroyRoom(roomId: string, agentId: string): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== agentId)
-      throw new CommsErrorClass("Only the room owner can destroy", "NOT_OWNER");
-
-    for (const memberId of room.members) {
-      const member = await this.getAgent(memberId);
-      if (member) {
-        member.subscribedRooms = member.subscribedRooms.filter(
-          (id) => id !== roomId,
-        );
-        await this.writeJsonFile(this.agentPath(memberId), member);
-      }
-    }
-
-    await fs.unlink(this.roomPath(roomId)).catch(swallow);
-    await fs
-      .rm(this.roomMessagesDir(roomId), { recursive: true })
-      .catch(swallow);
+    await this.inner.destroyRoom(roomId, agentId);
   }
-
-  // -------------------------------------------------------------------------
-  // Messages
-  // -------------------------------------------------------------------------
 
   async sendRoomMessage(
     roomId: string,
@@ -521,78 +175,15 @@ export class FileStore implements CommsStore {
     content: string,
     options?: SendRoomMessageOptions,
   ): Promise<SentRoomMessage> {
-    const { replyTo, streamingBehavior } = options ?? {};
-    const room = await this.getRoom(roomId);
-    if (!room)
-      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (!room.members.includes(from))
-      throw new CommsErrorClass(`Not a member of ${roomId}`, "NOT_MEMBER");
-
-    const id = `${String(Date.now())}-${nanoid(MESSAGE_ID_SUFFIX_LENGTH)}`;
-    const message: RoomMessage = {
-      id,
-      from,
-      room: roomId,
-      content,
-      timestamp: new Date().toISOString(),
-      replyTo,
-      readBy: [from],
-      ...(streamingBehavior !== undefined && { streamingBehavior }),
-    };
-
-    await fs.mkdir(this.roomMessagesDir(roomId), { recursive: true });
-    await this.writeJsonFile(
-      path.join(this.roomMessagesDir(roomId), `${id}.json`),
-      message,
-    );
-
-    await this.deliverToMembers(
-      roomId,
-      { type: "room_message", message },
-      from,
-    );
-
-    // A file-backed store hands every member's copy straight to the filesystem, which either succeeds or throws -- there is no unreachable member and nothing to hold for retry, so every member's delivery is settled the moment this returns.
-    return {
-      message,
-      deliveries: room.members
-        .filter((member) => member !== from)
-        .map((member) => ({
-          member,
-          delivery: { status: "delivered" as const },
-        })),
-    };
+    return await this.inner.sendRoomMessage(roomId, from, content, options);
   }
 
   async readRoomMessages(
     roomId: string,
     since?: string,
   ): Promise<RoomMessage[]> {
-    const dir = this.roomMessagesDir(roomId);
-    try {
-      const files = await fs.readdir(dir);
-      const messages: RoomMessage[] = [];
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue;
-        const msg = parseStandardSchema(
-          RoomMessageSchema,
-          await this.readJsonFile(path.join(dir, file)),
-        );
-        if (since === undefined || msg.timestamp > since) {
-          messages.push(msg);
-        }
-      }
-      // Every timestamp this store writes is `new Date().toISOString()`: fixed width, UTC, millisecond precision, so UTF-16 order is chronological order (held by a test at the producer).
-      messages.sort((a, b) => compareCodeUnits(a.timestamp, b.timestamp));
-      return messages;
-    } catch {
-      return [];
-    }
+    return await this.inner.readRoomMessages(roomId, since);
   }
-
-  // -------------------------------------------------------------------------
-  // DMs
-  // -------------------------------------------------------------------------
 
   async sendDm(
     from: string,
@@ -600,123 +191,18 @@ export class FileStore implements CommsStore {
     content: string,
     streamingBehavior?: StreamingBehavior,
   ): Promise<SentDm> {
-    if (to !== from) {
-      const recipient = await this.getAgent(to);
-      if (!recipient)
-        throw new CommsErrorClass(`Agent ${to} not found`, "AGENT_NOT_FOUND");
-      if (recipient.visibility === "ghost")
-        throw new CommsErrorClass(`Cannot DM agent ${to}`, "AGENT_NOT_FOUND");
-    }
-
-    const id = `${String(Date.now())}-${nanoid(MESSAGE_ID_SUFFIX_LENGTH)}`;
-    const message: DmMessage = {
-      id,
-      from,
-      to,
-      content,
-      timestamp: new Date().toISOString(),
-      readBy: [from],
-      ...(streamingBehavior !== undefined && { streamingBehavior }),
-    };
-
-    const dir = this.dmDir(from, to);
-    await fs.mkdir(dir, { recursive: true });
-    await this.writeJsonFile(path.join(dir, `${id}.json`), message);
-
-    await this.deliver(to, { type: "dm", message });
-
-    return { message, delivery: { status: "delivered" } };
+    return await this.inner.sendDm(from, to, content, streamingBehavior);
   }
-
-  // -------------------------------------------------------------------------
-  // Delivery
-  // -------------------------------------------------------------------------
 
   async deliver(agentId: string, event: DeliveryEvent): Promise<void> {
-    const dir = this.deliveryDir(agentId);
-    await fs.mkdir(dir, { recursive: true });
-    const id = `${String(Date.now())}-${nanoid(MESSAGE_ID_SUFFIX_LENGTH)}`;
-    await this.writeJsonFile(path.join(dir, `${id}.json`), event);
+    await this.inner.deliver(agentId, event);
   }
 
-  /**
-   * Returns the events queued for agentId, oldest message first, and removes each from the queue as it is returned. A file that cannot be read or parsed is left in place and reported on stderr with its name, and every other file is still drained, so one bad file never costs the events around it; a file that cannot be removed is reported the same way and its event is not returned, so it is delivered once, on a later drain, not twice. Each file is reported once per process however often the queue is drained, since a file that stays in place would otherwise be reported on every drain.
-   */
   async drainDelivery(agentId: string): Promise<DeliveryEvent[]> {
-    const dir = this.deliveryDir(agentId);
-    let files: string[];
-    try {
-      files = await fs.readdir(dir);
-    } catch {
-      return [];
-    }
-    const events: DeliveryEvent[] = [];
-    for (const file of files) {
-      if (!file.endsWith(".json")) continue;
-      const filePath = path.join(dir, file);
-      let event: DeliveryEvent;
-      try {
-        event = parseStandardSchema(
-          DeliveryEventSchema,
-          await this.readJsonFile(filePath),
-        );
-      } catch {
-        reportDeliveryFileOnce(
-          filePath,
-          "is not a readable delivery event; it was left in place",
-        );
-        continue;
-      }
-      try {
-        await fs.unlink(filePath);
-      } catch {
-        reportDeliveryFileOnce(
-          filePath,
-          "could not be removed; its event was not returned",
-        );
-        continue;
-      }
-      events.push(event);
-    }
-    events.sort((a, b) => {
-      const ta =
-        a.type === "room_message" || a.type === "dm" ? a.message.timestamp : "";
-      const tb =
-        b.type === "room_message" || b.type === "dm" ? b.message.timestamp : "";
-      return compareCodeUnits(ta, tb);
-    });
-    return events;
+    return await this.inner.drainDelivery(agentId);
   }
-
-  private async deliverToMembers(
-    roomId: string,
-    event: DeliveryEvent,
-    excludeAgent: string,
-  ): Promise<void> {
-    const room = await this.getRoom(roomId);
-    if (!room) return;
-
-    for (const memberId of room.members) {
-      if (memberId !== excludeAgent) {
-        await this.deliver(memberId, event);
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Comms initialisation
-  // -------------------------------------------------------------------------
 
   async init(): Promise<void> {
-    const dirs = [
-      path.join(this.root, "registry", "agents"),
-      path.join(this.root, "registry", "rooms"),
-      path.join(this.root, "rooms"),
-      path.join(this.root, "dms"),
-      path.join(this.root, "delivery"),
-    ];
-    for (const dir of dirs) {
-      await fs.mkdir(dir, { recursive: true });
-    }
+    await this.inner.init();
   }
 }

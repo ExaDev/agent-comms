@@ -16,10 +16,14 @@ license = "MIT"
 repository = "https://github.com/ExaDev/agent-comms"
 
 [workspace.dependencies]
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
+hkdf = { version = "0.13", default-features = false }
 js-sys = { version = "0.3.107", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
+scrypt = { version = "0.12", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # Default features are off in every dependency, so a crate takes only the features it names. float_roundtrip makes a decimal literal parse to the double JSON.parse gives it: without it serde_json can be one unit in the last place away, so the Rust side would disagree with the TypeScript side at numeric boundaries, and tests/conformance/main.rs fails when the feature is off. raw_value lets trilean_json_shape::Value serialize every finite float as ECMAScript writes it.
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip", "raw_value"] }
@@ -45,3 +49,9 @@ dbg_macro = "deny"
 opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+[profile.release.package.scrypt]
+opt-level = 3
+
+[profile.release.package.salsa20]
+opt-level = 3

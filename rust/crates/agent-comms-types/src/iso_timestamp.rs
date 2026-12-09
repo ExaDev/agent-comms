@@ -97,6 +97,29 @@ pub fn is_iso_timestamp(text: &str) -> bool {
     parse_iso_timestamp_ms(text).is_some()
 }
 
+/// Formats milliseconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ`,
+/// matching JavaScript `new Date(ms).toISOString()`.
+#[must_use]
+pub fn format_iso_timestamp_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let rem_ms = ms.rem_euclid(86_400_000);
+    let hour = rem_ms / 3_600_000;
+    let minute = (rem_ms % 3_600_000) / 60_000;
+    let second = (rem_ms % 60_000) / 1_000;
+    let millis = rem_ms % 1_000;
+    let (year, month, day) = civil_from_days(days);
+    if (0..=9999).contains(&year) {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    } else if year < 0 {
+        format!(
+            "-{:06}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z",
+            year.unsigned_abs()
+        )
+    } else {
+        format!("+{year:06}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    }
+}
+
 fn parse_digits(slice: &[u8]) -> Option<u16> {
     let mut value: u16 = 0;
     for &byte in slice {
@@ -139,9 +162,24 @@ const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Howard Hinnant's inverse days-to-civil algorithm relative to 1970-01-01.
+const fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_iso_timestamp, parse_iso_timestamp_ms};
+    use super::{format_iso_timestamp_ms, is_iso_timestamp, parse_iso_timestamp_ms};
 
     #[test]
     fn rejects_unparseable_expiries() {
@@ -172,5 +210,19 @@ mod tests {
         assert_eq!(parse_iso_timestamp_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso_timestamp_ms("1969-12-31T23:59:59.999Z"), Some(-1));
         assert!(is_iso_timestamp("2024-02-29T12:34:56.789123Z"));
+    }
+
+    #[test]
+    fn formats_timestamps_matching_to_iso_string() {
+        assert_eq!(format_iso_timestamp_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_iso_timestamp_ms(-1), "1969-12-31T23:59:59.999Z");
+        for sample in [
+            "2024-02-29T12:34:56.005Z",
+            "2026-01-01T00:01:00.000Z",
+            "2099-12-31T23:59:59.999Z",
+        ] {
+            let ms = parse_iso_timestamp_ms(sample).unwrap();
+            assert_eq!(format_iso_timestamp_ms(ms), sample);
+        }
     }
 }

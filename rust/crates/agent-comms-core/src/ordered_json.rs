@@ -264,7 +264,21 @@ pub fn to_pretty_json_line<T: Serialize>(value: &T) -> String {
     body
 }
 
+/// Serializes any [`Serialize`] value using ECMAScript number formatting (`Value`) with
+/// 2-space indentation and no trailing newline, matching `JSON.stringify(data, null, 2)`.
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if serialization fails or produces non-finite numbers.
+pub fn to_pretty_json_ecma<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let compact = serde_json::to_string(value)?;
+    let ecma_val: trilean_json_shape::Value = serde_json::from_str(&compact)?;
+    serde_json::to_string_pretty(&ecma_val)
+}
+
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Encodes `bytes` as standard padded base64 (RFC 4648).
 #[must_use]
@@ -289,6 +303,48 @@ pub fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Encodes `bytes` as unpadded base64url (RFC 4648 section 5), matching Node's `Buffer.toString("base64url")`.
+#[must_use]
+pub fn base64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(
+            B64URL_ALPHABET[((triple >> 18) & 0x3f) as usize],
+        ));
+        out.push(char::from(
+            B64URL_ALPHABET[((triple >> 12) & 0x3f) as usize],
+        ));
+        if chunk.len() > 1 {
+            out.push(char::from(B64URL_ALPHABET[((triple >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(B64URL_ALPHABET[(triple & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+/// Whether `input` consists exclusively of unpadded base64url alphabet characters (`/^[A-Za-z0-9_-]*$/`).
+#[must_use]
+pub fn is_base64url_chars(input: &str) -> bool {
+    input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Decodes unpadded base64url after validating every byte belongs to `[A-Za-z0-9_-]`.
+#[must_use]
+pub fn base64url_decode_checked(input: &str) -> Option<Vec<u8>> {
+    if !is_base64url_chars(input) {
+        return None;
+    }
+    Some(base64_decode_lenient(input))
 }
 
 const fn b64_val(byte: u8) -> Option<u8> {
