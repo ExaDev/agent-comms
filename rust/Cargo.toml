@@ -4,6 +4,7 @@ members = [
     "bindings/agent-comms-wasm",
     "crates/agent-comms-types",
     "crates/agent-comms-core",
+    "crates/agent-comms-mcp",
     "tests/agent-comms-conformance",
     "xtask",
 ]
@@ -20,6 +21,7 @@ aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
+agent-comms-mcp = { path = "crates/agent-comms-mcp" }
 async-trait = { version = "0.1", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }

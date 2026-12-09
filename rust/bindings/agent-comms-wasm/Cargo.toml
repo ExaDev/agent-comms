@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 agent-comms-core.workspace = true
+agent-comms-mcp.workspace = true
 agent-comms-types.workspace = true
 js-sys.workspace = true
 serde.workspace = true

@@ -2496,6 +2496,143 @@ export async function handleCommsToolAction(deps, ctx, action) {{
     );
   }}
 }}
+
+// ---------------------------------------------------------------------------
+// Wave 5A (#512) — Sans-IO MCP JSON-RPC handler wrapper
+// ---------------------------------------------------------------------------
+
+const _mcpConstants = wasm.mcpConstants();
+export const MCP_JSONRPC_VERSION = _mcpConstants.JSONRPC_VERSION;
+export const MCP_LATEST_PROTOCOL_VERSION = _mcpConstants.LATEST_PROTOCOL_VERSION;
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
+  ..._mcpConstants.SUPPORTED_PROTOCOL_VERSIONS,
+]);
+export const MCP_STDIO_DEFAULT_MAX_BUFFER_BYTES =
+  _mcpConstants.STDIO_DEFAULT_MAX_BUFFER_BYTES;
+export const MCP_ERROR_CODES = Object.freeze({{
+  ParseError: _mcpConstants.ERR_PARSE_ERROR,
+  InvalidRequest: _mcpConstants.ERR_INVALID_REQUEST,
+  MethodNotFound: _mcpConstants.ERR_METHOD_NOT_FOUND,
+  InvalidParams: _mcpConstants.ERR_INVALID_PARAMS,
+  InternalError: _mcpConstants.ERR_INTERNAL_ERROR,
+}});
+
+export function createMcpHandler(config) {{
+  const tools = new Map();
+  const defs = [];
+  for (const tool of config.tools ?? []) {{
+    tools.set(tool.name, tool.handler);
+    defs.push({{
+      name: tool.name,
+      ...(tool.title !== undefined && {{ title: tool.title }}),
+      ...(tool.description !== undefined && {{ description: tool.description }}),
+      inputSchema: tool.inputSchema,
+    }});
+  }}
+  const wasmConfig = {{
+    name: config.name,
+    version: config.version,
+    ...(config.instructions !== undefined && {{ instructions: config.instructions }}),
+    ...(config.capabilities !== undefined && {{ capabilities: config.capabilities }}),
+    tools: defs,
+    ...(config.maxBufferBytes !== undefined && {{
+      maxBufferBytes: config.maxBufferBytes,
+    }}),
+  }};
+  const server = new wasm.WasmMcpServer(JSON.stringify(wasmConfig));
+  const abortControllers = new Map();
+
+  function applyEffects(rawJson) {{
+    const effects = JSON.parse(rawJson);
+    const pending = [];
+    for (const effect of effects) {{
+      if (effect.kind === "sendLine") {{
+        config.writeLine(effect.line);
+      }} else if (effect.kind === "cancelRequest") {{
+        const key = JSON.stringify(effect.requestId);
+        const controller = abortControllers.get(key);
+        abortControllers.delete(key);
+        if (controller !== undefined) {{
+          controller.abort(effect.reason);
+        }}
+      }} else if (effect.kind === "callTool") {{
+        const key = JSON.stringify(effect.requestId);
+        const controller = new AbortController();
+        abortControllers.set(key, controller);
+        const handler = tools.get(effect.name);
+        const promise = Promise.resolve()
+          .then(async () => {{
+            if (handler === undefined) {{
+              throw new Error(`Unknown tool: ${{effect.name}}`);
+            }}
+            const res = await handler(effect.arguments ?? {{}}, {{
+              signal: controller.signal,
+              requestId: effect.requestId,
+            }});
+            const replyLine = server.completeToolCall(
+              key,
+              JSON.stringify({{
+                content: res.content,
+                isError: res.isError === true,
+              }}),
+            );
+            if (replyLine !== undefined) {{
+              config.writeLine(replyLine);
+            }}
+          }})
+          .catch((err) => {{
+            const msg = err instanceof Error ? err.message : String(err);
+            const replyLine = server.failToolCall(key, msg);
+            if (replyLine !== undefined) {{
+              config.writeLine(replyLine);
+            }}
+          }})
+          .finally(() => {{
+            if (abortControllers.get(key) === controller) {{
+              abortControllers.delete(key);
+            }}
+          }});
+        pending.push(promise);
+      }}
+    }}
+    return pending;
+  }}
+
+  return {{
+    async feedChunk(chunk) {{
+      const pending = applyEffects(server.feedChunk(chunk));
+      await Promise.all(pending);
+    }},
+    async handleLine(line) {{
+      const pending = applyEffects(server.handleLine(line));
+      await Promise.all(pending);
+    }},
+    async finishStream() {{
+      const pending = applyEffects(server.finishStream());
+      await Promise.all(pending);
+    }},
+    sendNotification(method, params) {{
+      const line = server.encodeNotification(
+        method,
+        params === undefined ? undefined : JSON.stringify(params),
+      );
+      config.writeLine(line);
+    }},
+    sendClaudeChannelNotification(content, meta) {{
+      const line = server.encodeClaudeChannelNotification(
+        content,
+        JSON.stringify(meta ?? {{}}),
+      );
+      config.writeLine(line);
+    }},
+    isInitialized() {{
+      return server.isInitialized();
+    }},
+    inFlightCount() {{
+      return server.inFlightCount();
+    }},
+  }};
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -5880,6 +6017,82 @@ export declare function handleCommsToolAction(
   ctx: Readonly<CoreToolContext>,
   action: CommsAction,
 ): Promise<CoreToolActionResult>;
+
+// ---------------------------------------------------------------------------
+// Wave 5A (#512) — MCP JSON-RPC handler declarations
+// ---------------------------------------------------------------------------
+
+export interface McpToolContent {
+  readonly type: "text";
+  readonly text: string;
+}
+
+export interface McpToolCallResult {
+  readonly content: readonly McpToolContent[];
+  readonly isError?: boolean | undefined;
+}
+
+export interface McpToolExtra {
+  readonly signal: AbortSignal;
+  readonly requestId: string | number;
+}
+
+export interface McpToolRegistration {
+  readonly name: string;
+  readonly title?: string | undefined;
+  readonly description?: string | undefined;
+  readonly inputSchema: Record<string, unknown>;
+  readonly handler: (
+    arguments_: Record<string, unknown>,
+    extra: McpToolExtra,
+  ) => McpToolCallResult | Promise<McpToolCallResult>;
+}
+
+export interface McpServerCapabilities {
+  readonly tools?: { readonly listChanged?: boolean | undefined } | undefined;
+  readonly experimental?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface McpServerConfig {
+  readonly name: string;
+  readonly version: string;
+  readonly instructions?: string | undefined;
+  readonly capabilities?: McpServerCapabilities | undefined;
+  readonly tools: readonly McpToolRegistration[];
+  readonly maxBufferBytes?: number | undefined;
+  readonly writeLine: (line: string) => void;
+}
+
+export interface McpHandler {
+  feedChunk(chunk: Uint8Array): Promise<void>;
+  handleLine(line: string): Promise<void>;
+  finishStream(): Promise<void>;
+  sendNotification(method: string, params?: unknown): void;
+  sendClaudeChannelNotification(
+    content: string,
+    meta?: Readonly<Record<string, unknown>>,
+  ): void;
+  isInitialized(): boolean;
+  inFlightCount(): number;
+}
+
+export interface McpErrorCodes {
+  readonly ParseError: number;
+  readonly InvalidRequest: number;
+  readonly MethodNotFound: number;
+  readonly InvalidParams: number;
+  readonly InternalError: number;
+}
+
+export declare const MCP_JSONRPC_VERSION: string;
+export declare const MCP_LATEST_PROTOCOL_VERSION: string;
+export declare const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[];
+export declare const MCP_STDIO_DEFAULT_MAX_BUFFER_BYTES: number;
+export declare const MCP_ERROR_CODES: McpErrorCodes;
+
+export declare function createMcpHandler(
+  config: Readonly<McpServerConfig>,
+): McpHandler;
 "#
         .to_owned()
 }

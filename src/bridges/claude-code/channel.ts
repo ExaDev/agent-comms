@@ -17,9 +17,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-
 import {
   createBridgeMesh,
   createMeshErrorReporter,
@@ -32,22 +29,19 @@ import {
   MCP_TOOL_PARAMS,
   type BridgeRunOptions,
 } from "../../core/index.js";
-import { jsonSchemaObjectToZod } from "../../core/zod-adapter.js";
 import {
   releaseIdentityLock,
   type IdentitySlot,
 } from "../../core/identity-store.js";
+import { getOwnPackageVersion } from "../../core/package-version.js";
 import { wireDefaultCcPeerFront } from "../cc-peer/default-front.js";
 import {
   tryStartBridgeWebServer,
   getWebUrlStatus,
 } from "../user/web/server.js";
 import { nanoid } from "../../core/nanoid.js";
+import { createStdioMcpServer } from "../mcp/stdio.js";
 import { isClaudeCodeComm } from "./claudeCommand.js";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return typeof err === "object" && err !== null && "code" in err;
@@ -186,93 +180,84 @@ export async function run(options?: Readonly<BridgeRunOptions>): Promise<void> {
   cleanupStalePendingFiles(process.cwd());
   const pendingFile = pendingFilePath(process.cwd(), claudeCodePid);
 
-  const mcp = new McpServer(
-    { name: "agent-comms", version: "0.2.0" },
-    {
-      capabilities: {
-        experimental: { "claude/channel": {} },
-      },
+  const mcp = createStdioMcpServer({
+    name: "agent-comms",
+    version: getOwnPackageVersion(),
+    capabilities: {
+      experimental: { "claude/channel": {} },
     },
-  );
+    tools: [
+      {
+        name: "agent_comms",
+        description: [
+          "Cross-harness agent communication mesh. Actions:",
+          "register, update, whoami, web_url, create_room, list_rooms, join_room, leave_room,",
+          "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room.",
+          'Incoming messages appear as <channel source="agent-comms"> events or [comms] Pending prefix.',
+          "Use streamingBehavior on send/dm: steer (act now), followUp (act when idle), info (whenever, default).",
+        ].join(" "),
+        inputSchema: MCP_TOOL_PARAMS.jsonSchema,
+        handler: async (params) => {
+          const actionParam = params.action;
+          if (agentId === undefined) {
+            const name =
+              actionParam === "register" && typeof params.name === "string"
+                ? params.name
+                : `claude-code-${nanoid(AUTO_NAME_SUFFIX_LENGTH)}`;
+            const reg = await ensureRegistered({
+              cwd: process.cwd(),
+              store,
+              harness: "claude-code",
+              defaultName: name,
+            });
+            agentId = reg.agentId;
+          }
+
+          const action = buildAction(params);
+          const result = await tool.handle(
+            {
+              agentId,
+              harness: "claude-code",
+              cwd: process.cwd(),
+              pid: process.pid,
+            },
+            action,
+          );
+
+          const pending = drainPending(pendingFile);
+          const prefix =
+            pending.length > 0
+              ? `[comms] Pending:\n${pending.map((l) => `  📬 ${l}`).join("\n")}\n\n`
+              : "";
+
+          return {
+            content: [{ type: "text", text: `${prefix}${result.content}` }],
+            isError: result.isError,
+          };
+        },
+      },
+    ],
+  });
+
+  let mcpStarted = false;
 
   // All events are written to the pending file so the out-of-process hook
   // drain script can surface them to idle Claude via asyncRewake exit 2.
   // Actionable events also get an eager channel push for mid-turn delivery
   // when channels are enabled (--dangerously-load-development-channels).
-  store.onDelivery = async (_targetId: string, event) => {
+  store.onDelivery = (_targetId: string, event) => {
     const line = formatDeliveryEvent(event);
     const hint = extractStreamingBehavior(event);
     const shouldPush = isActionableEvent(event) && hint !== "info";
 
     appendPending(pendingFile, line);
 
-    if (shouldPush) {
-      await mcp.server.notification({
-        method: "notifications/claude/channel",
-        params: {
-          content: line,
-          meta: { streamingBehavior: hint ?? "steer" },
-        },
+    if (shouldPush && mcpStarted) {
+      mcp.handler.sendClaudeChannelNotification(line, {
+        streamingBehavior: hint ?? "steer",
       });
     }
   };
-
-  // -----------------------------------------------------------------------
-  // Tool registration
-  // -----------------------------------------------------------------------
-
-  mcp.registerTool(
-    "agent_comms",
-    {
-      description: [
-        "Cross-harness agent communication mesh. Actions:",
-        "register, update, whoami, web_url, create_room, list_rooms, join_room, leave_room,",
-        "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room.",
-        'Incoming messages appear as <channel source="agent-comms"> events or [comms] Pending prefix.',
-        "Use streamingBehavior on send/dm: steer (act now), followUp (act when idle), info (whenever, default).",
-      ].join(" "),
-      inputSchema: jsonSchemaObjectToZod(MCP_TOOL_PARAMS.jsonSchema),
-    },
-    async (rawParams: unknown) => {
-      const params = isRecord(rawParams) ? rawParams : {};
-      const actionParam = params.action;
-      if (agentId === undefined) {
-        const name =
-          actionParam === "register" && typeof params.name === "string"
-            ? params.name
-            : `claude-code-${nanoid(AUTO_NAME_SUFFIX_LENGTH)}`;
-        const reg = await ensureRegistered({
-          cwd: process.cwd(),
-          store,
-          harness: "claude-code",
-          defaultName: name,
-        });
-        agentId = reg.agentId;
-      }
-
-      const action = buildAction(params);
-      const result = await tool.handle(
-        {
-          agentId,
-          harness: "claude-code",
-          cwd: process.cwd(),
-          pid: process.pid,
-        },
-        action,
-      );
-
-      const pending = drainPending(pendingFile);
-      const prefix =
-        pending.length > 0
-          ? `[comms] Pending:\n${pending.map((l) => `  📬 ${l}`).join("\n")}\n\n`
-          : "";
-
-      return {
-        content: [{ type: "text", text: `${prefix}${result.content}` }],
-        isError: result.isError,
-      };
-    },
-  );
 
   // -----------------------------------------------------------------------
   // Startup
@@ -283,7 +268,8 @@ export async function run(options?: Readonly<BridgeRunOptions>): Promise<void> {
     bridgePortBase: options?.webPortBase,
   });
   tool.getWebUrlStatus = () => getWebUrlStatus(webHandle);
-  await mcp.connect(new StdioServerTransport());
+  mcpStarted = true;
+  mcp.start();
 
   const reg = await ensureRegistered({
     cwd: process.cwd(),
@@ -298,6 +284,7 @@ export async function run(options?: Readonly<BridgeRunOptions>): Promise<void> {
   // -----------------------------------------------------------------------
 
   async function shutdown(): Promise<void> {
+    mcp.close();
     try {
       if (agentId !== undefined) {
         await store.setAgentOffline(agentId);

@@ -1,6 +1,6 @@
 /**
  * Bridges Standard Schema / JSON Schema exports from `generated/` into Zod v4
- * for `@orpc/contract`, `room-protocol.ts`, and `@modelcontextprotocol/sdk@1.32.0`.
+ * for `@orpc/contract`, `room-protocol.ts`, and schema inspection tests.
  */
 
 import { z } from "zod";
@@ -133,8 +133,7 @@ function convertPropertySchema(
 
 /**
  * Converts a root `type: "object"` JSON Schema (such as `MCP_TOOL_PARAMS.jsonSchema`)
- * into a `z.object(...)` schema so `@modelcontextprotocol/sdk` reads its shape, enums,
- * optionality, and field descriptions.
+ * into a `z.object(...)` schema preserving its shape, enums, optionality, and field descriptions.
  */
 export function jsonSchemaObjectToZod(
   jsonSchema: JsonSchema,

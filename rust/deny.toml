@@ -40,6 +40,7 @@ allow = [
     { crate = "aes-gcm", reason = "AES-GCM authenticated encryption used by wire-mesh-core." },
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
     { crate = "agent-comms-core", reason = "Sans-IO core protocol logic and pure helpers for agent-comms." },
+    { crate = "agent-comms-mcp", reason = "Transport-agnostic newline-delimited JSON-RPC handler for MCP stdio servers shared with agent-permissions." },
     { crate = "agent-comms-types", reason = "Protocol entities, action unions, wire messages, errors, and schema definitions." },
     { crate = "agent-comms-wasm", reason = "WebAssembly binding crate exposing schemas and core logic to JS and browsers." },
     { crate = "async-trait", reason = "Dyn-compatible async traits used by wire-mesh-core ports." },
