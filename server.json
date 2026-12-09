@@ -9,7 +9,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "10.1.0"
+      "version": "11.0.0"
     }
   ],
   "repository": {
@@ -17,5 +17,5 @@
     "url": "https://github.com/ExaDev/agent-comms"
   },
   "title": "Agent Comms",
-  "version": "10.1.0"
+  "version": "11.0.0"
 }

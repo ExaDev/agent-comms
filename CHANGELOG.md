@@ -1,3 +1,20 @@
+## [11.0.0](https://github.com/ExaDev/agent-comms/compare/v10.1.0...v11.0.0) (2026-12-09)
+
+### ⚠ BREAKING CHANGES
+
+* **tool:** gateway_redeem_connection_code no longer redeems an unsigned code, or a signed
+  code with neither publicKey nor fingerprint.
+  A caller must pass the signer's publicKey or fingerprint with a signed code, and an unsigned code
+  must be redeemed by a person running `agent-comms gateway redeem` in a terminal.
+
+### Features
+
+* **tool:** redeem an unsigned connection code only through a command a person runs ([37388f4](https://github.com/ExaDev/agent-comms/commit/37388f4da4782cfd30353c923082200f5e8fc327))
+
+### Bug Fixes
+
+* **core:** deprioritize off-subnet private relay addresses and exclude failed URLs ([dc5ccd4](https://github.com/ExaDev/agent-comms/commit/dc5ccd4def8fe6d9dbf943e637c6ee28f504043f)), references [#609](https://github.com/ExaDev/agent-comms/issues/609)
+
 ## [10.1.0](https://github.com/ExaDev/agent-comms/compare/v10.0.21...v10.1.0) (2026-12-09)
 
 ### Features
