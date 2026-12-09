@@ -388,12 +388,12 @@ fn peer_identity_to_js(id: &PeerIdentity) -> JsValue {
     obj.into()
 }
 
-fn ordered_value_to_js(val: &OrderedJsonValue) -> Result<JsValue, String> {
+pub(crate) fn ordered_value_to_js(val: &OrderedJsonValue) -> Result<JsValue, String> {
     let json = serde_json::to_string(val).map_err(|e| e.to_string())?;
     JSON::parse(&json).map_err(|_| "failed to parse JSON into JS".to_owned())
 }
 
-fn js_to_ordered_value(val: &JsValue) -> Result<OrderedJsonValue, String> {
+pub(crate) fn js_to_ordered_value(val: &JsValue) -> Result<OrderedJsonValue, String> {
     let json_js = JSON::stringify(val).map_err(|_| "value is not JSON-serializable".to_owned())?;
     let json = json_js
         .as_string()
@@ -401,7 +401,7 @@ fn js_to_ordered_value(val: &JsValue) -> Result<OrderedJsonValue, String> {
     parse_json_ordered(&json).map_err(|e| e.to_string())
 }
 
-fn js_to_ordered_object(val: &JsValue) -> Result<OrderedJsonObject, String> {
+pub(crate) fn js_to_ordered_object(val: &JsValue) -> Result<OrderedJsonObject, String> {
     let parsed = js_to_ordered_value(val)?;
     parsed
         .as_object()

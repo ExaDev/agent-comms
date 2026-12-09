@@ -1663,6 +1663,67 @@ export const memberDeliveryFromOutcome = wasm.memberDeliveryFromOutcome;
 export function finishSendDmOutcome(to, outcome) {{
   return unwrapComms(wasm.finishSendDmOutcome(to, outcome));
 }}
+
+export const bytesToHex = wasm.bytesToHex;
+
+const _wave4bConstants = wasm.wave4bConstants();
+export const MAX_SNAPSHOT_ENTRIES = _wave4bConstants.MAX_SNAPSHOT_ENTRIES;
+export const MAX_KNOWN_AGENTS = _wave4bConstants.MAX_KNOWN_AGENTS;
+export const MAX_AGENTS_PER_SOURCE = _wave4bConstants.MAX_AGENTS_PER_SOURCE;
+export const MAX_HELD_SENDERS = _wave4bConstants.MAX_HELD_SENDERS;
+export const MAX_HELD_AGENTS_PER_SENDER = _wave4bConstants.MAX_HELD_AGENTS_PER_SENDER;
+export const MAX_HELD_DEPARTURES_PER_SENDER = _wave4bConstants.MAX_HELD_DEPARTURES_PER_SENDER;
+export const COORDINATOR_TAKEOVER_ROUNDS = _wave4bConstants.COORDINATOR_TAKEOVER_ROUNDS;
+export const MAX_VERIFICATIONS_PER_BATCH = _wave4bConstants.MAX_VERIFICATIONS_PER_BATCH;
+export const NEGATIVE_VERDICT_TTL_MS = _wave4bConstants.NEGATIVE_VERDICT_TTL_MS;
+export const AGENT_COMMS_VERSION_GOSSIP_KEY = _wave4bConstants.AGENT_COMMS_VERSION_GOSSIP_KEY;
+export const AGENT_DETAILS_VERB = _wave4bConstants.AGENT_DETAILS_VERB;
+export const AGENT_DETAILS_CAPABILITY_VERB = _wave4bConstants.AGENT_DETAILS_CAPABILITY_VERB;
+export const DETAILS_ROUTE_WAIT_MS = _wave4bConstants.DETAILS_ROUTE_WAIT_MS;
+export const DETAILS_ROUTE_RETRY_MS = _wave4bConstants.DETAILS_ROUTE_RETRY_MS;
+
+export const WasmCoordinatorRole = wasm.WasmCoordinatorRole;
+export const WasmElectionSessions = wasm.WasmElectionSessions;
+export const WasmAgentSlots = wasm.WasmAgentSlots;
+export const WasmDeferredIntake = wasm.WasmDeferredIntake;
+export const WasmContestCoordinator = wasm.WasmContestCoordinator;
+export const WasmPeerLifecycle = wasm.WasmPeerLifecycle;
+export const WasmKnownDevicesIndex = wasm.WasmKnownDevicesIndex;
+export const WasmDirectoryAdmission = wasm.WasmDirectoryAdmission;
+export const WasmAgentDetailsCache = wasm.WasmAgentDetailsCache;
+
+export const isWellFormedAgent = wasm.isWellFormedAgent;
+export const isAwaitingAuthority = wasm.isAwaitingAuthority;
+export const planPeerListDials = wasm.planPeerListDials;
+export const shouldDialJoinedPeer = wasm.shouldDialJoinedPeer;
+export const buildIntroducedPeer = wasm.buildIntroducedPeer;
+export const stateToShare = wasm.stateToShare;
+export const planJoinBindError = wasm.planJoinBindError;
+export const planClaimWhileAlone = wasm.planClaimWhileAlone;
+export const planCoordinatorHandover = wasm.planCoordinatorHandover;
+export const shouldRetireDepartedAgent = wasm.shouldRetireDepartedAgent;
+export const mergeKnownDevicesDecisions = wasm.mergeKnownDevicesDecisions;
+export const findPresenceAdvert = wasm.findPresenceAdvert;
+export const readMembershipProof = wasm.readMembershipProof;
+export const readNameClaim = wasm.readNameClaim;
+export const buildReadvertiseGossipPayloads = wasm.buildReadvertiseGossipPayloads;
+export const shouldStartGossipInterval = wasm.shouldStartGossipInterval;
+export const staysAdmitted = wasm.staysAdmitted;
+export const prepareDirectoryAdmissionEntries = wasm.prepareDirectoryAdmissionEntries;
+export const extractPeerWireMeshCoreVersion = wasm.extractPeerWireMeshCoreVersion;
+export const extractPeerAgentCommsVersions = wasm.extractPeerAgentCommsVersions;
+export const parseQueryVersionOutcome = wasm.parseQueryVersionOutcome;
+export const handleAgentDetailsRequest = wasm.handleAgentDetailsRequest;
+export const parseAgentDetails = wasm.parseAgentDetails;
+export const ownAgentDetailsOf = wasm.ownAgentDetailsOf;
+export const planAgentDetailsRefresh = wasm.planAgentDetailsRefresh;
+export const isTransientDetailsOutcome = wasm.isTransientDetailsOutcome;
+export const computeMeshGraph = wasm.computeMeshGraph;
+export const handlePathTraceRequest = wasm.handlePathTraceRequest;
+export const planTraceMeshPath = wasm.planTraceMeshPath;
+export const notConnectedTraceResult = wasm.notConnectedTraceResult;
+export const planHubForwarding = wasm.planHubForwarding;
+export const notConnectedManageOutcome = wasm.notConnectedManageOutcome;
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -3957,6 +4018,472 @@ export declare function finishSendDmOutcome(
   to: string,
   outcome: CoreRoomRequestOutcome,
 ): MessageDelivery;
+
+export declare function bytesToHex(bytes: Uint8Array): string;
+
+export declare const MAX_SNAPSHOT_ENTRIES: number;
+export declare const MAX_KNOWN_AGENTS: number;
+export declare const MAX_AGENTS_PER_SOURCE: number;
+export declare const MAX_HELD_SENDERS: number;
+export declare const MAX_HELD_AGENTS_PER_SENDER: number;
+export declare const MAX_HELD_DEPARTURES_PER_SENDER: number;
+export declare const COORDINATOR_TAKEOVER_ROUNDS: number;
+export declare const MAX_VERIFICATIONS_PER_BATCH: number;
+export declare const NEGATIVE_VERDICT_TTL_MS: number;
+export declare const AGENT_COMMS_VERSION_GOSSIP_KEY: string;
+export declare const AGENT_DETAILS_VERB: string;
+export declare const AGENT_DETAILS_CAPABILITY_VERB: string;
+export declare const DETAILS_ROUTE_WAIT_MS: number;
+export declare const DETAILS_ROUTE_RETRY_MS: number;
+
+export interface CoreCoordinatorFrame {
+  type: "coordinator";
+  term: number;
+  coordinator: Uint8Array<ArrayBuffer>;
+  "capacity-hint"?: number | undefined;
+}
+
+export interface CoreCoordinatorClaimView {
+  term: number;
+  holder: string;
+}
+
+export type CoreHandleClaimPlan =
+  | { readonly kind: "noop" }
+  | {
+      readonly kind: "setAside";
+      readonly schedulePendingId?: number | undefined;
+      readonly cancelledPendingIds: number[];
+      readonly waitMs: number;
+    }
+  | {
+      readonly kind: "accepted";
+      readonly holderHex: string;
+      readonly broadcastFrame: CoreCoordinatorFrame;
+    }
+  | {
+      readonly kind: "retainedReply";
+      readonly replyFrame: CoreCoordinatorFrame;
+    };
+
+export type CoreDeparturePlan =
+  | { readonly kind: "ignore" }
+  | { readonly kind: "claimNow"; readonly frame: CoreCoordinatorFrame }
+  | {
+      readonly kind: "waitForTakeover";
+      readonly generation: number;
+      readonly waitMs: number;
+    };
+
+export declare class WasmCoordinatorRole {
+  constructor(claimWaitMs: number);
+  isHolder(): boolean;
+  current(): CoreCoordinatorClaimView | undefined;
+  claimIfVacant(ownPeerId: string): CoreCoordinatorFrame | undefined;
+  claimIfVacantAfterWait(
+    ownPeerId: string,
+  ): { readonly generation: number; readonly waitMs: number } | undefined;
+  announceToBegin(
+    handleId: string,
+    electionPeers: readonly string[],
+  ): {
+    readonly currentFrame?: CoreCoordinatorFrame | undefined;
+    readonly cancelledPendingIds: number[];
+    readonly released: Array<{
+      readonly senderId: string;
+      readonly frame: CoreCoordinatorFrame;
+    }>;
+  };
+  handleClaim(
+    ownPeerId: string,
+    senderId: string,
+    frame: Readonly<CoreCoordinatorFrame>,
+    electionPeers: readonly string[],
+  ): CoreHandleClaimPlan;
+  expirePending(pendingId: number): void;
+  handleDeparture(
+    ownPeerId: string,
+    departedPeerId: string,
+    electionPeers: readonly string[],
+  ): CoreDeparturePlan;
+  onClaimWaitFired(
+    ownPeerId: string,
+    generation: number,
+    electionPeers: readonly string[],
+  ): CoreCoordinatorFrame | undefined;
+  applyHoldingTransition(): "gained" | "lost" | undefined;
+  stop(): { readonly cancelledPendingIds: number[] };
+}
+
+export declare class WasmElectionSessions {
+  constructor();
+  enrol(sessionId: number, peerId: string): void;
+  isEnrolled(sessionId: number): boolean;
+  delete(sessionId: number): void;
+  clear(): void;
+  hasPeer(deviceHex: string): boolean;
+  peerIds(): string[];
+  beginBroadcast(frame: Readonly<CoreCoordinatorFrame>): number[];
+  beginSendTo(peerId: string, frame: Readonly<CoreCoordinatorFrame>): number[];
+  finishSend(sessionId: number): CoreCoordinatorFrame | undefined;
+}
+
+export interface CoreAgentSlotsBackend {
+  has: (agentId: string) => boolean;
+  size: () => number;
+  statusOf: (agentId: string) => string | undefined;
+  ownId: () => string;
+  offlineOldestFirst: () => Iterable<string>;
+  forget: (agentId: string) => void;
+}
+
+export declare class WasmAgentSlots {
+  constructor();
+  onAgentDeleted(agentId: string): void;
+  sourceOf(agentId: string): string | undefined;
+  heldFrom(source: string, keep: readonly string[], backend: CoreAgentSlotsBackend): number;
+  release(source: string, backend: CoreAgentSlotsBackend): void;
+  tag(agentId: string, source: string): void;
+  evictOne(
+    keep: readonly string[],
+    source: string | undefined,
+    backend: CoreAgentSlotsBackend,
+  ): boolean;
+  claim(
+    source: string,
+    claimed: readonly string[],
+    agentId: string,
+    backend: CoreAgentSlotsBackend,
+  ): { readonly admitted: boolean; readonly added: boolean };
+  admitSnapshot(
+    state: Readonly<SerialisedState>,
+    sender: Readonly<{ id: string; isCoordinator: boolean }>,
+    ownId: string,
+    source: string,
+    claimed: readonly string[],
+    backend: CoreAgentSlotsBackend,
+  ): {
+    readonly value: SerialisedState;
+    readonly refused: number;
+    readonly awaitingAuthority: AgentIdentity[];
+    readonly addedClaims: string[];
+  };
+  admitPatch(
+    patch: unknown,
+    sender: Readonly<{ id: string; isCoordinator: boolean }>,
+    ownId: string,
+    source: string,
+    claimed: readonly string[],
+    backend: CoreAgentSlotsBackend,
+  ): { readonly admitted: boolean; readonly addedId?: string | undefined };
+}
+
+export declare function isWellFormedAgent(key: string, agent: Readonly<AgentIdentity>): boolean;
+export declare function isAwaitingAuthority(
+  patch: unknown,
+  sender: Readonly<{ id: string; isCoordinator: boolean }>,
+): boolean;
+
+export declare class WasmDeferredIntake {
+  constructor(ttlMs: number);
+  holdAgent(nowMs: number, senderId: string, agent: Readonly<AgentIdentity>): void;
+  holdDeparture(
+    nowMs: number,
+    senderId: string,
+    agentId: string,
+    currentVersion: number | undefined,
+  ): void;
+  release(
+    nowMs: number,
+    holderId: string,
+    versionOf: (agentId: string) => number | undefined,
+  ): { readonly agents: AgentIdentity[]; readonly departures: string[] };
+  drop(senderId: string): void;
+}
+
+export type CoreJoinBindErrorPlan =
+  | { readonly kind: "rethrow" }
+  | { readonly kind: "reportAndClaim"; readonly message: string };
+
+export type CoreContestStepPlan =
+  | { readonly kind: "done" }
+  | { readonly kind: "reportError"; readonly message: string }
+  | { readonly kind: "rejoin" }
+  | { readonly kind: "nextRoundBind" };
+
+export declare class WasmContestCoordinator {
+  constructor(selfId: string, lostCoordinatorId: string);
+  hasNextRound(): boolean;
+  onBindFailed(
+    errnoCode: string | undefined,
+    errorMessage: string,
+    isNowCoordinator: boolean,
+  ): CoreContestStepPlan;
+  onRejoinOutcome(
+    dialErrnoCode: string | undefined,
+    dialErrorMessage: string | undefined,
+    reachedPeerId: string | undefined,
+  ): CoreContestStepPlan;
+}
+
+export type CoreHandleDataMessagePlan =
+  | { readonly kind: "noop" }
+  | {
+      readonly kind: "applyStateSync";
+      readonly value: SerialisedState;
+      readonly refusalWarning?: string | undefined;
+    }
+  | { readonly kind: "applyPatch" }
+  | {
+      readonly kind: "refusedPatch";
+      readonly refusalWarning?: string | undefined;
+    };
+
+export declare class WasmPeerLifecycle {
+  constructor();
+  onAgentDeleted(agentId: string): void;
+  forgetSource(peerId: string, backend: CoreAgentSlotsBackend): void;
+  tryBeginContest(): boolean;
+  endContest(): void;
+  recordRefused(peerId: string, refused: number): string | undefined;
+  handleDataMessage(
+    nowMs: number,
+    senderId: string,
+    isCoordinator: boolean,
+    ownId: string,
+    msg: unknown,
+    backend: CoreAgentSlotsBackend,
+    versionOf: (agentId: string) => number | undefined,
+  ): CoreHandleDataMessagePlan;
+  handleHolderAccepted(
+    nowMs: number,
+    holderId: string,
+    ownId: string,
+    backend: CoreAgentSlotsBackend,
+    versionOf: (agentId: string) => number | undefined,
+  ): { readonly stateSync?: SerialisedState | undefined; readonly departures: string[] };
+}
+
+export declare function planPeerListDials(
+  ownId: string,
+  peers: readonly PeerInfo[],
+): PeerInfo[];
+export declare function shouldDialJoinedPeer(ownId: string, peerId: string): boolean;
+export declare function buildIntroducedPeer(
+  peerId: string,
+  dataPort: number,
+  startedAt: string,
+): PeerInfo;
+export declare function stateToShare(
+  state: Readonly<SerialisedState>,
+  ownId: string,
+  isCoordinatorOrHolder: boolean,
+): SerialisedState;
+export declare function planJoinBindError(
+  port: number,
+  errnoCode: string | undefined,
+  errorMessage: string,
+): CoreJoinBindErrorPlan;
+export declare function planClaimWhileAlone(
+  hasFirstContact: boolean,
+): "claimNow" | "claimAfterWait";
+export declare function planCoordinatorHandover(
+  isCoordinator: boolean,
+  ownId: string,
+  peers: readonly PeerInfo[],
+): { readonly successorId: string; readonly handoffList: PeerInfo[] } | undefined;
+export declare function shouldRetireDepartedAgent(
+  isHolder: boolean,
+  agentStatus: string | undefined,
+): boolean;
+
+export declare function mergeKnownDevicesDecisions(
+  existingSnapshots: ReadonlyArray<readonly [string, number]>,
+  incomingEntries: ReadonlyArray<
+    Readonly<{ device: Uint8Array; advert: Readonly<Record<string, unknown>> }>
+  >,
+): { readonly deviceHexes: string[]; readonly acceptedIndices: number[] };
+
+export declare class WasmKnownDevicesIndex {
+  constructor();
+  mergeDirectory(
+    incomingEntries: ReadonlyArray<
+      Readonly<{ device: Uint8Array; advert: Readonly<Record<string, unknown>> }>
+    >,
+    isLocal: boolean,
+  ): { readonly deviceHexes: string[]; readonly acceptedIndices: number[] };
+  pruneUnadmitted(admitted: (deviceHex: string) => boolean): string[];
+}
+
+export declare function findPresenceAdvert(
+  deviceIdHex: string,
+  directory: ReadonlyArray<
+    Readonly<{ device: Uint8Array; advert: Readonly<Record<string, unknown>> }>
+  >,
+): AgentStatus | undefined;
+export declare function readMembershipProof(
+  advert: Readonly<Record<string, unknown>>,
+  field: "membership" | "machine",
+): string | undefined;
+export declare function readNameClaim(
+  advert: Readonly<Record<string, unknown>>,
+  field: "machineName" | "principalName",
+): string | undefined;
+export declare function buildReadvertiseGossipPayloads(input: {
+  readonly hasAnyTrustedGateway: boolean;
+  readonly status?: AgentStatus | undefined;
+  readonly selfAgentAdvert?: unknown;
+  readonly hostedRooms?: readonly HostedRoomAdvert[] | undefined;
+  readonly agentCommsVersion: string;
+  readonly ccPeerVersion?: string | undefined;
+  readonly relayOffer?: readonly string[] | undefined;
+}): {
+  readonly hubExtensions?: Record<string, unknown> | undefined;
+  readonly peerExtensions: Record<string, unknown>;
+};
+export declare function shouldStartGossipInterval(
+  hasCurrentPresence: boolean,
+  hasHostedRooms: boolean,
+  hasSelfAgentAdvert: boolean,
+): boolean;
+
+export declare function staysAdmitted(
+  isReachable: boolean,
+  isTrustedPrincipal: boolean,
+): boolean;
+
+export interface CoreDirectoryCandidate {
+  readonly deviceHex: string;
+  readonly membershipProof?: string | undefined;
+  readonly machineProof?: string | undefined;
+}
+
+export declare function prepareDirectoryAdmissionEntries(
+  entries: ReadonlyArray<
+    Readonly<{ device: Uint8Array; advert: Readonly<Record<string, unknown>> }>
+  >,
+): CoreDirectoryCandidate[];
+
+export type CoreProofCheckDecision =
+  | { readonly kind: "cachedAdmitted"; readonly budget: number }
+  | { readonly kind: "cachedRefused"; readonly budget: number }
+  | { readonly kind: "budgetExhausted"; readonly budget: number }
+  | { readonly kind: "verify"; readonly key: string; readonly budget: number };
+
+export declare class WasmDirectoryAdmission {
+  constructor();
+  checkProof(
+    kind: "principal" | "machine",
+    deviceHex: string,
+    proof: string,
+    isVouchedBy: boolean,
+    nowMs: number,
+    budget: number,
+  ): CoreProofCheckDecision;
+  recordVerdict(key: string, ok: boolean, nowMs: number): void;
+}
+
+export declare function extractPeerWireMeshCoreVersion(
+  devices: ReadonlyArray<
+    Readonly<{ deviceId: string; advert: Readonly<Record<string, unknown>> }>
+  >,
+  deviceId: string,
+): string | undefined;
+
+export declare function extractPeerAgentCommsVersions(
+  devices: ReadonlyArray<
+    Readonly<{ deviceId: string; advert: Readonly<Record<string, unknown>> }>
+  >,
+  deviceId: string,
+): { agentComms: string; ccPeer?: string } | undefined;
+
+export declare function parseQueryVersionOutcome(
+  outcome: unknown,
+): { readonly version: string } | { readonly error: string };
+
+export interface CoreAgentDetailsRoom {
+  path: string;
+  name: string;
+  description: string;
+}
+
+export interface CoreAgentDetails {
+  cwd: string;
+  tags: readonly string[];
+  rooms: readonly CoreAgentDetailsRoom[];
+}
+
+export type CoreManageOutcome =
+  | { result: "ok"; [key: string]: unknown }
+  | { result: "error"; code: string; message?: string | undefined };
+
+export declare function handleAgentDetailsRequest(
+  isTrusted: boolean,
+  details: Readonly<CoreAgentDetails> | undefined,
+): CoreManageOutcome;
+
+export declare function parseAgentDetails(
+  outcome: Readonly<CoreManageOutcome>,
+): CoreAgentDetails | undefined;
+
+export declare function ownAgentDetailsOf(
+  cwd: string,
+  tags: readonly string[],
+  hostedRooms: ReadonlyArray<Readonly<{ path: string; name: string; description: string }>>,
+): CoreAgentDetails;
+
+export declare function planAgentDetailsRefresh(
+  agents: ReadonlyArray<Readonly<AgentIdentity>>,
+  selfPeerId: string,
+  isTrusted: (deviceHex: string) => boolean,
+): { readonly shown: string[]; readonly toFetch: string[] };
+
+export declare function isTransientDetailsOutcome(outcome: Readonly<CoreManageOutcome>): boolean;
+
+export declare class WasmAgentDetailsCache {
+  constructor();
+  set(agentId: string, details: Readonly<CoreAgentDetails>): void;
+  get(agentId: string): Readonly<CoreAgentDetails> | undefined;
+  retain(agentIds: readonly string[]): void;
+}
+
+export interface CoreMeshGraphEdge {
+  kind: "direct" | "relay";
+  from: string;
+  to: string;
+  via?: string;
+}
+
+export interface CoreMeshGraph {
+  nodes: string[];
+  edges: CoreMeshGraphEdge[];
+}
+
+export declare function computeMeshGraph(
+  adverts: ReadonlyArray<Readonly<Record<string, unknown>>>,
+): CoreMeshGraph;
+
+export declare function handlePathTraceRequest(
+  relayed: boolean,
+  relayHubAddress?: string | undefined,
+): CoreManageOutcome;
+
+export declare function planTraceMeshPath(
+  hasDirectSession: boolean,
+  hubConnected: boolean,
+): "direct" | "hub" | "notConnected";
+
+export declare function notConnectedTraceResult(): {
+  rttMs: number;
+  local: { relayed: boolean };
+  outcome: CoreManageOutcome;
+};
+
+export declare function planHubForwarding(
+  hubConnected: boolean,
+): "sendViaHub" | "notConnected";
+
+export declare function notConnectedManageOutcome(): CoreManageOutcome;
 "#
-    .to_owned()
+        .to_owned()
 }
