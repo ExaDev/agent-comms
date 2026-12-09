@@ -326,6 +326,146 @@
       "function": "relay-selection.selectRelay",
       "id": "breaks-a-tie-by-lowest-device-id",
       "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "localNetworks": [
+            "10.34.16.10/23"
+          ],
+          "offers": [
+            {
+              "addresses": [
+                "ws://192.168.1.39:36937/",
+                "ws://172.18.0.1:36937/",
+                "ws://100.123.240.67:36937/"
+              ],
+              "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "machineLocal": false
+            }
+          ],
+          "own": "0000000000000000000000000000000000000000000000000000000000000000",
+          "publicHub": "wss://mesh.example.com/",
+          "trusted": [
+            "1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        }
+      ],
+      "expect": {
+        "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "tier": "trusted",
+        "url": "ws://100.123.240.67:36937/"
+      },
+      "from": "recorded: src/core/relay-selection.ts (skips off-subnet private addresses for lan and prefers tailnet)",
+      "function": "relay-selection.selectRelay",
+      "id": "prefers-tailnet-over-off-subnet-private",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "localNetworks": [
+            "192.168.1.20/24"
+          ],
+          "offers": [
+            {
+              "addresses": [
+                "ws://192.168.1.39:36937/",
+                "ws://172.18.0.1:36937/",
+                "ws://100.123.240.67:36937/"
+              ],
+              "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "machineLocal": false
+            }
+          ],
+          "own": "0000000000000000000000000000000000000000000000000000000000000000",
+          "publicHub": "wss://mesh.example.com/",
+          "trusted": [
+            "1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        }
+      ],
+      "expect": {
+        "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "tier": "lan",
+        "url": "ws://192.168.1.39:36937/"
+      },
+      "from": "recorded: src/core/relay-selection.ts (prefers on-subnet private address as lan)",
+      "function": "relay-selection.selectRelay",
+      "id": "prefers-private-address-on-local-network",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "localNetworks": [
+            "10.20.0.2/32"
+          ],
+          "offers": [
+            {
+              "addresses": [
+                "ws://10.20.0.3:36937/"
+              ],
+              "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "machineLocal": false
+            }
+          ],
+          "own": "0000000000000000000000000000000000000000000000000000000000000000",
+          "publicHub": "wss://mesh.example.com/",
+          "trusted": [
+            "1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        }
+      ],
+      "expect": {
+        "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "tier": "trusted",
+        "url": "ws://10.20.0.3:36937/"
+      },
+      "from": "recorded: src/core/relay-selection.ts (keeps routed off-subnet private address as trusted fallback)",
+      "function": "relay-selection.selectRelay",
+      "id": "falls-back-to-off-subnet-private-when-no-public-or-overlay-address",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "localNetworks": [
+            "10.34.16.10/23"
+          ],
+          "offers": [
+            {
+              "addresses": [
+                "ws://192.168.1.39:36937/"
+              ],
+              "deviceHex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "machineLocal": false
+            },
+            {
+              "addresses": [
+                "ws://100.123.240.67:36937/"
+              ],
+              "deviceHex": "2222222222222222222222222222222222222222222222222222222222222222",
+              "machineLocal": false
+            }
+          ],
+          "own": "0000000000000000000000000000000000000000000000000000000000000000",
+          "publicHub": "wss://mesh.example.com/",
+          "trusted": [
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222222222222222222222222222"
+          ]
+        }
+      ],
+      "expect": {
+        "deviceHex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "tier": "trusted",
+        "url": "ws://100.123.240.67:36937/"
+      },
+      "from": "recorded: src/core/relay-selection.ts (prefers non-private trusted offer over off-subnet private offer)",
+      "function": "relay-selection.selectRelay",
+      "id": "prefers-non-private-trusted-offer-over-off-subnet-private-offer",
+      "kind": "function"
     }
   ]
 }
