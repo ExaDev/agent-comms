@@ -47,8 +47,9 @@ all = { level = "deny", priority = -1 }
 dbg_macro = "deny"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.scrypt]

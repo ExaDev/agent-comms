@@ -1404,6 +1404,265 @@ export const planEmitDeliveryStatus = wasm.planEmitDeliveryStatus;
 export const planMarkRead = wasm.planMarkRead;
 export const planDrainDelivery = wasm.planDrainDelivery;
 export const planStateSync = wasm.planStateSync;
+
+export const deviceIdFromHex = wasm.deviceIdFromHex;
+export const deviceIdToHex = wasm.deviceIdToHex;
+export const extractDiscoveredRooms = wasm.extractDiscoveredRooms;
+
+export async function verifyCapabilityToken(token, options) {{
+  const chainIds = wasm.collectTokenChainIds(token);
+  const revocations = await collectRevocationsForTokenIds(chainIds, options.revocation);
+  return wasm.verifyCapabilityTokenResolved(
+    token,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+    options.expectedBearer,
+  );
+}}
+
+export async function mintRoomMemberGrant(options) {{
+  const prepared = wasm.prepareRoomMemberGrantMint(
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    options.tokenId,
+    options.bearerHex,
+    options.roomPath,
+  );
+  if (!prepared.ok) return prepared;
+  const sig = await options.identity.sign(prepared.signingInput);
+  prepared.token[3] = Uint8Array.from(sig);
+  return {{ ok: true, token: prepared.token }};
+}}
+
+export async function mintDmSendGrant(options) {{
+  const prepared = wasm.prepareDmSendGrantMint(
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    options.tokenId,
+    options.bearerHex,
+    options.delegationsRemaining,
+  );
+  if (!prepared.ok) return prepared;
+  const sig = await options.identity.sign(prepared.signingInput);
+  prepared.token[3] = Uint8Array.from(sig);
+  return {{ ok: true, token: prepared.token }};
+}}
+
+export async function mintRevocationEntry(options) {{
+  const prepared = wasm.prepareRevocationEntryMint(
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.tokenId,
+    options.revokedAt,
+  );
+  const sig = await options.identity.sign(prepared.signingInput);
+  prepared.entry[3] = Uint8Array.from(sig);
+  return prepared.entry;
+}}
+
+export async function recordRoomSendNotice(deps, options) {{
+  const prepared = wasm.prepareRoomNoticeSign(
+    deps.identity.deviceId,
+    deps.identity.identityKey,
+    deps.clock.now(),
+    options.noticeId,
+    options,
+  );
+  const sig = await deps.identity.sign(prepared.signingInput);
+  prepared.notice[3] = Uint8Array.from(sig);
+  const encoded = Uint8Array.from(wasm.encodeRoomNoticeCbor(prepared.notice));
+  const headKey = wasm.dataSyncHeadKey(deps.identity.deviceId);
+  const existing = await deps.storage.get(headKey);
+  const plan = wasm.planDataSyncAppend(deps.identity.deviceId, existing);
+  await deps.storage.set(plan.entryKey, encoded);
+  await deps.storage.set(plan.headKey, Uint8Array.from(plan.headBytes));
+  return {{
+    seq: plan.seq,
+    haveFrame: {{
+      type: "data-have",
+      peer: Uint8Array.from(plan.haveFrame.peer),
+      "head-seq": plan.haveFrame["head-seq"],
+    }},
+  }};
+}}
+
+export const extractRouterMessage = wasm.extractRouterMessage;
+export const planIncomingRouterRequest = wasm.planIncomingRouterRequest;
+
+export function resolveLifecycleRoomId(localRooms, discoveredRooms, roomIdOrName) {{
+  return unwrapComms(wasm.resolveLifecycleRoomId(localRooms, discoveredRooms, roomIdOrName));
+}}
+export function planCreateRoom(name, roomType, owner, description, createdAt, existingRoomIds) {{
+  return unwrapComms(
+    wasm.planCreateRoom(name, roomType, owner, description, createdAt, existingRoomIds),
+  );
+}}
+export const planListRooms = wasm.planListRooms;
+export function planJoinRoomStart(
+  roomIdOrName,
+  agentId,
+  peerId,
+  localRooms,
+  discoveredRooms,
+  hasRoomToken,
+) {{
+  return unwrapComms(
+    wasm.planJoinRoomStart(
+      roomIdOrName,
+      agentId,
+      peerId,
+      localRooms,
+      discoveredRooms,
+      hasRoomToken,
+    ),
+  );
+}}
+export function parseJoinRemoteRoomOutcome(roomPath, owner, localName, outcome, createdAt) {{
+  return unwrapWave2A(
+    wasm.parseJoinRemoteRoomOutcome(roomPath, owner, localName, outcome, createdAt),
+  );
+}}
+export function planRefreshRoomMembersStart(roomPath, hasToken) {{
+  return unwrapComms(wasm.planRefreshRoomMembersStart(roomPath, hasToken));
+}}
+export function parseRefreshRoomMembersOutcome(
+  roomPath,
+  owner,
+  localName,
+  existingRoom,
+  outcome,
+  createdAt,
+) {{
+  return unwrapWave2A(
+    wasm.parseRefreshRoomMembersOutcome(
+      roomPath,
+      owner,
+      localName,
+      existingRoom,
+      outcome,
+      createdAt,
+    ),
+  );
+}}
+export function planRequestDmAccessStart(peerId, counterpart) {{
+  return unwrapComms(wasm.planRequestDmAccessStart(peerId, counterpart));
+}}
+export function parseRequestDmAccessOutcome(counterpart, outcome) {{
+  return unwrapWave2A(wasm.parseRequestDmAccessOutcome(counterpart, outcome));
+}}
+export function planLeaveRoom(roomIdOrName, agentId, peerId, localRooms, discoveredRooms) {{
+  return unwrapComms(
+    wasm.planLeaveRoom(roomIdOrName, agentId, peerId, localRooms, discoveredRooms),
+  );
+}}
+export function planLeaveRemoteRoom(roomPath, hasToken, reason) {{
+  return unwrapComms(wasm.planLeaveRemoteRoom(roomPath, hasToken, reason));
+}}
+export function planInviteToRoom(roomIdOrName, targetId, inviterId, localRooms, discoveredRooms) {{
+  return unwrapComms(
+    wasm.planInviteToRoom(roomIdOrName, targetId, inviterId, localRooms, discoveredRooms),
+  );
+}}
+export const buildRoomInviteParams = wasm.buildRoomInviteParams;
+export function planDeclineInvite(roomId, agentId, peerId) {{
+  return unwrapComms(wasm.planDeclineInvite(roomId, agentId, peerId));
+}}
+export function planKickFromRoom(roomIdOrName, kickerId, localRooms, discoveredRooms) {{
+  return unwrapComms(
+    wasm.planKickFromRoom(roomIdOrName, kickerId, localRooms, discoveredRooms),
+  );
+}}
+export function planDestroyRoom(roomIdOrName, agentId, localRooms, discoveredRooms) {{
+  return unwrapComms(
+    wasm.planDestroyRoom(roomIdOrName, agentId, localRooms, discoveredRooms),
+  );
+}}
+export function classifyPresentDmGrant(
+  deviceVerdictOk,
+  deviceReason,
+  userVerdictOk,
+  userReason,
+  userRootIssuerHex,
+  userExpiresMs,
+) {{
+  return unwrapComms(
+    wasm.classifyPresentDmGrant(
+      deviceVerdictOk,
+      deviceReason,
+      userVerdictOk,
+      userReason,
+      userRootIssuerHex,
+      userExpiresMs,
+    ),
+  );
+}}
+
+export const WasmPendingRoomRequestQueue = wasm.WasmPendingRoomRequestQueue;
+export const WasmPendingRoomJoinTable = wasm.WasmPendingRoomJoinTable;
+export function requirePendingRoomJoinKey(table, roomPath, requesterId) {{
+  return unwrapComms(table.requireKey(roomPath, requesterId));
+}}
+export const extractRoomSendMessageId = wasm.extractRoomSendMessageId;
+export const planHandleRoomSend = wasm.planHandleRoomSend;
+export const planHandleRoomNotify = wasm.planHandleRoomNotify;
+export const planHandleRoomRead = wasm.planHandleRoomRead;
+export const planHandleRoomMembers = wasm.planHandleRoomMembers;
+export const buildRoomJoinOkResponse = wasm.buildRoomJoinOkResponse;
+export function planHandleRoomJoinGate(peerId, roomPath, hasToken, dmInitiatedByMe) {{
+  return unwrapComms(
+    wasm.planHandleRoomJoinGate(peerId, roomPath, hasToken, dmInitiatedByMe),
+  );
+}}
+export const planHandleRoomJoinDecision = wasm.planHandleRoomJoinDecision;
+export const planHandleRoomInvite = wasm.planHandleRoomInvite;
+export const planHandleRoomLeave = wasm.planHandleRoomLeave;
+export const finishFlushedRequest = wasm.finishFlushedRequest;
+
+export function planSendRoomMessage(
+  roomId,
+  roomExists,
+  isMember,
+  hasToken,
+  from,
+  content,
+  messageIdBytes,
+  timestamp,
+  replyTo,
+  streamingBehavior,
+  roomMembers,
+) {{
+  return unwrapWave2A(
+    wasm.planSendRoomMessage(
+      roomId,
+      roomExists,
+      isMember,
+      hasToken,
+      from,
+      content,
+      messageIdBytes,
+      timestamp,
+      replyTo,
+      streamingBehavior,
+      roomMembers,
+    ),
+  );
+}}
+export const buildRoomSendParams = wasm.buildRoomSendParams;
+export const filterRoomMessages = wasm.filterRoomMessages;
+export function planSendDmRecipient(from, to, recipientExists, recipientVisibility) {{
+  return unwrapComms(
+    wasm.planSendDmRecipient(from, to, recipientExists, recipientVisibility),
+  );
+}}
+export const buildDmMessage = wasm.buildDmMessage;
+export const memberDeliveryFromOutcome = wasm.memberDeliveryFromOutcome;
+export function finishSendDmOutcome(to, outcome) {{
+  return unwrapComms(wasm.finishSendDmOutcome(to, outcome));
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -3158,6 +3417,546 @@ export declare function planStateSync(
   readonly updatedQueues: Record<string, DeliveryEvent[]>;
   readonly replays: Array<{ readonly agentId: string; readonly event: DeliveryEvent }>;
 };
+
+export declare function deviceIdFromHex(hex: string): Uint8Array<ArrayBuffer>;
+export declare function deviceIdToHex(bytes: Uint8Array): string;
+
+export interface CoreDiscoveredRoom {
+  readonly path: string;
+  readonly name: string;
+  readonly type: "public" | "private";
+  description?: string;
+  readonly ownerDeviceId: string;
+}
+
+export declare function extractDiscoveredRooms(
+  knownDevices: ReadonlyArray<
+    Readonly<{
+      deviceId: string;
+      advert: Readonly<Record<string, unknown>>;
+    }>
+  >,
+): CoreDiscoveredRoom[];
+
+export type CoreCapabilityTokenVerdict =
+  | {
+      ok: true;
+      claims: CoreTokenClaims;
+      rootIssuer: Uint8Array<ArrayBuffer>;
+      rootIssuerKey: CoreIdentityKey;
+      effectiveExpires: number;
+    }
+  | { ok: false; reason: CoreTokenVerdictReason };
+
+export declare function verifyCapabilityToken(
+  token: CoreCapabilityTokenInput,
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+    expectedBearer?: Uint8Array | undefined;
+  }>,
+): Promise<CoreCapabilityTokenVerdict>;
+
+export declare function mintRoomMemberGrant(
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    tokenId: Uint8Array;
+    bearerHex: string;
+    roomPath: string;
+  }>,
+): Promise<CoreMintVerdict>;
+
+export declare function mintDmSendGrant(
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    tokenId: Uint8Array;
+    bearerHex: string;
+    delegationsRemaining?: number | undefined;
+  }>,
+): Promise<CoreMintVerdict>;
+
+export declare function mintRevocationEntry(
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    tokenId: Uint8Array;
+    revokedAt: number;
+  }>,
+): Promise<CoreCapabilityToken>;
+
+export interface CoreKeyValueStorage {
+  readonly get: (key: string) => Promise<Uint8Array | undefined>;
+  readonly set: (key: string, value: Uint8Array<ArrayBuffer>) => Promise<void>;
+}
+
+export interface CoreMessageRef {
+  readonly id: Uint8Array;
+  readonly relation: string;
+}
+
+export interface CoreDataHaveFrame {
+  type: "data-have";
+  peer: Uint8Array<ArrayBuffer>;
+  "head-seq": number;
+}
+
+export declare function recordRoomSendNotice(
+  deps: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    storage: CoreKeyValueStorage;
+  }>,
+  options: Readonly<{
+    room: string;
+    token: CoreCapabilityTokenInput;
+    noticeId: Uint8Array;
+    contentType: string;
+    content: Uint8Array;
+    refs?: readonly CoreMessageRef[] | undefined;
+    validUntil?: number | undefined;
+  }>,
+): Promise<{ seq: number; haveFrame: CoreDataHaveFrame }>;
+
+export declare function extractRouterMessage(
+  command: Readonly<{ readonly verb: string; readonly params?: unknown }>,
+): MeshMessage | undefined;
+
+export type CoreLegacyRouteAction =
+  | { readonly kind: "onIntroduction"; readonly peerId: string; readonly dataPort: number }
+  | { readonly kind: "onPeerList"; readonly peers: PeerInfo[] }
+  | { readonly kind: "onPeerJoined"; readonly peer: PeerInfo }
+  | { readonly kind: "onBecomeCoordinator"; readonly peerList: PeerInfo[] }
+  | { readonly kind: "ignoreConnectRequest" }
+  | { readonly kind: "onMessage"; readonly message: MeshMessage };
+
+export type CoreIncomingRouterDecision =
+  | { readonly kind: "unsupportedVerb" }
+  | { readonly kind: "legacyNoopOk" }
+  | { readonly kind: "legacyRoute"; readonly action: CoreLegacyRouteAction }
+  | { readonly kind: "dispatchRoomVerb"; readonly verb: string };
+
+export declare function planIncomingRouterRequest(
+  isRelayed: boolean,
+  handleId: string,
+  command: Readonly<{ readonly verb: string; readonly params?: unknown }>,
+  registeredVerbs: readonly string[],
+): CoreIncomingRouterDecision;
+
+export declare function resolveLifecycleRoomId(
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+  roomIdOrName: string,
+): string;
+
+export declare function planCreateRoom(
+  name: string,
+  roomType: RoomType,
+  owner: string,
+  description: string,
+  createdAt: string,
+  existingRoomIds: readonly string[],
+): { readonly roomId: string; readonly room: Room };
+
+export declare function planListRooms(
+  requesterId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+): Room[];
+
+export type CoreJoinRoomStartPlan =
+  | {
+      readonly kind: "remote";
+      readonly roomId: string;
+      readonly owner: string;
+      readonly localName: string;
+    }
+  | {
+      readonly kind: "local";
+      readonly roomId: string;
+      readonly recordInvitedLeave: boolean;
+    };
+
+export declare function planJoinRoomStart(
+  roomIdOrName: string,
+  agentId: string,
+  peerId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+  hasRoomToken: boolean,
+): CoreJoinRoomStartPlan;
+
+export declare function parseJoinRemoteRoomOutcome(
+  roomPath: string,
+  owner: string,
+  localName: string,
+  outcome: unknown,
+  createdAt: string,
+): { readonly grantedToken: CoreCapabilityToken; readonly room: Room };
+
+export declare function planRefreshRoomMembersStart(
+  roomPath: string,
+  hasToken: boolean,
+): { readonly owner: string; readonly localName: string };
+
+export declare function parseRefreshRoomMembersOutcome(
+  roomPath: string,
+  owner: string,
+  localName: string,
+  existingRoom: Readonly<Room> | undefined,
+  outcome: unknown,
+  createdAt: string,
+): Room;
+
+export declare function planRequestDmAccessStart(
+  peerId: string,
+  counterpart: string,
+): string;
+
+export declare function parseRequestDmAccessOutcome(
+  counterpart: string,
+  outcome: unknown,
+): { readonly grantedToken: CoreCapabilityToken };
+
+export type CoreLeaveRoomPlan =
+  | { readonly kind: "remote"; readonly roomId: string; readonly owner: string }
+  | {
+      readonly kind: "local";
+      readonly roomId: string;
+      readonly broadcastAgentUpsert: boolean;
+      readonly isOwner: boolean;
+    };
+
+export declare function planLeaveRoom(
+  roomIdOrName: string,
+  agentId: string,
+  peerId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+): CoreLeaveRoomPlan;
+
+export declare function planLeaveRemoteRoom(
+  roomPath: string,
+  hasToken: boolean,
+  reason?: string | undefined,
+): { readonly roomPath: string; readonly reason?: string | undefined };
+
+export declare function planInviteToRoom(
+  roomIdOrName: string,
+  targetId: string,
+  inviterId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+): { readonly roomId: string; readonly recordInvitedJoin: boolean };
+
+export declare function buildRoomInviteParams(
+  targetHex: string,
+  token: CoreCapabilityTokenInput,
+  room: Readonly<Room>,
+  inviterName?: string | undefined,
+  inviterCwd?: string | undefined,
+): Record<string, unknown>;
+
+export declare function planDeclineInvite(
+  roomId: string,
+  agentId: string,
+  peerId: string,
+): string;
+
+export declare function planKickFromRoom(
+  roomIdOrName: string,
+  kickerId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+): string;
+
+export declare function planDestroyRoom(
+  roomIdOrName: string,
+  agentId: string,
+  localRooms: ReadonlyArray<Readonly<Room>>,
+  discoveredRooms: ReadonlyArray<Readonly<CoreDiscoveredRoom>>,
+): { readonly roomId: string; readonly memberIds: string[] };
+
+export type CorePresentDmGrantPlan =
+  | { readonly kind: "useDirect" }
+  | {
+      readonly kind: "delegateToDevice";
+      readonly rootIssuerHex: string;
+      readonly expires: number;
+    };
+
+export declare function classifyPresentDmGrant(
+  deviceVerdictOk: boolean,
+  deviceReason: string | undefined,
+  userVerdictOk: boolean,
+  userReason: string | undefined,
+  userRootIssuerHex: string | undefined,
+  userExpiresMs: number | undefined,
+): CorePresentDmGrantPlan;
+
+export interface CoreEvictedPendingRequest {
+  readonly memberId: string;
+  readonly params: number;
+  deliveryEvent?: DeliveryEvent;
+}
+
+export interface CorePendingRoomRequestItem {
+  readonly roomPath: string;
+  readonly paramsHandle: number;
+  readonly queuedAt: number;
+  readonly reason: TransientSendFailure;
+  messageId?: string;
+}
+
+export declare class WasmPendingRoomRequestQueue {
+  constructor();
+  isEmpty(): boolean;
+  allocHandle(): number;
+  enqueue(
+    memberId: string,
+    roomPath: string,
+    paramsHandle: number,
+    queuedAtMs: number,
+    reason: TransientSendFailure,
+    messageId?: string | undefined,
+  ): CoreEvictedPendingRequest[];
+  expire(nowMs: number): CoreEvictedPendingRequest[];
+  takeMemberQueue(memberId: string): CorePendingRoomRequestItem[];
+}
+
+export interface CorePendingRoomJoinEntry {
+  roomPath: string;
+  requesterId: string;
+}
+
+export declare class WasmPendingRoomJoinTable {
+  constructor();
+  insert(roomPath: string, requesterId: string): string;
+  remove(key: string): boolean;
+  list(): CorePendingRoomJoinEntry[];
+  requireKey(roomPath: string, requesterId: string): unknown;
+}
+
+export declare function requirePendingRoomJoinKey(
+  table: WasmPendingRoomJoinTable,
+  roomPath: string,
+  requesterId: string,
+): string;
+
+export declare function extractRoomSendMessageId(
+  params: Readonly<Record<string, unknown>>,
+): string | undefined;
+
+export type CoreHandleRoomSendPlan =
+  | {
+      readonly kind: "dm";
+      readonly roomPath: string;
+      readonly message: DmMessage;
+      readonly event: DeliveryEvent;
+    }
+  | {
+      readonly kind: "room";
+      readonly roomPath: string;
+      readonly message: RoomMessage;
+      readonly event: DeliveryEvent;
+    };
+
+export declare function planHandleRoomSend(
+  peerId: string,
+  handleId: string,
+  roomPath: string,
+  rawParams: unknown,
+):
+  | { readonly ok: true; readonly plan: CoreHandleRoomSendPlan }
+  | { readonly ok: false; readonly code: string };
+
+export declare function planHandleRoomNotify(
+  roomPath: string,
+  rawParams: unknown,
+):
+  | { readonly ok: true; readonly event: DeliveryEvent }
+  | { readonly ok: false; readonly code: string };
+
+export interface CoreHandleRoomReadPlan {
+  readonly isDm: boolean;
+  readonly updates: Array<{
+    readonly index: number;
+    readonly appendReader: boolean;
+    readonly event: DeliveryEvent;
+  }>;
+}
+
+export declare function planHandleRoomRead(
+  roomPath: string,
+  handleId: string,
+  rawParams: unknown,
+  existingIdsAndReaders: ReadonlyArray<readonly [string, readonly string[]]>,
+):
+  | { readonly ok: true; readonly plan: CoreHandleRoomReadPlan }
+  | { readonly ok: false; readonly code: string };
+
+export interface CoreRoomStateExtension {
+  name: string;
+  description: string;
+  type: RoomType;
+}
+
+export declare function planHandleRoomMembers(
+  roomPath: string,
+  localRoom: Readonly<Room> | undefined,
+): {
+  result: "ok";
+  members: Array<{ device: Uint8Array<ArrayBuffer> }>;
+  "room-state"?: CoreRoomStateExtension;
+};
+
+export declare function buildRoomJoinOkResponse(
+  grantedToken: CoreCapabilityTokenInput,
+  memberHexes: readonly string[],
+  localRoom: Readonly<Room> | undefined,
+): {
+  result: "ok";
+  "granted-token": CoreCapabilityToken;
+  members: Array<{ device: Uint8Array<ArrayBuffer> }>;
+  "room-state"?: CoreRoomStateExtension;
+};
+
+export type CoreRoomJoinGate =
+  | { readonly kind: "error"; readonly code: string }
+  | { readonly kind: "verifyDmSendToken" }
+  | { readonly kind: "autoApprove" }
+  | { readonly kind: "awaitDecision" };
+
+export declare function planHandleRoomJoinGate(
+  peerId: string,
+  roomPath: string,
+  hasToken: boolean,
+  dmInitiatedByMe: boolean,
+): CoreRoomJoinGate;
+
+export declare function planHandleRoomJoinDecision(
+  kind: string,
+  reason?: string | undefined,
+):
+  | {
+      result: "error";
+      code: "timeout" | "denied";
+      message?: string;
+    }
+  | undefined;
+
+export declare function planHandleRoomInvite(
+  peerId: string,
+  roomPath: string,
+  rawParams: unknown,
+):
+  | {
+      readonly ok: true;
+      readonly token: CoreCapabilityToken;
+      readonly event: DeliveryEvent;
+    }
+  | { readonly ok: false; readonly code: string };
+
+export type CoreRoomLeavePlan =
+  | { readonly kind: "error"; readonly code: string }
+  | { readonly kind: "noopOk" }
+  | {
+      readonly kind: "apply";
+      readonly recordMemberLeave: boolean;
+      readonly recordInvitedLeave: boolean;
+      readonly notifyMembers: boolean;
+      readonly event: DeliveryEvent;
+    };
+
+export declare function planHandleRoomLeave(
+  roomPath: string,
+  handleId: string,
+  rawParams: unknown,
+  roomExists: boolean,
+  wasMember: boolean,
+  wasInvited: boolean,
+  declinerName?: string | undefined,
+):
+  | { readonly ok: true; readonly plan: CoreRoomLeavePlan }
+  | { readonly ok: false; readonly code: string };
+
+export type CoreRoomRequestOutcome =
+  | { readonly kind: "delivered" }
+  | { readonly kind: "undelivered"; readonly reason: TransientSendFailure }
+  | { readonly kind: "refused"; readonly code: string; readonly message?: string | undefined };
+
+export type CoreFlushRetryDecision =
+  | { readonly kind: "deliverStatus"; readonly event?: DeliveryEvent | undefined }
+  | { readonly kind: "requeue"; readonly reason: TransientSendFailure };
+
+export declare function finishFlushedRequest(
+  memberId: string,
+  roomPath: string,
+  messageId: string | undefined,
+  outcome: CoreRoomRequestOutcome,
+): CoreFlushRetryDecision;
+
+export declare function planSendRoomMessage(
+  roomId: string,
+  roomExists: boolean,
+  isMember: boolean,
+  hasToken: boolean,
+  from: string,
+  content: string,
+  messageIdBytes: Uint8Array,
+  timestamp: string,
+  replyTo: string | undefined,
+  streamingBehavior: StreamingBehavior | undefined,
+  roomMembers: readonly string[],
+): {
+  readonly message: RoomMessage;
+  readonly replyToBytes?: Uint8Array<ArrayBuffer> | undefined;
+  readonly recipients: string[];
+};
+
+export declare function buildRoomSendParams(
+  messageIdBytes: Uint8Array,
+  sentAtMs: number,
+  text: string,
+  replyToBytes?: Uint8Array | undefined,
+  streamingBehavior?: StreamingBehavior | undefined,
+): Record<string, unknown>;
+
+export declare function filterRoomMessages(
+  messages: ReadonlyArray<Readonly<RoomMessage>>,
+  since?: string | undefined,
+): RoomMessage[];
+
+export type CoreSendDmRoute =
+  | { readonly kind: "selfDm"; readonly key: string }
+  | { readonly kind: "remoteDm"; readonly key: string };
+
+export declare function planSendDmRecipient(
+  from: string,
+  to: string,
+  recipientExists: boolean,
+  recipientVisibility?: Visibility | undefined,
+): CoreSendDmRoute;
+
+export declare function buildDmMessage(
+  from: string,
+  to: string,
+  content: string,
+  messageIdBytes: Uint8Array,
+  timestamp: string,
+  streamingBehavior?: StreamingBehavior | undefined,
+): DmMessage;
+
+export declare function memberDeliveryFromOutcome(
+  member: string,
+  outcome: CoreRoomRequestOutcome,
+): { member: string; delivery: MessageDelivery };
+
+export declare function finishSendDmOutcome(
+  to: string,
+  outcome: CoreRoomRequestOutcome,
+): MessageDelivery;
 "#
     .to_owned()
 }

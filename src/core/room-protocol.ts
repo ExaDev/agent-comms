@@ -2,30 +2,14 @@
  * RoomProtocol — the receiving/responding half of the room wire protocol: the room-verb handlers a WireMeshTransport dispatches into (room.send, room.read, room.members, room.join, room.invite, room.leave), the directed room-domain request fan-out primitives (sendRoomMessageDirected, sendRoomRequestToMember, its retry queue and flush), and the human accept/reject decision points for a pending room.join. Split out of mesh-store.ts to reduce it under the repo's max-lines cap. Owns pendingRoomRequests and pendingRoomJoins exclusively -- nothing outside this class ever reads or writes them.
  */
 
-import { bytesToHex, deviceIdFromHex } from "wire-mesh-core/domain/device-id";
-import { mintCapabilityToken } from "wire-mesh-core/domain/tokens";
+import * as generatedCore from "../../generated/core.js";
 import type {
   IncomingManageRequest,
   ManageOutcome,
 } from "wire-mesh-core/domain/mesh-session";
-import {
-  roomInviteSchema,
-  roomLeaveSchema,
-  roomReadSchema,
-  roomSendSchema,
-} from "wire-mesh-core/generated/protocol";
-import type {
-  CapabilityToken,
-  MessageRef,
-} from "wire-mesh-core/generated/protocol";
+import type { CapabilityToken } from "wire-mesh-core/generated/protocol";
 import { WriteLockTimeoutError } from "./pid-lock-file.js";
-import { parseRoomPath } from "./room-path.js";
-import {
-  ROOM_MEMBER_CAPABILITY,
-  ROOM_MEMBER_DELEGATION_POLICY,
-  verifyRoomToken,
-} from "./room-token-verification.js";
-import { resolveDelegationsRemaining } from "./delegation-policy.js";
+import { verifyRoomToken } from "./room-token-verification.js";
 import { verifyDmSendToken } from "./dm-token-verification.js";
 import {
   loadRoomTokens,
@@ -35,11 +19,6 @@ import {
 import { randomId } from "./random-id.js";
 import { CommsError } from "./store.js";
 import {
-  MAX_PENDING_ROOM_REQUESTS_PER_MEMBER,
-  PENDING_ROOM_REQUEST_TTL_MS,
-  ROOM_TOKEN_LIFETIME_MS,
-} from "./mesh-store-shared.js";
-import {
   classifyManageOutcome,
   type RoomRequestOutcome,
 } from "./send-outcome.js";
@@ -47,17 +26,9 @@ import type {
   MeshStoreIdentity,
   RoomJoinDecision,
 } from "./mesh-store-shared.js";
-import {
-  parseInviterAgentExtension,
-  parseRoomStateExtension,
-  roomStateExtension,
-} from "./room-wire-extensions.js";
 import type { DeliveryEngine } from "./delivery-engine.js";
 import type { RoomVerbHandler } from "./room-router.js";
 import type { ConnectionHandle, MeshTransport } from "./transport.js";
-import { z } from "zod";
-import { standardSchemaToZod } from "./zod-adapter.js";
-import { DeliveryEventSchema, StreamingBehavior } from "./types.js";
 import type {
   AgentIdentity,
   DeliveryEvent,
@@ -67,29 +38,6 @@ import type {
   RoomMessage,
   TransientSendFailure,
 } from "./types.js";
-
-/** One directed room-domain request held for retry. queuedAt fixes the entry's age for the queue's own age bound, and survives a failed retry rather than being refreshed by it, so a member that is briefly reachable over and over cannot keep a message pending forever. messageId is the hex id of the message this request carries, present only for a room.send: a room.read or room.notify has no message of this sender's own to report a status against. */
-interface PendingRoomRequest {
-  roomPath: string;
-  params: Record<string, unknown>;
-  queuedAt: number;
-  reason: TransientSendFailure;
-  messageId: string | undefined;
-}
-
-/** The hex message-id a directed room-domain request carries, when it is a room.send carrying one. Read from the already-built params rather than re-derived, so a queued entry can report a delivery status against the very message the sender was told about. */
-function messageIdFromParams(
-  params: Readonly<Record<string, unknown>>,
-): string | undefined {
-  if (params.verb !== "room.send") return undefined;
-  const raw = params["message-id"];
-  return raw instanceof Uint8Array ? bytesToHex(raw) : undefined;
-}
-
-/** room.notify's own params shape: the already-validated DeliveryEvent to deliver, and nothing else -- room.notify carries no content of its own beyond the event, unlike room.send's own message/dm fields. Not a wire-mesh-generated schema (room.notify is agent-comms' own verb, riding manage-command-params' open socket the same way the legacy opaque frame carriage always did, never a real wire-mesh CDDL type other clients need to interoperate with). */
-const RoomNotifyParamsSchema = z.object({
-  event: standardSchemaToZod(DeliveryEventSchema),
-});
 
 /** The state and collaborators RoomProtocol needs from MeshStore. rooms/messages/dms/agents/dmRequestsInitiatedByMe are direct references into MeshStore's own fields; deliveryEngine is the already-constructed instance, narrowed to what a room-verb handler ever needs; revokeMemberGrant is deferred (RoomLifecycle, which owns it, doesn't exist yet when RoomProtocol is constructed -- construction order: ... -\> roomProtocol -\> roomMessaging -\> roomLifecycle -\> ...), wired the same lazy-`this`-capture way DeliveryEngine's own sendRoomRequestToMember closure is. */
 export interface RoomProtocolDeps {
@@ -119,19 +67,19 @@ export interface RoomProtocolDeps {
 
 export class RoomProtocol {
   /** Directed room-domain requests (room.send, room.read) that failed because their target member wasn't reachable at send time, held for retry when that member becomes reachable by any route -- the wire-authenticated fan-out's substitute for the legacy full-state-sync's own automatic eventual consistency, since a direct request to a disconnected peer fails immediately with no protocol-level retry of its own. Keyed by member device-id hex, bounded oldest-first per member and by each entry's own age; every entry that leaves the queue without being delivered is reported to its sender as a terminal delivery status. */
-  private readonly pendingRoomRequests = new Map<
-    string,
-    PendingRoomRequest[]
+  private readonly pendingRoomRequests =
+    new generatedCore.WasmPendingRoomRequestQueue();
+  private readonly pendingRequestParams = new Map<
+    number,
+    Record<string, unknown>
   >();
 
   /** Pending room.join requests awaiting owner approval, keyed by `${roomPath}::${requesterId}` -- the held-open manage-request's own resolve() function is stored here so acceptRoomJoin/rejectRoomJoin can settle it in place. */
-  private readonly pendingRoomJoins = new Map<
+  private readonly pendingRoomJoins =
+    new generatedCore.WasmPendingRoomJoinTable();
+  private readonly pendingJoinResolvers = new Map<
     string,
-    {
-      roomPath: string;
-      requesterId: string;
-      resolve: (decision: RoomJoinDecision) => void;
-    }
+    (decision: RoomJoinDecision) => void
   >();
 
   constructor(private readonly deps: RoomProtocolDeps) {}
@@ -155,24 +103,6 @@ export class RoomProtocol {
     };
   }
 
-  /** Reads the "reply" message-ref out of a room.send's own params (if any) and returns the hex id it names -- room.send's replyTo carries a single parent message, so the first reply-relation ref is the one that matters; any further refs are a future relation this handler doesn't yet act on. */
-  private static replyToFromRefs(
-    refs: readonly MessageRef[] | undefined,
-  ): string | undefined {
-    const reply = refs?.find((ref) => ref.relation === "reply");
-    return reply === undefined ? undefined : bytesToHex(reply.id);
-  }
-
-  /** Reads room.send's own "streaming-behavior" extension field (open params tail, not a named schema field) and validates it against the same StreamingBehavior contract every other delivery path already enforces -- an unrecognised or malformed value is dropped rather than rejecting the whole send, matching core/room's own obligation to ignore what it doesn't understand instead of failing closed on an extension field. */
-  private static streamingBehaviorFromParams(
-    params: Readonly<Record<string, unknown>>,
-  ): StreamingBehavior | undefined {
-    const raw = params["streaming-behavior"];
-    if (raw === undefined) return undefined;
-    const result = StreamingBehavior["~standard"].validate(raw);
-    return result.issues === undefined ? result.value : undefined;
-  }
-
   /**
    * Receiving side of a directed room.send (P3.5): verifies the presented token against all six of core/room's own obligations, then delivers the message locally exactly once -- the manage-response this returns IS the delivery receipt, so there is no separate "delivered" event to emit the way the legacy broadcastPatch path needed one. Branches on the room-path's own shape: an owner-named path stores a RoomMessage in this room's own history and fires a room_message event; a DM path stores a DmMessage keyed by the same dm-path sendDm already uses and fires a dm event -- both ride the identical room:member-gated verb, since a DM is just a room-path variant, not a separate verb.
    */
@@ -192,64 +122,35 @@ export class RoomProtocol {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(handle.id),
+      expectedBearer: generatedCore.deviceIdFromHex(handle.id),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
 
-    const parsedParams = roomSendSchema.safeParse(request.command.params);
-    if (!parsedParams.success) {
-      return { result: "error", code: "malformed_params" };
-    }
-    const params = parsedParams.data;
-    const replyTo = RoomProtocol.replyToFromRefs(params.refs);
-    const streamingBehavior = RoomProtocol.streamingBehaviorFromParams(params);
-    const id = bytesToHex(params["message-id"]);
-    const sentAt = new Date(params["sent-at"]);
-    // A number outside the range of dates is an invalid date, and formatting one throws.
-    if (Number.isNaN(sentAt.getTime())) {
-      return { result: "error", code: "malformed_params" };
-    }
-    const timestamp = sentAt.toISOString();
     const peerId = this.deps.getPeerId();
-
-    const parsedPath = parseRoomPath(roomPath);
-    let event: DeliveryEvent;
-    if (parsedPath.kind === "dm") {
-      const message: DmMessage = {
-        id,
-        from: handle.id,
-        to: peerId,
-        content: params.text,
-        timestamp,
-        readBy: [handle.id],
-        ...(streamingBehavior !== undefined && { streamingBehavior }),
-      };
+    const planned = generatedCore.planHandleRoomSend(
+      peerId,
+      handle.id,
+      roomPath,
+      request.command.params,
+    );
+    if (!planned.ok) {
+      return { result: "error", code: "malformed_params" };
+    }
+    if (planned.plan.kind === "dm") {
       const history = this.deps.dms.get(roomPath) ?? [];
-      history.push(message);
+      history.push(planned.plan.message);
       this.deps.dms.set(roomPath, history);
-      event = { type: "dm", message };
     } else {
-      const message: RoomMessage = {
-        id,
-        from: handle.id,
-        room: roomPath,
-        content: params.text,
-        timestamp,
-        readBy: [handle.id],
-        ...(replyTo !== undefined && { replyTo }),
-        ...(streamingBehavior !== undefined && { streamingBehavior }),
-      };
       const history = this.deps.messages.get(roomPath) ?? [];
-      history.push(message);
+      history.push(planned.plan.message);
       this.deps.messages.set(roomPath, history);
-      event = { type: "room_message", message };
     }
 
-    this.deps.deliveryEngine.queueDelivery(peerId, event);
-    this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+    this.deps.deliveryEngine.queueDelivery(peerId, planned.plan.event);
+    this.deps.deliveryEngine.fireLocalDelivery(peerId, planned.plan.event);
 
     return { result: "ok" };
   }
@@ -273,27 +174,24 @@ export class RoomProtocol {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(handle.id),
+      expectedBearer: generatedCore.deviceIdFromHex(handle.id),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
 
-    const parsedParams = RoomNotifyParamsSchema.safeParse(
+    const planned = generatedCore.planHandleRoomNotify(
+      roomPath,
       request.command.params,
     );
-    if (!parsedParams.success) {
-      return { result: "error", code: "malformed_params" };
-    }
-    const event = parsedParams.data.event;
-    if ("room" in event && event.room !== roomPath) {
+    if (!planned.ok) {
       return { result: "error", code: "malformed_params" };
     }
 
     const peerId = this.deps.getPeerId();
-    this.deps.deliveryEngine.queueDelivery(peerId, event);
-    this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+    this.deps.deliveryEngine.queueDelivery(peerId, planned.event);
+    this.deps.deliveryEngine.fireLocalDelivery(peerId, planned.event);
 
     return { result: "ok" };
   }
@@ -317,40 +215,42 @@ export class RoomProtocol {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(handle.id),
+      expectedBearer: generatedCore.deviceIdFromHex(handle.id),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
 
-    const parsedParams = roomReadSchema.safeParse(request.command.params);
-    if (!parsedParams.success) {
+    const history =
+      this.deps.dms.get(roomPath) ?? this.deps.messages.get(roomPath);
+    const existing = (history ?? []).map((m): [string, string[]] => [
+      m.id,
+      m.readBy,
+    ]);
+    const planned = generatedCore.planHandleRoomRead(
+      roomPath,
+      handle.id,
+      request.command.params,
+      existing,
+    );
+    if (!planned.ok) {
       return { result: "error", code: "malformed_params" };
     }
-    const params = parsedParams.data;
-    const isDm = parseRoomPath(roomPath).kind === "dm";
-    const peerId = this.deps.getPeerId();
 
-    for (const messageIdBytes of params.messages) {
-      const messageId = bytesToHex(messageIdBytes);
-      const history = isDm
-        ? this.deps.dms.get(roomPath)
-        : this.deps.messages.get(roomPath);
-      const message = history?.find((m) => m.id === messageId);
-      if (message === undefined) continue;
-      if (!message.readBy.includes(handle.id)) {
-        message.readBy.push(handle.id);
+    const targetHistory = planned.plan.isDm
+      ? this.deps.dms.get(roomPath)
+      : this.deps.messages.get(roomPath);
+    const peerId = this.deps.getPeerId();
+    for (const update of planned.plan.updates) {
+      if (update.appendReader && targetHistory !== undefined) {
+        const message = targetHistory[update.index];
+        if (message !== undefined && !message.readBy.includes(handle.id)) {
+          message.readBy.push(handle.id);
+        }
       }
-      const event: DeliveryEvent = {
-        type: "delivery_status",
-        messageId,
-        agent: handle.id,
-        delivery: { status: "read" },
-        ...(isDm ? {} : { room: roomPath }),
-      };
-      this.deps.deliveryEngine.queueDelivery(peerId, event);
-      this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+      this.deps.deliveryEngine.queueDelivery(peerId, update.event);
+      this.deps.deliveryEngine.fireLocalDelivery(peerId, update.event);
     }
 
     return { result: "ok" };
@@ -375,29 +275,17 @@ export class RoomProtocol {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(handle.id),
+      expectedBearer: generatedCore.deviceIdFromHex(handle.id),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
 
-    const parsedPath = parseRoomPath(roomPath);
-    const room = this.deps.rooms.get(roomPath);
-    const members =
-      parsedPath.kind === "dm"
-        ? parsedPath.participants.map((device) => ({
-            device: deviceIdFromHex(device),
-          }))
-        : (room?.members ?? []).map((memberId) => ({
-            device: deviceIdFromHex(memberId),
-          }));
-
-    return {
-      result: "ok",
-      members,
-      ...roomStateExtension(room),
-    };
+    return generatedCore.planHandleRoomMembers(
+      roomPath,
+      this.deps.rooms.get(roomPath),
+    );
   }
 
   /**
@@ -419,13 +307,14 @@ export class RoomProtocol {
     const outcome = await this.deps.requireTransport().sendRoomRequest(
       memberId,
       {
-        verb: ROOM_MEMBER_CAPABILITY,
-        params: {
-          verb: "room.send",
-          "message-id": randomId(),
-          "sent-at": clock.now(),
+        verb: generatedCore.ROOM_MEMBER_CAPABILITY,
+        params: generatedCore.buildRoomSendParams(
+          randomId(),
+          clock.now(),
           text,
-        },
+          undefined,
+          undefined,
+        ),
       },
       { kind: "room", path: roomPath },
       token,
@@ -438,40 +327,63 @@ export class RoomProtocol {
     }
   }
 
-  /** Tells this device's own agent what became of a message it sent, over the same delivery_status event read receipts already ride, so a queued, dropped, expired or refused message reaches the sender through the one path that already reports delivery. Does nothing for a request carrying no message of this sender's own (a room.read receipt, a room.notify), which has no message-id to report against. */
-  private reportDelivery(
-    memberId: string,
-    entry: Readonly<Pick<PendingRoomRequest, "roomPath" | "messageId">>,
-    delivery: MessageDelivery,
-  ): void {
-    if (entry.messageId === undefined) return;
+  /** Emits a delivery_status event if one was planned, feeding both queue and local callback. */
+  private emitDeliveryEvent(event: DeliveryEvent | undefined): void {
+    if (event === undefined) return;
     const peerId = this.deps.getPeerId();
-    const isDm = parseRoomPath(entry.roomPath).kind === "dm";
-    const event: DeliveryEvent = {
-      type: "delivery_status",
-      messageId: entry.messageId,
-      agent: memberId,
-      delivery,
-      ...(isDm ? {} : { room: entry.roomPath }),
-    };
     this.deps.deliveryEngine.queueDelivery(peerId, event);
     this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+  }
+
+  /** Tells this device's own agent a message lacking a token could not be sent and was dropped. */
+  private reportDroppedDelivery(
+    memberId: string,
+    roomPath: string,
+    messageId: string | undefined,
+    delivery: MessageDelivery,
+  ): void {
+    if (messageId === undefined) return;
+    let isDm: boolean;
+    try {
+      isDm = generatedCore.parseRoomPath(roomPath).kind === "dm";
+    } catch {
+      isDm = false;
+    }
+    const event: DeliveryEvent = {
+      type: "delivery_status",
+      messageId,
+      agent: memberId,
+      delivery,
+      ...(isDm ? {} : { room: roomPath }),
+    };
+    this.emitDeliveryEvent(event);
   }
 
   /** Holds a request for retry, evicting the oldest entries beyond the per-member bound and telling each evicted entry's sender the message was dropped, so a message given up on is never left looking merely pending. */
   private enqueuePendingRoomRequest(
     memberId: string,
-    entry: PendingRoomRequest,
+    entry: Readonly<{
+      roomPath: string;
+      params: Record<string, unknown>;
+      queuedAt: number;
+      reason: TransientSendFailure;
+      messageId: string | undefined;
+    }>,
   ): void {
-    const queue = this.pendingRoomRequests.get(memberId) ?? [];
-    queue.push(entry);
-    while (queue.length > MAX_PENDING_ROOM_REQUESTS_PER_MEMBER) {
-      const evicted = queue.shift();
-      if (evicted !== undefined) {
-        this.reportDelivery(memberId, evicted, { status: "dropped" });
-      }
+    const handle = this.pendingRoomRequests.allocHandle();
+    this.pendingRequestParams.set(handle, entry.params);
+    const evicted = this.pendingRoomRequests.enqueue(
+      memberId,
+      entry.roomPath,
+      handle,
+      entry.queuedAt,
+      entry.reason,
+      entry.messageId,
+    );
+    for (const item of evicted) {
+      this.pendingRequestParams.delete(item.params);
+      this.emitDeliveryEvent(item.deliveryEvent);
     }
-    this.pendingRoomRequests.set(memberId, queue);
   }
 
   /**
@@ -479,19 +391,12 @@ export class RoomProtocol {
    */
   private expirePendingRoomRequests(): void {
     // Nothing queued means nothing to sweep, and nothing to ask this store's identity for: a bridge with no identity yet still sees peers connect, and a sweep must not turn that into a rejected promise inside a fire-and-forget event handler.
-    if (this.pendingRoomRequests.size === 0) return;
-    const cutoff =
-      this.deps.requireIdentity().clock.now() - PENDING_ROOM_REQUEST_TTL_MS;
-    for (const [memberId, queue] of this.pendingRoomRequests) {
-      const live = queue.filter((entry) => entry.queuedAt > cutoff);
-      if (live.length === queue.length) continue;
-      for (const entry of queue) {
-        if (entry.queuedAt <= cutoff) {
-          this.reportDelivery(memberId, entry, { status: "expired" });
-        }
-      }
-      if (live.length === 0) this.pendingRoomRequests.delete(memberId);
-      else this.pendingRoomRequests.set(memberId, live);
+    if (this.pendingRoomRequests.isEmpty()) return;
+    const nowMs = this.deps.requireIdentity().clock.now();
+    const expired = this.pendingRoomRequests.expire(nowMs);
+    for (const item of expired) {
+      this.pendingRequestParams.delete(item.params);
+      this.emitDeliveryEvent(item.deliveryEvent);
     }
   }
 
@@ -508,7 +413,7 @@ export class RoomProtocol {
         .requireTransport()
         .sendRoomRequest(
           memberId,
-          { verb: ROOM_MEMBER_CAPABILITY, params },
+          { verb: generatedCore.ROOM_MEMBER_CAPABILITY, params },
           { kind: "room", path: roomPath },
           token,
         );
@@ -540,7 +445,7 @@ export class RoomProtocol {
         params,
         queuedAt: this.deps.requireIdentity().clock.now(),
         reason: outcome.reason,
-        messageId: messageIdFromParams(params),
+        messageId: generatedCore.extractRoomSendMessageId(params),
       });
     }
     return outcome;
@@ -551,34 +456,45 @@ export class RoomProtocol {
    */
   async flushPendingRoomRequests(memberId: string): Promise<void> {
     this.expirePendingRoomRequests();
-    const queue = this.pendingRoomRequests.get(memberId);
-    if (queue === undefined || queue.length === 0) return;
-    this.pendingRoomRequests.delete(memberId);
+    const queue = this.pendingRoomRequests.takeMemberQueue(memberId);
+    if (queue.length === 0) return;
     const { slot } = this.deps.requireIdentity();
     for (const pending of queue) {
+      const params = this.pendingRequestParams.get(pending.paramsHandle);
+      this.pendingRequestParams.delete(pending.paramsHandle);
+      if (params === undefined) continue;
       const token = loadRoomTokens(slot)[pending.roomPath];
       if (token === undefined) {
-        this.reportDelivery(memberId, pending, { status: "dropped" });
+        this.reportDroppedDelivery(
+          memberId,
+          pending.roomPath,
+          pending.messageId,
+          { status: "dropped" },
+        );
         continue;
       }
       const outcome = await this.attemptRoomRequest(
         memberId,
         pending.roomPath,
         token,
-        pending.params,
+        params,
       );
-      if (outcome.kind === "delivered") {
-        this.reportDelivery(memberId, pending, { status: "delivered" });
-      } else if (outcome.kind === "refused") {
-        this.reportDelivery(memberId, pending, {
-          status: "refused",
-          code: outcome.code,
-        });
+      const decision = generatedCore.finishFlushedRequest(
+        memberId,
+        pending.roomPath,
+        pending.messageId,
+        outcome,
+      );
+      if (decision.kind === "deliverStatus") {
+        this.emitDeliveryEvent(decision.event);
       } else {
         // Re-queued with its original queuedAt, never a fresh one: a member that keeps briefly reappearing and failing must not be able to keep a message pending past the age bound.
         this.enqueuePendingRoomRequest(memberId, {
-          ...pending,
-          reason: outcome.reason,
+          roomPath: pending.roomPath,
+          params,
+          queuedAt: pending.queuedAt,
+          reason: decision.reason,
+          messageId: pending.messageId,
         });
       }
     }
@@ -595,29 +511,28 @@ export class RoomProtocol {
     if (roomPath === undefined) {
       return { result: "error", code: "missing_scope_path" };
     }
-    const parsed = parseRoomPath(roomPath);
     const peerId = this.deps.getPeerId();
-
-    if (parsed.kind === "owner-named") {
-      if (parsed.owner !== peerId) {
-        return { result: "error", code: "not_owner" };
+    const gate = generatedCore.planHandleRoomJoinGate(
+      peerId,
+      roomPath,
+      request.token !== undefined,
+      this.deps.dmRequestsInitiatedByMe.has(roomPath),
+    );
+    if (gate.kind === "error") {
+      return { result: "error", code: gate.code };
+    }
+    if (gate.kind === "verifyDmSendToken") {
+      // A presented dm:send grant is this node's own user principal admitting the requester ahead of time (agent-comms#162) -- verify it against that principal specifically (never this bridge slot's own device identity, the way an ordinary room:member grant is) and auto-admit on success. A token that fails this check is refused outright: it identifies the requester as claiming durable admission it does not actually hold, not as an ordinary unsolicited contact that still deserves a human decision.
+      if (request.token === undefined) {
+        return { result: "error", code: "unauthorized" };
       }
-      return this.admitRoomJoin(roomPath, handle, false);
-    }
-
-    if (!parsed.participants.includes(peerId)) {
-      return { result: "error", code: "not_participant" };
-    }
-
-    // A presented dm:send grant is this node's own user principal admitting the requester ahead of time (agent-comms#162) -- verify it against that principal specifically (never this bridge slot's own device identity, the way an ordinary room:member grant is) and auto-admit on success. A token that fails this check is refused outright: it identifies the requester as claiming durable admission it does not actually hold, not as an ordinary unsolicited contact that still deserves a human decision.
-    if (request.token !== undefined) {
       const { identity, clock, revocation, userIdentity } =
         this.deps.requireIdentity();
       const verdict = await verifyDmSendToken(request.token, {
         identity,
         clock,
         revocation,
-        expectedBearer: deviceIdFromHex(handle.id),
+        expectedBearer: generatedCore.deviceIdFromHex(handle.id),
         userPrincipalDeviceId: userIdentity.deviceId,
       });
       if (!verdict.ok) {
@@ -626,9 +541,7 @@ export class RoomProtocol {
       return this.admitRoomJoin(roomPath, handle, true);
     }
 
-    // The reciprocal half of section 6's own two-round DM flow: this node's own outbound room.join to the same path (recorded by joinRemoteRoom before this response was even awaited) is the consent that makes the counterpart's own reply not unsolicited contact.
-    const autoApprove = this.deps.dmRequestsInitiatedByMe.has(roomPath);
-    return this.admitRoomJoin(roomPath, handle, autoApprove);
+    return this.admitRoomJoin(roomPath, handle, gate.kind === "autoApprove");
   }
 
   /** Tells this device's own agent a room.join is now waiting on its decision (accept with room_accept, refuse with room_reject), so a request held open for a human decision is never sitting unseen in pendingRoomJoins. */
@@ -657,45 +570,35 @@ export class RoomProtocol {
             resolve({ kind: "expired" });
           }, this.deps.joinDecisionTimeoutMs);
           expiry.unref();
-          this.pendingRoomJoins.set(`${roomPath}::${handle.id}`, {
-            roomPath,
-            requesterId: handle.id,
-            resolve: (answer) => {
-              clearTimeout(expiry);
-              resolve(answer);
-            },
+          const key = this.pendingRoomJoins.insert(roomPath, handle.id);
+          this.pendingJoinResolvers.set(key, (answer) => {
+            clearTimeout(expiry);
+            resolve(answer);
           });
           this.announcePendingRoomJoin(roomPath, handle.id);
         });
-    if (!autoApprove) this.pendingRoomJoins.delete(`${roomPath}::${handle.id}`);
-    if (decision.kind === "expired") {
-      return { result: "error", code: "timeout" };
+    if (!autoApprove) {
+      const key = `${roomPath}::${handle.id}`;
+      this.pendingRoomJoins.remove(key);
+      this.pendingJoinResolvers.delete(key);
     }
-    if (decision.kind === "reject") {
-      return {
-        result: "error",
-        code: "denied",
-        ...(decision.reason !== undefined ? { message: decision.reason } : {}),
-      };
+    const rejectionOutcome = generatedCore.planHandleRoomJoinDecision(
+      decision.kind,
+      decision.kind === "reject" ? decision.reason : undefined,
+    );
+    if (rejectionOutcome !== undefined) {
+      return rejectionOutcome;
     }
 
     // The granted token itself belongs to the requester's own node, which persists it itself once it receives this response -- but this identity slot must also remember the token-id it just issued (saveIssuedRoomGrant below), since revoking a specific member's grant later (kickFromRoom) has no other way to name which token-id to revoke: a token-id is never presented back on the wire, so a room owner's own memory of having minted it is the only record.
     const { identity, clock, slot } = this.deps.requireIdentity();
     const tokenId = randomId();
-    const verdict = await mintCapabilityToken({
+    const verdict = await generatedCore.mintRoomMemberGrant({
       identity,
       clock,
       tokenId,
-      bearer: deviceIdFromHex(handle.id),
-      capability: ROOM_MEMBER_CAPABILITY,
-      scope: { kind: "room", path: roomPath },
-      expires: clock.now() + ROOM_TOKEN_LIFETIME_MS,
-      delegationsRemaining: resolveDelegationsRemaining(
-        ROOM_MEMBER_DELEGATION_POLICY,
-        ROOM_MEMBER_CAPABILITY,
-        handle.id,
-        0,
-      ),
+      bearerHex: handle.id,
+      roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "mint_failed" };
@@ -722,15 +625,11 @@ export class RoomProtocol {
       this.deps.rooms.set(roomPath, room);
     }
 
-    const members = (room?.members ?? [this.deps.getPeerId(), handle.id]).map(
-      (memberId) => ({ device: deviceIdFromHex(memberId) }),
+    return generatedCore.buildRoomJoinOkResponse(
+      verdict.token,
+      room?.members ?? [this.deps.getPeerId(), handle.id],
+      room,
     );
-    return {
-      result: "ok",
-      "granted-token": verdict.token,
-      members,
-      ...roomStateExtension(room),
-    };
   }
 
   /**
@@ -743,26 +642,29 @@ export class RoomProtocol {
     if (roomPath === undefined) {
       return { result: "error", code: "missing_scope_path" };
     }
-    const parsedParams = roomInviteSchema.safeParse(request.command.params);
-    if (!parsedParams.success) {
+    const peerId = this.deps.getPeerId();
+    const planned = generatedCore.planHandleRoomInvite(
+      peerId,
+      roomPath,
+      request.command.params,
+    );
+    if (!planned.ok) {
       return { result: "error", code: "malformed_params" };
     }
-    const { token } = parsedParams.data;
-    const peerId = this.deps.getPeerId();
 
     const { identity, clock, slot, revocation } = this.deps.requireIdentity();
-    const verdict = await verifyRoomToken(token, {
+    const verdict = await verifyRoomToken(planned.token, {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(peerId),
+      expectedBearer: generatedCore.deviceIdFromHex(peerId),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
     try {
-      await saveRoomToken(slot, roomPath, token);
+      await saveRoomToken(slot, roomPath, planned.token);
     } catch (err) {
       if (err instanceof WriteLockTimeoutError) {
         return { result: "error", code: "storage_busy" };
@@ -770,22 +672,8 @@ export class RoomProtocol {
       throw err;
     }
 
-    const parsed = parseRoomPath(roomPath);
-    const inviterId = parsed.kind === "owner-named" ? parsed.owner : peerId;
-    const roomState = parseRoomStateExtension(parsedParams.data["room-state"]);
-    const inviterAgent = parseInviterAgentExtension(
-      parsedParams.data["inviter-agent"],
-    );
-    const event: DeliveryEvent = {
-      type: "room_invite",
-      room: roomPath,
-      roomDescription: roomState?.description ?? "",
-      from: inviterId,
-      fromName: inviterAgent?.name ?? inviterId,
-      fromCwd: inviterAgent?.cwd ?? "",
-    };
-    this.deps.deliveryEngine.queueDelivery(peerId, event);
-    this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+    this.deps.deliveryEngine.queueDelivery(peerId, planned.event);
+    this.deps.deliveryEngine.fireLocalDelivery(peerId, planned.event);
 
     return { result: "ok" };
   }
@@ -809,70 +697,73 @@ export class RoomProtocol {
       identity,
       clock,
       revocation,
-      expectedBearer: deviceIdFromHex(handle.id),
+      expectedBearer: generatedCore.deviceIdFromHex(handle.id),
       roomPath,
     });
     if (!verdict.ok) {
       return { result: "error", code: "unauthorized" };
     }
-    const parsedParams = roomLeaveSchema.safeParse(request.command.params);
-    if (!parsedParams.success) {
-      return { result: "error", code: "malformed_params" };
-    }
 
     const room = this.deps.rooms.get(roomPath);
-    if (room === undefined) {
-      return { result: "error", code: "room_not_found" };
+    const wasMember = room?.members.includes(handle.id) ?? false;
+    const wasInvited = room?.invited.includes(handle.id) ?? false;
+    const decliner = this.deps.agents.get(handle.id);
+    const planned = generatedCore.planHandleRoomLeave(
+      roomPath,
+      handle.id,
+      request.command.params,
+      room !== undefined,
+      wasMember,
+      wasInvited,
+      decliner?.name,
+    );
+    if (!planned.ok) {
+      return { result: "error", code: "malformed_params" };
     }
-    const wasMember = room.members.includes(handle.id);
-    const wasInvited = room.invited.includes(handle.id);
-    if (!wasMember && !wasInvited) {
+    if (planned.plan.kind === "error") {
+      return { result: "error", code: planned.plan.code };
+    }
+    if (planned.plan.kind === "noopOk") {
       return { result: "ok" };
     }
 
     await this.deps.revokeMemberGrant(roomPath, handle.id);
-
-    this.deps.deliveryEngine.bump(room);
-    if (wasMember)
-      this.deps.deliveryEngine.recordMemberOp(
+    if (room !== undefined) {
+      this.deps.deliveryEngine.bump(room);
+      if (planned.plan.recordMemberLeave) {
+        this.deps.deliveryEngine.recordMemberOp(
+          room,
+          "member",
+          "leave",
+          handle.id,
+        );
+      }
+      if (planned.plan.recordInvitedLeave) {
+        this.deps.deliveryEngine.recordMemberOp(
+          room,
+          "invited",
+          "leave",
+          handle.id,
+        );
+      }
+      this.deps.deliveryEngine.refreshMembership(room);
+      this.deps.rooms.set(roomPath, room);
+      await this.deps.deliveryEngine.broadcastPatch({
+        type: "room_upsert",
         room,
-        "member",
-        "leave",
-        handle.id,
-      );
-    if (wasInvited)
-      this.deps.deliveryEngine.recordMemberOp(
-        room,
-        "invited",
-        "leave",
-        handle.id,
-      );
-    this.deps.deliveryEngine.refreshMembership(room);
-    this.deps.rooms.set(roomPath, room);
-    await this.deps.deliveryEngine.broadcastPatch({
-      type: "room_upsert",
-      room,
-    });
+      });
+    }
 
-    const peerId = this.deps.getPeerId();
-    if (wasMember) {
+    if (planned.plan.notifyMembers) {
       await this.deps.deliveryEngine.deliverToRoom(
         roomPath,
-        { type: "member_left", room: roomPath, agent: handle.id },
+        planned.plan.event,
         handle.id,
       );
     } else {
-      const reasonValue = parsedParams.data.reason;
-      const decliner = this.deps.agents.get(handle.id);
-      const event: DeliveryEvent = {
-        type: "invite_declined",
-        room: roomPath,
-        agent: handle.id,
-        agentName: decliner?.name ?? handle.id,
-        reason: typeof reasonValue === "string" ? reasonValue : "",
-      };
-      this.deps.deliveryEngine.queueDelivery(peerId, event);
-      this.deps.deliveryEngine.fireLocalDelivery(peerId, event);
+      const peerId = this.deps.getPeerId();
+      this.deps.deliveryEngine.queueDelivery(peerId, planned.plan.event);
+      this.deps.deliveryEngine.fireLocalDelivery(peerId, planned.plan.event);
     }
 
     return { result: "ok" };
@@ -880,35 +771,41 @@ export class RoomProtocol {
 
   /** Every room.join request currently held open awaiting this store's own accept/reject decision. */
   listPendingRoomJoins(): { roomPath: string; requesterId: string }[] {
-    return [...this.pendingRoomJoins.values()].map(
-      ({ roomPath, requesterId }) => ({ roomPath, requesterId }),
-    );
+    return this.pendingRoomJoins.list();
   }
 
   /** Approves a pending room.join request, resuming handleRoomJoin's own suspended mint-and-respond continuation. */
   acceptRoomJoin(roomPath: string, requesterId: string): void {
-    const key = `${roomPath}::${requesterId}`;
-    const pending = this.pendingRoomJoins.get(key);
-    if (pending === undefined) {
+    const key = generatedCore.requirePendingRoomJoinKey(
+      this.pendingRoomJoins,
+      roomPath,
+      requesterId,
+    );
+    const resolve = this.pendingJoinResolvers.get(key);
+    if (resolve === undefined) {
       throw new CommsError(
         `No pending room.join for ${requesterId} on ${roomPath}`,
         "NOT_PENDING",
       );
     }
-    pending.resolve({ kind: "accept" });
+    resolve({ kind: "accept" });
   }
 
   /** Denies a pending room.join request, optionally with a reason surfaced to the requester in the resulting manage-error's own message field. */
   rejectRoomJoin(roomPath: string, requesterId: string, reason?: string): void {
-    const key = `${roomPath}::${requesterId}`;
-    const pending = this.pendingRoomJoins.get(key);
-    if (pending === undefined) {
+    const key = generatedCore.requirePendingRoomJoinKey(
+      this.pendingRoomJoins,
+      roomPath,
+      requesterId,
+    );
+    const resolve = this.pendingJoinResolvers.get(key);
+    if (resolve === undefined) {
       throw new CommsError(
         `No pending room.join for ${requesterId} on ${roomPath}`,
         "NOT_PENDING",
       );
     }
-    pending.resolve({
+    resolve({
       kind: "reject",
       ...(reason !== undefined ? { reason } : {}),
     });

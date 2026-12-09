@@ -50,11 +50,11 @@ use crate::wave2a::{
     capability_token_to_js, err_comms, ok_js, parse_capability_token_js, prop_get, prop_set,
 };
 
-fn to_js_err(message: &str) -> JsValue {
+pub(crate) fn to_js_err(message: &str) -> JsValue {
     js_sys::Error::new(message).into()
 }
 
-fn read_bytes_prop(obj: &JsValue, key: &str) -> Result<Vec<u8>, JsValue> {
+pub(crate) fn read_bytes_prop(obj: &JsValue, key: &str) -> Result<Vec<u8>, JsValue> {
     let val = prop_get(obj, key)?;
     if val.is_undefined() || val.is_null() {
         return Err(to_js_err(&format!("missing byte array property {key}")));
@@ -62,7 +62,10 @@ fn read_bytes_prop(obj: &JsValue, key: &str) -> Result<Vec<u8>, JsValue> {
     Ok(Uint8Array::new(&val).to_vec())
 }
 
-fn read_optional_bytes_prop(obj: &JsValue, key: &str) -> Result<Option<Vec<u8>>, JsValue> {
+pub(crate) fn read_optional_bytes_prop(
+    obj: &JsValue,
+    key: &str,
+) -> Result<Option<Vec<u8>>, JsValue> {
     let val = prop_get(obj, key)?;
     if val.is_undefined() || val.is_null() {
         return Ok(None);
@@ -70,7 +73,7 @@ fn read_optional_bytes_prop(obj: &JsValue, key: &str) -> Result<Option<Vec<u8>>,
     Ok(Some(Uint8Array::new(&val).to_vec()))
 }
 
-fn js_to_device_id(val: &JsValue) -> Result<DeviceId, JsValue> {
+pub(crate) fn js_to_device_id(val: &JsValue) -> Result<DeviceId, JsValue> {
     let bytes = Uint8Array::new(val).to_vec();
     let fixed: [u8; 32] = bytes
         .try_into()
@@ -78,7 +81,7 @@ fn js_to_device_id(val: &JsValue) -> Result<DeviceId, JsValue> {
     Ok(DeviceId(fixed))
 }
 
-fn js_to_identity_key(val: &JsValue) -> Result<IdentityKey, JsValue> {
+pub(crate) fn js_to_identity_key(val: &JsValue) -> Result<IdentityKey, JsValue> {
     let alg = prop_get(val, "alg")?
         .as_f64()
         .ok_or_else(|| to_js_err("identityKey.alg must be a number"))? as i64;
@@ -86,12 +89,12 @@ fn js_to_identity_key(val: &JsValue) -> Result<IdentityKey, JsValue> {
     Ok(IdentityKey { alg, public_key })
 }
 
-fn js_to_cose_token(val: &JsValue) -> Result<CoseSign1, JsValue> {
+pub(crate) fn js_to_cose_token(val: &JsValue) -> Result<CoseSign1, JsValue> {
     let data = parse_capability_token_js(val).map_err(|e| to_js_err(&e))?;
     Ok(cose_sign1_from_token_data(&data))
 }
 
-fn token_claims_to_js(claims: &TokenClaims) -> JsValue {
+pub(crate) fn token_claims_to_js(claims: &TokenClaims) -> JsValue {
     let obj = Object::new();
     prop_set(
         &obj,
@@ -184,7 +187,9 @@ fn js_to_revocation_claims(val: &JsValue) -> Result<RevocationClaims, JsValue> {
     })
 }
 
-fn js_to_revocation_check(entries_pairs: &JsValue) -> Result<PreloadedRevocationCheck, JsValue> {
+pub(crate) fn js_to_revocation_check(
+    entries_pairs: &JsValue,
+) -> Result<PreloadedRevocationCheck, JsValue> {
     let outer = Array::from(entries_pairs);
     let mut map: HashMap<Vec<u8>, Vec<RevocationClaims>> = HashMap::new();
     for item in outer.iter() {
@@ -203,7 +208,7 @@ fn js_to_revocation_check(entries_pairs: &JsValue) -> Result<PreloadedRevocation
     Ok(PreloadedRevocationCheck::new(map))
 }
 
-fn u64_ms_from_f64(value: f64) -> u64 {
+pub(crate) fn u64_ms_from_f64(value: f64) -> u64 {
     if !value.is_finite() || value < 0.0 {
         0
     } else if value > (u64::MAX as f64) {
@@ -236,7 +241,7 @@ fn js_string_units(val: &JsValue, label: &str) -> Result<Vec<u16>, JsValue> {
     Ok(s.iter().collect())
 }
 
-fn mint_refusal_js(reason: &str) -> JsValue {
+pub(crate) fn mint_refusal_js(reason: &str) -> JsValue {
     let obj = Object::new();
     prop_set(&obj, "ok", &JsValue::FALSE);
     prop_set(&obj, "reason", &JsValue::from_str(reason));

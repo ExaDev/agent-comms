@@ -46,7 +46,25 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 None,
                 &layout,
                 Some(&companion::AgentCommsCompanion),
-            )
+            )?;
+            let init_node = root.join(AGENT_COMMS_PACKAGE.out_dir).join("init.node.js");
+            let fast_loader = concat!(
+                "import { existsSync, readFileSync } from \"node:fs\";\n",
+                "import { join } from \"node:path\";\n",
+                "import { initSync } from \"./agent_comms_wasm.js\";\n\n",
+                "function loadWasm() {\n",
+                "  const url = new URL(\"./agent_comms_wasm_bg.wasm\", import.meta.url);\n",
+                "  if (url.protocol === \"file:\") return readFileSync(url);\n",
+                "  const raw = decodeURIComponent(url.pathname);\n",
+                "  const fsPath = raw.startsWith(\"/@fs/\") ? raw.slice(4) : join(process.cwd(), raw.replace(/^\\/+/, \"\"));\n",
+                "  if (existsSync(fsPath)) return readFileSync(fsPath);\n",
+                "  return readFileSync(join(process.cwd(), \"generated\", \"agent_comms_wasm_bg.wasm\"));\n",
+                "}\n\n",
+                "initSync({ module: loadWasm() });\n",
+            );
+            std::fs::write(&init_node, fast_loader)
+                .map_err(|err| format!("failed to write {}: {err}", init_node.display()))?;
+            Ok(())
         }
         _ => Err("usage: sh scripts/rust.sh xtask npm agent-comms".to_owned()),
     }
