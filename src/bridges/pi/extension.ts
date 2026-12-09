@@ -15,8 +15,6 @@ import type {
   ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
-import { Type } from "typebox";
-import { StringEnum } from "@earendil-works/pi-ai";
 
 import {
   createBridgeMeshSync,
@@ -27,7 +25,9 @@ import {
   extractStreamingBehavior,
   formatDeliveryEvent,
   isActionableEvent,
+  MCP_TOOL_PARAMS,
 } from "../../core/index.js";
+import { piToolParameters } from "./tool-schema.js";
 import {
   releaseIdentityLock,
   type IdentitySlot,
@@ -207,106 +207,37 @@ export default function (pi: ExtensionAPI) {
   // Tool registration
   // -----------------------------------------------------------------------
 
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
   pi.registerTool({
     name: "agent_comms",
     label: "Agent Comms",
     description: [
       "Cross-harness agent communication mesh. Send messages to rooms and DM other agents.",
-      "Actions: register, update, whoami, create_room, list_rooms, join_room, leave_room,",
-      "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room, web_url.",
+      `Actions: ${MCP_TOOL_PARAMS.shape.action.options.join(", ")}.`,
       "Register first, then join or create rooms to communicate.",
     ].join(" "),
     promptSnippet: "Communicate with other LLM agents via rooms and DMs",
     promptGuidelines: [
       "Use agent_comms to coordinate with other running agents. Register on session start, join rooms for collaboration.",
     ],
-    parameters: Type.Object({
-      action: StringEnum(
-        [
-          "register",
-          "update",
-          "whoami",
-          "create_room",
-          "list_rooms",
-          "join_room",
-          "leave_room",
-          "send",
-          "dm",
-          "list_agents",
-          "read_room",
-          "invite",
-          "decline_invite",
-          "kick",
-          "destroy_room",
-          "web_url",
-        ],
-        { description: "Action to perform" },
-      ),
-      name: Type.Optional(
-        Type.String({
-          description: "Agent display name (for register/update)",
-        }),
-      ),
-      visibility: Type.Optional(
-        StringEnum(["visible", "hidden", "ghost"], {
-          description: "Visibility to other agents",
-        }),
-      ),
-      tags: Type.Optional(
-        Type.Array(Type.String(), { description: "Agent capability tags" }),
-      ),
-      status: Type.Optional(
-        StringEnum(["active", "idle", "busy"], {
-          description: "Agent status (for update)",
-        }),
-      ),
-      room: Type.Optional(Type.String({ description: "Room name/ID" })),
-      type: Type.Optional(
-        StringEnum(["public", "private", "secret"], {
-          description: "Room type (for create_room)",
-        }),
-      ),
-      description: Type.Optional(
-        Type.String({ description: "Room description (for create_room)" }),
-      ),
-      target: Type.Optional(
-        Type.String({ description: "Target room name or agent ID" }),
-      ),
-      content: Type.Optional(Type.String({ description: "Message content" })),
-      replyTo: Type.Optional(
-        Type.String({ description: "Message ID to reply to" }),
-      ),
-      agent: Type.Optional(
-        Type.String({ description: "Target agent ID (for invite/kick)" }),
-      ),
-      since: Type.Optional(
-        Type.String({
-          description: "ISO timestamp to read messages since",
-        }),
-      ),
-      reason: Type.Optional(
-        Type.String({
-          description: "Reason for declining an invite (for decline_invite)",
-        }),
-      ),
-      streamingBehavior: Type.Optional(
-        StringEnum(["steer", "followUp", "info"], {
-          description:
-            "Delivery timing hint: steer (act now), followUp (act when idle), info (whenever convenient)",
-        }),
-      ),
-    }),
+    parameters: piToolParameters(),
 
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params: unknown) {
+      const rawParams: Record<string, unknown> = isRecord(params) ? params : {};
+      const rawAction =
+        typeof rawParams.action === "string" ? rawParams.action : undefined;
       if (agentId === undefined) {
         return {
           content: [{ type: "text", text: "Error: not registered" }],
-          details: { action: params.action },
+          details: { action: rawAction },
           isError: true,
         };
       }
 
-      const action = buildAction(params);
+      const action = buildAction(rawParams);
       const result = await tool.handle(
         { agentId, harness: "pi", cwd: process.cwd(), pid: process.pid },
         action,
@@ -322,7 +253,7 @@ export default function (pi: ExtensionAPI) {
 
       return {
         content: [{ type: "text", text: `${prefix}${result.content}` }],
-        details: { action: params.action },
+        details: { action: action.action },
         isError: result.isError,
       };
     },
