@@ -22,6 +22,7 @@ agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
 async-trait = { version = "0.1", default-features = false }
 hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
 js-sys = { version = "0.3.107", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
 scrypt = { version = "0.12", default-features = false }
@@ -30,6 +31,7 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip", "raw_value"] }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6", default-features = false }
 trilean-json-shape = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
 wasm-bindgen = { version = "0.2.130", default-features = false, features = ["std", "msrv"] }
 wasm-npm = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }

@@ -219,11 +219,7 @@ pub fn tokens_match(provided: &str, expected: &str) -> bool {
     }
     let a = sha256(provided.as_bytes());
     let b = sha256(expected.as_bytes());
-    let mut diff: u8 = 0;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    crate::account_ledger_crypto::constant_time_eq(&a, &b)
 }
 
 /// Returns `true` when `remote_address` is a loopback peer or belongs to this machine's local addresses.

@@ -15,4 +15,6 @@ deny = [
     { crate = "wasm-bindgen-futures", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
     { crate = "sha1", wrappers = ["agent-comms-core"], reason = "Legacy SHA-1 only inside agent-comms-core X.509 SubjectKeyIdentifier derivation." },
     { crate = "scrypt", wrappers = ["agent-comms-core"], reason = "Legacy passphrase-bundle key derivation confined strictly to agent-comms-core." },
+    { crate = "hmac", wrappers = ["agent-comms-core", "hkdf", "pbkdf2", "rfc6979"], reason = "HMAC-SHA256 writer-log authentication belongs to agent-comms-core among workspace crates." },
+    { crate = "subtle", wrappers = ["agent-comms-core", "aes-gcm", "crypto-bigint", "ctutils", "curve25519-dalek", "ed25519-dalek", "elliptic-curve", "ff", "group", "hybrid-array", "primefield", "sec1", "universal-hash"], reason = "Constant-time comparison belongs to agent-comms-core among workspace crates; other crates use its helper." },
 ]

@@ -66,7 +66,7 @@ use crate::wave2a::{
 use crate::wave3a::{js_to_device_id, to_js_err};
 use crate::{js_to_serde, serde_to_js};
 
-fn u64_from_js_int(val: &JsValue, label: &str) -> Result<u64, JsValue> {
+pub(crate) fn u64_from_js_int(val: &JsValue, label: &str) -> Result<u64, JsValue> {
     let n = val
         .as_f64()
         .ok_or_else(|| to_js_err(&format!("{label} must be a number")))?;
@@ -1306,7 +1306,7 @@ impl WasmPeerLifecycle {
 // gossip_directory (#508)
 // ---------------------------------------------------------------------------
 
-fn require_array(val: &JsValue, label: &str) -> Result<Array, JsValue> {
+pub(crate) fn require_array(val: &JsValue, label: &str) -> Result<Array, JsValue> {
     if Array::is_array(val) {
         Ok(Array::from(val))
     } else {

@@ -21,6 +21,9 @@ pub const CODE_INVALID_BUNDLE: &str = "INVALID_BUNDLE";
 pub const CODE_WRONG_PASSPHRASE: &str = "WRONG_PASSPHRASE";
 pub const CODE_INVALID_TOKEN: &str = "INVALID_TOKEN";
 pub const CODE_MINT_FAILED: &str = "MINT_FAILED";
+pub const CODE_NOT_PENDING: &str = "NOT_PENDING";
+pub const CODE_INVITE_TTL_TOO_LONG: &str = "INVITE_TTL_TOO_LONG";
+pub const CODE_INVITE_REFUSED: &str = "INVITE_REFUSED";
 
 /// Domain error raised by agent-comms operations; `code` stays an open string so peer-returned codes pass through unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]

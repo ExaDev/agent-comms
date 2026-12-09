@@ -1724,6 +1724,130 @@ export const planTraceMeshPath = wasm.planTraceMeshPath;
 export const notConnectedTraceResult = wasm.notConnectedTraceResult;
 export const planHubForwarding = wasm.planHubForwarding;
 export const notConnectedManageOutcome = wasm.notConnectedManageOutcome;
+
+const _wave4cConstants = wasm.wave4cConstants();
+export const WRITER_LOG_ID_BYTES = _wave4cConstants.WRITER_LOG_ID_BYTES;
+export const WRITER_NONCE_BYTES = _wave4cConstants.WRITER_NONCE_BYTES;
+export const UNDECODABLE_REASON = _wave4cConstants.UNDECODABLE_REASON;
+export const LEDGER_STALL_ROUNDS = _wave4cConstants.LEDGER_STALL_ROUNDS;
+export const LEDGER_REPORT_REPEAT_ROUNDS = _wave4cConstants.LEDGER_REPORT_REPEAT_ROUNDS;
+export const MAX_TRACKED_LEDGER_LOGS = _wave4cConstants.MAX_TRACKED_LEDGER_LOGS;
+export const MAX_ANNOUNCED_HEAD_DISTANCE = _wave4cConstants.MAX_ANNOUNCED_HEAD_DISTANCE;
+export const DATA_ENTRIES_RESPONSE_LIMIT = _wave4cConstants.DATA_ENTRIES_RESPONSE_LIMIT;
+export const PRINCIPAL_DELEGATION_DEPTH = _wave4cConstants.PRINCIPAL_DELEGATION_DEPTH;
+export const ACCOUNT_JOIN_VERB = _wave4cConstants.ACCOUNT_JOIN_VERB;
+export const ACCOUNT_JOIN_CAPABILITY_VERB = _wave4cConstants.ACCOUNT_JOIN_CAPABILITY_VERB;
+export const NO_ROUTE_CODES = _wave4cConstants.NO_ROUTE_CODES;
+export const JOIN_ROUTE_WAIT_MS = _wave4cConstants.JOIN_ROUTE_WAIT_MS;
+export const JOIN_ROUTE_RETRY_MS = _wave4cConstants.JOIN_ROUTE_RETRY_MS;
+
+export function deriveAccountLedgerKeys(accountPrivateKeyPem) {{
+  return unwrapWave2A(wasm.deriveAccountLedgerKeys(accountPrivateKeyPem));
+}}
+
+export function generateLedgerWriterNonce(host) {{
+  return unwrapWave2A(wasm.generateLedgerWriterNonce(host));
+}}
+
+export function writerLogId(entryKey, writerKey, nonce) {{
+  return unwrapWave2A(wasm.writerLogId(entryKey, writerKey, nonce));
+}}
+
+export const isWriterLogId = wasm.isWriterLogId;
+
+export function sealLedgerEntry(host, entryKey, writerKey, logId, seq, plaintext) {{
+  return unwrapWave2A(wasm.sealLedgerEntry(host, entryKey, writerKey, logId, seq, plaintext));
+}}
+
+export const openLedgerEntry = wasm.openLedgerEntry;
+
+export const formatDamagedEntryMessage = wasm.formatDamagedEntryMessage;
+export const formatUnreadableRevocationsMessage = wasm.formatUnreadableRevocationsMessage;
+export const formatUnverifiedRevocationMessage = wasm.formatUnverifiedRevocationMessage;
+export const WasmAccountLedgerState = wasm.WasmAccountLedgerState;
+
+export function accountLedgerDir(host, userIdentityOptions, principalDeviceId) {{
+  return unwrapWave2A(wasm.accountLedgerDir(host, userIdentityOptions, principalDeviceId));
+}}
+
+export const accountLedgerLockFile = wasm.accountLedgerLockFile;
+
+export const WasmLedgerGapTracker = wasm.WasmLedgerGapTracker;
+
+export const WasmDataConnectionRegistry = wasm.WasmDataConnectionRegistry;
+export const decideDirectDataRoute = wasm.decideDirectDataRoute;
+export const decideRelayedDataRoute = wasm.decideRelayedDataRoute;
+export const ledgerOfferRoundReached = wasm.ledgerOfferRoundReached;
+export const planRequestFrom = wasm.planRequestFrom;
+export const noLiveConnectionError = wasm.noLiveConnectionError;
+
+export class CapabilityAskState {{
+  #inner;
+  constructor() {{
+    this.#inner = new wasm.WasmCapabilityAskState();
+  }}
+  register(host, capability, scopeKind, scopePath, requesterDeviceHex) {{
+    return this.#inner.register(host, capability, scopeKind, scopePath, requesterDeviceHex);
+  }}
+  expire(requestId) {{
+    return this.#inner.expire(requestId);
+  }}
+  listPending() {{
+    return this.#inner.listPending();
+  }}
+  takeAccept(requestId, expires, delegationsRemaining, capability) {{
+    return unwrapComms(
+      this.#inner.takeAccept(requestId, expires, delegationsRemaining, capability),
+    );
+  }}
+  takeReject(requestId, reason) {{
+    return unwrapComms(this.#inner.takeReject(requestId, reason));
+  }}
+}}
+
+export const dmGrantsUnavailable = wasm.dmGrantsUnavailable;
+export const dmAdmitDelegationDepth = wasm.dmAdmitDelegationDepth;
+export const formatDmAdmitResult = wasm.formatDmAdmitResult;
+
+export function parseDmUseGrant(grantText) {{
+  return unwrapComms(wasm.parseDmUseGrant(grantText));
+}}
+
+export const formatDmUseGrantResult = wasm.formatDmUseGrantResult;
+export const formatDmRevokeResult = wasm.formatDmRevokeResult;
+
+export function validateInviteTtl(ttlMs) {{
+  return unwrapComms(wasm.validateInviteTtl(ttlMs));
+}}
+
+export function validateJoinLabel(label) {{
+  return unwrapComms(wasm.validateJoinLabel(label));
+}}
+
+export const shouldRetryJoinRoute = wasm.shouldRetryJoinRoute;
+
+export function extractSealedInviteReply(result, sealed, errorCode, errorMessage) {{
+  return unwrapComms(wasm.extractSealedInviteReply(result, sealed, errorCode, errorMessage));
+}}
+
+export class AccountInviteTable {{
+  #inner;
+  constructor() {{
+    this.#inner = new wasm.WasmAccountInviteTable();
+  }}
+  register(code, expiresAt, deviceId) {{
+    this.#inner.register(code, expiresAt, deviceId);
+  }}
+  pruneExpired(nowMs) {{
+    return this.#inner.pruneExpired(nowMs);
+  }}
+  beginRedeem(params) {{
+    return this.#inner.beginRedeem(params);
+  }}
+  commitRedeem(host, code, privateKey, displayName) {{
+    return unwrapComms(this.#inner.commitRedeem(host, code, privateKey, displayName));
+  }}
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -4484,6 +4608,308 @@ export declare function planHubForwarding(
 ): "sendViaHub" | "notConnected";
 
 export declare function notConnectedManageOutcome(): CoreManageOutcome;
+
+export declare const WRITER_LOG_ID_BYTES: number;
+export declare const WRITER_NONCE_BYTES: number;
+export declare const UNDECODABLE_REASON: string;
+export declare const LEDGER_STALL_ROUNDS: number;
+export declare const LEDGER_REPORT_REPEAT_ROUNDS: number;
+export declare const MAX_TRACKED_LEDGER_LOGS: number;
+export declare const MAX_ANNOUNCED_HEAD_DISTANCE: number;
+export declare const DATA_ENTRIES_RESPONSE_LIMIT: number;
+export declare const PRINCIPAL_DELEGATION_DEPTH: number;
+export declare const ACCOUNT_JOIN_VERB: string;
+export declare const ACCOUNT_JOIN_CAPABILITY_VERB: string;
+export declare const NO_ROUTE_CODES: readonly string[];
+export declare const JOIN_ROUTE_WAIT_MS: number;
+export declare const JOIN_ROUTE_RETRY_MS: number;
+
+export interface CoreAccountLedgerKeys {
+  readonly entryKey: Uint8Array<ArrayBuffer>;
+  readonly writerKey: Uint8Array<ArrayBuffer>;
+}
+
+export declare function deriveAccountLedgerKeys(
+  accountPrivateKeyPem: string,
+): CoreAccountLedgerKeys;
+
+export declare function generateLedgerWriterNonce(
+  host: HostAdapter,
+): Uint8Array<ArrayBuffer>;
+
+export declare function writerLogId(
+  entryKey: Uint8Array,
+  writerKey: Uint8Array,
+  nonce: Uint8Array,
+): Uint8Array<ArrayBuffer>;
+
+export declare function isWriterLogId(
+  entryKey: Uint8Array,
+  writerKey: Uint8Array,
+  logId: Uint8Array,
+): boolean;
+
+export declare function sealLedgerEntry(
+  host: HostAdapter,
+  entryKey: Uint8Array,
+  writerKey: Uint8Array,
+  logId: Uint8Array,
+  seq: number,
+  plaintext: Uint8Array,
+): Uint8Array<ArrayBuffer>;
+
+export declare function openLedgerEntry(
+  entryKey: Uint8Array,
+  writerKey: Uint8Array,
+  logId: Uint8Array,
+  seq: number,
+  sealed: Uint8Array,
+): Uint8Array<ArrayBuffer> | undefined;
+
+export interface CoreDamagedLedgerEntry {
+  log: string;
+  seq: number;
+  reason: string;
+  message: string;
+}
+
+export interface CoreLedgerAppendRecord {
+  op: "grant" | "revoke";
+  kind: "device" | "dm";
+  subject: string;
+  tokenId: Uint8Array;
+  at: number;
+  revocation?: CoreCapabilityTokenInput | undefined;
+}
+
+export interface CoreHeldLogSlots {
+  log: Uint8Array;
+  entries: readonly (Uint8Array | undefined)[];
+}
+
+export declare function formatDamagedEntryMessage(
+  log: string,
+  seq: number,
+  reason: string,
+): string;
+
+export declare function formatUnreadableRevocationsMessage(unreadable: number): string;
+
+export declare function formatUnverifiedRevocationMessage(reason: string): string;
+
+export declare class WasmAccountLedgerState {
+  constructor(accountPrivateKeyPem: string, writerNonce: Uint8Array);
+  writerLog(): Uint8Array<ArrayBuffer>;
+  ownsLog(peer: Uint8Array): boolean;
+  filterHeldLogKeys(keys: readonly string[]): Uint8Array<ArrayBuffer>[];
+  sealAppendRecords(
+    host: HostAdapter,
+    headSeq: number,
+    records: readonly Readonly<CoreLedgerAppendRecord>[],
+  ): Uint8Array<ArrayBuffer>[];
+  verifyDataEntries(
+    peer: Uint8Array,
+    fromSeq: number,
+    entries: readonly Uint8Array[],
+  ): Uint8Array<ArrayBuffer>[] | undefined;
+  decodeReplicatedPlaintexts(
+    peer: Uint8Array,
+    fromSeq: number,
+    plaintexts: readonly Uint8Array[],
+  ): {
+    revocations: CoreCapabilityToken[];
+    newlyDamaged: CoreDamagedLedgerEntry[];
+  };
+  scanHeldLogsForOutstanding(
+    heldLogs: readonly Readonly<CoreHeldLogSlots>[],
+    kind: "device" | "dm",
+    subject: string,
+  ): {
+    grants: { tokenId: Uint8Array<ArrayBuffer>; at: number }[];
+    unreadable: number;
+    newlyDamaged: CoreDamagedLedgerEntry[];
+  };
+  scanHeldLogsForRevocations(
+    heldLogs: readonly Readonly<CoreHeldLogSlots>[],
+  ): {
+    entries: CoreCapabilityToken[];
+    unreadable: number;
+    newlyDamaged: CoreDamagedLedgerEntry[];
+  };
+  verifyRepairCandidate(
+    log: Uint8Array,
+    seq: number,
+    candidate: Uint8Array,
+  ): boolean;
+  clearDamaged(logHex: string, seq: number): void;
+  unreadableEntries(): CoreDamagedLedgerEntry[];
+}
+
+export declare function accountLedgerDir(
+  host: HostAdapter,
+  userIdentityOptions: Readonly<CoreUserIdentityOptions> | undefined,
+  principalDeviceId: Uint8Array,
+): string;
+
+export declare function accountLedgerLockFile(ledgerDir: string): string;
+
+export interface CoreLedgerGapRequest {
+  source: string;
+  peer: Uint8Array<ArrayBuffer>;
+  fromSeq: number;
+}
+
+export interface CoreStalledLedgerLog {
+  log: string;
+  localHead: number;
+  announcedHead: number;
+  rounds: number;
+}
+
+export declare class WasmLedgerGapTracker {
+  constructor();
+  noteHave(source: string, log: Uint8Array, head: number): string[];
+  round(
+    localHeadEntries: readonly (readonly [string, number])[],
+    offline: boolean,
+    isLive: (source: string) => boolean,
+  ): {
+    errors: string[];
+    requests: CoreLedgerGapRequest[];
+  };
+  stalled(): CoreStalledLedgerLog[];
+}
+
+export declare class WasmDataConnectionRegistry {
+  constructor();
+  admitConnection(connId: number): void;
+  forgetConnection(connId: number): boolean;
+  bind(sessionId: number, connId: number, peerHex?: string | undefined): void;
+  release(sessionId: number, peerHex: string): number | undefined;
+  isAdmitted(connId: number): boolean;
+  recordIncomingConnection(connId: number, peerHex: string): boolean;
+  activeConnection(peerHex: string): number | undefined;
+  activePeers(): [string, number][];
+  heldConnections(): number;
+}
+
+export declare function decideDirectDataRoute(
+  hasPeerSession: boolean,
+  isDataFrame: boolean,
+  ledgerOwnsLog: boolean,
+  hasDataStorage: boolean,
+): "drop" | "accountLedger" | "dataStorage";
+
+export declare function decideRelayedDataRoute(
+  hasAccount: boolean,
+  hasHub: boolean,
+  ledgerOwnsLog: boolean,
+): boolean;
+
+export declare function ledgerOfferRoundReached(
+  sentCount: number,
+  frameCount: number,
+  deviceCount: number,
+): boolean;
+
+export declare function planRequestFrom(
+  hasDirectConnection: boolean,
+  hasPeerSession: boolean,
+  hasHub: boolean,
+  source: string,
+): "direct" | "hub";
+
+export declare function noLiveConnectionError(peerDeviceHex: string): string;
+
+export interface CorePendingCapabilityRequest {
+  requestId: string;
+  capability: string;
+  scopeKind: string;
+  scopePath?: string;
+  requesterDevice: string;
+}
+
+export declare class CapabilityAskState {
+  constructor();
+  register(
+    host: HostAdapter,
+    capability: string,
+    scopeKind: string,
+    scopePath: string | undefined,
+    requesterDeviceHex: string,
+  ): { requestId: string; deliveryEvent: DeliveryEvent };
+  expire(requestId: string): boolean;
+  listPending(): CorePendingCapabilityRequest[];
+  takeAccept(
+    requestId: string,
+    expires: number,
+    delegationsRemaining?: number | undefined,
+    capability?: string | undefined,
+  ): {
+    kind: "accept";
+    capability: string;
+    expires: number;
+    delegationsRemaining?: number;
+  };
+  takeReject(
+    requestId: string,
+    reason?: string | undefined,
+  ): { kind: "reject"; reason?: string };
+}
+
+export interface CoreDmGrantActionResult {
+  content: string;
+  isError: boolean;
+}
+
+export declare function dmGrantsUnavailable(): CoreDmGrantActionResult;
+export declare function dmAdmitDelegationDepth(principal: boolean): number;
+export declare function formatDmAdmitResult(
+  target: string,
+  principal: boolean,
+  receiverId: string,
+  grant: CoreCapabilityTokenInput,
+): CoreDmGrantActionResult;
+export declare function parseDmUseGrant(grantText: string): CoreCapabilityToken;
+export declare function formatDmUseGrantResult(target: string): CoreDmGrantActionResult;
+export declare function formatDmRevokeResult(
+  target: string,
+  unreadable: number,
+): CoreDmGrantActionResult;
+
+export declare function validateInviteTtl(ttlMs?: number | undefined): number;
+export declare function validateJoinLabel(label?: string | undefined): string | undefined;
+export declare function shouldRetryJoinRoute(
+  result: string,
+  code: string | undefined,
+  nowMs: number,
+  deadlineMs: number,
+): boolean;
+export declare function extractSealedInviteReply(
+  result: string,
+  sealed: string | undefined,
+  errorCode: string | undefined,
+  errorMessage: string | undefined,
+): string;
+
+export type CoreRedeemStep =
+  | { kind: "error"; code: "invalid_invite" | "invalid_label" }
+  | { kind: "ready"; code: string; petname?: { machine: string; label: string } };
+
+export declare class AccountInviteTable {
+  constructor();
+  register(code: string, expiresAt: string, deviceId: string): void;
+  pruneExpired(nowMs: number): string[];
+  beginRedeem(
+    params: Readonly<{ code?: unknown; label?: unknown; machine?: unknown }>,
+  ): CoreRedeemStep;
+  commitRedeem(
+    host: HostAdapter,
+    code: string,
+    privateKey: string,
+    displayName?: string | undefined,
+  ): string;
+}
 "#
         .to_owned()
 }
