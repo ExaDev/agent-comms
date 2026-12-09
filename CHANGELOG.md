@@ -1,3 +1,22 @@
+## [10.1.0](https://github.com/ExaDev/agent-comms/compare/v10.0.21...v10.1.0) (2026-12-09)
+
+### Features
+
+* **bridge:** mark Claude Code pending events that should wake the session ([cbc3932](https://github.com/ExaDev/agent-comms/commit/cbc39328313ab1209c49ec2ed3e8b11cf87d6720))
+
+### Bug Fixes
+
+* **bridge:** wake an idle Claude Code session for actionable events ([b399b38](https://github.com/ExaDev/agent-comms/commit/b399b385f6a183dfdc268a7180926689f7636806))
+
+### Documentation
+
+* **bridge:** describe how the Claude Code hooks wake an idle session ([0d33ab0](https://github.com/ExaDev/agent-comms/commit/0d33ab06d00ace3358cbd7b5113dc7755432504b))
+
+### Chores
+
+* **deps:** bump rust-toolchain from 1.100.0 to 1.100.1 in /rust ([bc29e8a](https://github.com/ExaDev/agent-comms/commit/bc29e8a79f89ab266b0e599553254c9942fd3f34))
+* **deps:** bump taiki-e/install-action from 2.90.2 to 2.90.13 ([2fa3b63](https://github.com/ExaDev/agent-comms/commit/2fa3b637bbf7fa03c9e47279eee643d4c7a2fc5b))
+
 ## [10.0.21](https://github.com/ExaDev/agent-comms/compare/v10.0.20...v10.0.21) (2026-12-09)
 
 ### Build
