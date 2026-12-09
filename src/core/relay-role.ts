@@ -12,7 +12,11 @@ import type { ElectionSessions } from "./election-sessions.js";
 import type { GatewayTrustReader } from "./gateway-trust.js";
 import type { TransportEvents } from "./transport.js";
 import { RelayServer } from "./relay-server.js";
-import { selectRelay, type RelayOffer } from "./relay-selection.js";
+import {
+  localNetworkCidrs,
+  selectRelay,
+  type RelayOffer,
+} from "./relay-selection.js";
 
 export interface RelayRoleDeps {
   /** The interface a served relay listens on (RelayServerOptions.host). */
@@ -28,6 +32,8 @@ export interface RelayRoleDeps {
   /** Re-sends this store's gossip, so the relay offer it carries changes at once and a new hub session is advertised straight away. */
   readvertise: () => void;
   events: Readonly<Pick<TransportEvents, "onError">>;
+  /** This host's non-internal interface CIDRs; defaults to localNetworkCidrs(). */
+  localNetworks?: () => readonly string[];
 }
 
 export class RelayRole {
@@ -96,16 +102,22 @@ export class RelayRole {
     this.hubLink?.reconsider();
   }
 
-  /** The URL to hold the hub session over: the public hub for an eligible store (its uplink), otherwise the best relay the policy finds, skipping any offer with an address in excluded (dials that just failed). */
+  /** The URL to hold the hub session over: the public hub for an eligible store (its uplink), otherwise the best relay the policy finds, omitting any address in excluded (dials that just failed). */
   selectUrl(publicHubUrl: string, excluded: ReadonlySet<string>): string {
     if (this.eligible) return publicHubUrl;
     return selectRelay({
-      offers: this.offers().filter((offer) =>
-        offer.addresses.every((address) => !excluded.has(address)),
-      ),
+      offers: this.offers()
+        .map((offer) => ({
+          ...offer,
+          addresses: offer.addresses.filter(
+            (address) => !excluded.has(address),
+          ),
+        }))
+        .filter((offer) => offer.addresses.length > 0),
       isTrusted: (deviceHex) => this.deps.gatewayTrust.isReachable(deviceHex),
       ownDeviceHex: this.deps.ownDeviceHex,
       publicHubUrl,
+      localNetworks: (this.deps.localNetworks ?? localNetworkCidrs)(),
     }).url;
   }
 
