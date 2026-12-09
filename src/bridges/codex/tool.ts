@@ -21,6 +21,7 @@ import {
   installShutdownSignalHandlers,
   MCP_TOOL_PARAMS,
 } from "../../core/index.js";
+import { jsonSchemaObjectToZod } from "../../core/zod-adapter.js";
 import type { IdentitySlot } from "../../core/identity-store.js";
 import { releaseIdentityLock } from "../../core/identity-store.js";
 import { wireDefaultCcPeerFront } from "../cc-peer/default-front.js";
@@ -63,7 +64,7 @@ export async function run(options?: Readonly<BridgeRunOptions>): Promise<void> {
         "send, dm, list_agents, read_room, invite, decline_invite, kick, destroy_room.",
         "Pending incoming messages are included in every response.",
       ].join(" "),
-      inputSchema: MCP_TOOL_PARAMS,
+      inputSchema: jsonSchemaObjectToZod(MCP_TOOL_PARAMS.jsonSchema),
     },
     async (rawParams: unknown) => {
       const params = isRecord(rawParams) ? rawParams : {};

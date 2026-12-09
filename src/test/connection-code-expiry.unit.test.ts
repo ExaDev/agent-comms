@@ -57,13 +57,13 @@ describe("a connection code whose expiry does not parse", () => {
         ConnectionCodeSchema.is({ code: "c", expiresAt, deviceId: "d" }),
       ).toBe(false);
       expect(
-        CommsActionSchema.safeParse({
+        CommsActionSchema["~standard"].validate({
           action: "gateway_redeem_connection_code",
           code: "c",
           expiresAt,
           device: "d",
-        }).success,
-      ).toBe(false);
+        }).issues,
+      ).toBeDefined();
     },
   );
 

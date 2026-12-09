@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+description = "Generates generated/ Wasm bindings, Standard Schema objects, and core TypeScript wrappers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+agent-comms-core.workspace = true
+agent-comms-types.workspace = true
+trilean-json-shape.workspace = true
+wasm-npm.workspace = true
+
+[lints]
+workspace = true

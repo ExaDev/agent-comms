@@ -10,6 +10,9 @@
 #   deny-bans <manifest> <config>        the bans check of another workspace with its own configuration (absolute paths)
 #   deny-bans-json <manifest> <config>   the same, with cargo-deny's diagnostics as JSON lines on stderr
 #   metadata [manifest]         the workspace members as cargo metadata JSON on stdout
+#   check-wasm                  check the Wasm binding crate on wasm32-unknown-unknown
+#   xtask <arguments>           build tasks, e.g. `xtask npm agent-comms`
+#   install-wasm-bindgen        installs wasm-bindgen-cli at the version Cargo.lock pins
 set -eu
 
 cd "$(dirname "$0")/../rust"
@@ -41,10 +44,14 @@ case "$check" in
   fmt) cargo fmt --check ;;
   clippy) cargo clippy --locked --all-targets --all-features -- -D warnings ;;
   test) cargo test --locked --all-targets --all-features ;;
-  deny) cargo deny --locked check bans licenses sources ;;
+  deny)
+    cargo deny --locked check bans licenses sources
+    cargo deny --locked --config deny-boundaries.toml check bans
+    ;;
   advisories) cargo deny --locked check advisories ;;
   deny-bans) cargo deny --locked --manifest-path "$1" --config "$2" check bans ;;
   deny-bans-json) cargo deny --locked --manifest-path "$1" --config "$2" --format json -L info check bans ;;
+  check-wasm) cargo check --locked --target wasm32-unknown-unknown --package agent-comms-wasm ;;
   metadata)
     if [ "$#" -gt 0 ]; then
       cargo metadata --locked --no-deps --format-version 1 --manifest-path "$1"
@@ -52,8 +59,16 @@ case "$check" in
       cargo metadata --locked --no-deps --format-version 1
     fi
     ;;
+  xtask) cargo run --locked --package xtask -- "$@" ;;
+  install-wasm-bindgen)
+    version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+    [ -n "$version" ] || { echo "Cargo.lock does not pin wasm-bindgen" >&2; exit 1; }
+    if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+      cargo install --locked --version "$version" wasm-bindgen-cli
+    fi
+    ;;
   *)
-    echo "usage: rust.sh fmt|clippy|test|deny|advisories|deny-bans|deny-bans-json|metadata [arguments]" >&2
+    echo "usage: rust.sh fmt|clippy|test|check-wasm|deny|advisories|deny-bans|deny-bans-json|metadata|xtask|install-wasm-bindgen [arguments]" >&2
     exit 2
     ;;
 esac

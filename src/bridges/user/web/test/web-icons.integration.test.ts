@@ -25,6 +25,7 @@ vi.mock("../web-assets.js", () => {
       swJs: "",
       manifestJson: "{}",
       icons: new Map([["icon-96x96.svg", Buffer.from("<svg/>")]]),
+      assets: new Map(),
     }),
   };
 });

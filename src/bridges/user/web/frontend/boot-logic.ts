@@ -1,25 +1,24 @@
 /**
- * Boot logic helpers, extracted from main.tsx for testability.
- *
- * Determines whether the app should connect to a mesh on load: when a bridge served the page, or when the user has connected before.
+ * Boot logic helpers, delegated to the Rust/Wasm core module (`generated/`).
  */
 
-import { isServedByBridge } from "./served-by-bridge.js";
+import {
+  hasConnectedBefore as wasmHasConnectedBefore,
+  shouldAutoConnect as wasmShouldAutoConnect,
+} from "../../../../../generated/core.js";
 
-/**
- * Check whether the user has previously connected to a mesh.
- * Reads the "agent-comms-connected" flag from the given storage.
- */
+/** Check whether the user has previously connected to a mesh. */
 export function hasConnectedBefore(storage: Storage): boolean {
-  return storage.getItem("agent-comms-connected") === "true";
+  return wasmHasConnectedBefore(storage.getItem("agent-comms-connected"));
 }
 
-/**
- * Whether to connect on load without waiting for the user. A page served by a bridge dials its own origin, which cannot raise Chrome's local-access prompt, so it connects at once; a standalone deployment connects on load only for a user who has connected before, and otherwise shows a connect prompt.
- */
+/** Whether to connect on load without waiting for the user. */
 export function shouldAutoConnect(
   location: { readonly host: string; readonly protocol: string },
   storage: Storage,
 ): boolean {
-  return isServedByBridge(location) || hasConnectedBefore(storage);
+  return wasmShouldAutoConnect(
+    location,
+    storage.getItem("agent-comms-connected"),
+  );
 }

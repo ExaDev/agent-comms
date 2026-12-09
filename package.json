@@ -78,6 +78,9 @@
     "vitest": "5.0.0",
     "yaml": "2.9.1"
   },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "exports": {
     ".": {
       "types": "./dist/core/index.d.ts",
@@ -86,6 +89,7 @@
   },
   "files": [
     "dist",
+    "generated",
     "src",
     "!src/**/test",
     "!src/**/*.helper.ts",
@@ -101,6 +105,13 @@
     "hooks/"
   ],
   "homepage": "https://github.com/ExaDev/agent-comms#readme",
+  "imports": {
+    "#init": {
+      "workerd": "./generated/init.workerd.js",
+      "node": "./generated/init.node.js",
+      "default": "./generated/init.browser.js"
+    }
+  },
   "keywords": [
     "agent",
     "communication",
@@ -137,12 +148,14 @@
   "scripts": {
     "_build": "rm -rf dist && tsc -p tsconfig.build.json && tsx scripts/copy-web-assets.ts && printf '#!/usr/bin/env node\n' | cat - dist/cli.js > dist/cli.tmp && mv dist/cli.tmp dist/cli.js",
     "_build:frontend": "vite build --config src/bridges/user/web/vite.config.ts",
+    "_build:wasm": "sh scripts/rust.sh xtask npm agent-comms",
     "_lint": "eslint .",
     "_test": "vitest run",
     "_test:e2e": "playwright test",
     "_typecheck": "tsc --noEmit",
     "build": "turbo run _build",
     "build:frontend": "turbo run _build:frontend",
+    "build:wasm": "turbo run _build:wasm",
     "generate:server-json": "tsx scripts/sync-release-metadata.ts",
     "lint": "turbo run _lint",
     "mutation": "stryker run stryker.config.ts",

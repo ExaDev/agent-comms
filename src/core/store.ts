@@ -6,7 +6,6 @@
  * JSON.parse boundaries use Zod schemas for type-safe parsing.
  */
 
-import { MAX_DISPLAY_NAME_LENGTH, parseDisplayName } from "./display-name.js";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +16,14 @@ function swallow(_error: unknown): void {
   /* intentionally empty — expected failure */
 }
 
+import * as generatedCore from "../../generated/core.js";
+
+const CommsErrorClass = generatedCore.CommsError;
+export type CommsError = generatedCore.CommsError;
+export { CommsErrorClass as CommsError };
+export const requireAgentName = generatedCore.requireAgentName;
+export const requireDisplayName = generatedCore.requireDisplayName;
+import { parseStandardSchema } from "./zod-adapter.js";
 import {
   AgentIdentitySchema,
   DeliveryEventSchema,
@@ -51,28 +58,6 @@ const AGENT_ID_LENGTH = 8;
 /** Length of the random suffix appended to a `<timestamp>-<suffix>` message/event id, to disambiguate ids minted within the same millisecond. */
 const MESSAGE_ID_SUFFIX_LENGTH = 6;
 
-export class CommsError extends Error {
-  constructor(
-    message: string,
-    public readonly code: string,
-  ) {
-    super(message);
-    this.name = "CommsError";
-  }
-}
-
-/** raw as parseDisplayName (display-name.ts) stores it. Throws INVALID_NAME, naming what was being named (for example "A petname"), when parseDisplayName refuses it: every place that accepts a name from this end (a petname, this machine's name, an agent's registered name) refuses an unusable one the same way. Lives here beside CommsError because display-name.ts is also bundled for the browser and so depends on nothing. */
-export function requireDisplayName(raw: string, what: string): string {
-  const name = parseDisplayName(raw);
-  if (name === undefined) {
-    throw new CommsError(
-      `${what} must be non-empty, at most ${String(MAX_DISPLAY_NAME_LENGTH)} characters, and free of control characters.`,
-      "INVALID_NAME",
-    );
-  }
-  return name;
-}
-
 /** The delivery files already reported by this process, each with the reason given, so a file that stays where it is is reported once and not on every drain. */
 const reportedDeliveryFiles = new Set<string>();
 
@@ -81,11 +66,6 @@ function reportDeliveryFileOnce(filePath: string, problem: string): void {
   if (reportedDeliveryFiles.has(key)) return;
   reportedDeliveryFiles.add(key);
   process.stderr.write(`agent-comms: ${filePath} ${problem}\n`);
-}
-
-/** An agent's registered name is its self-asserted name (display-name.ts), so it is held to the same rules as it is registered or changed: requireDisplayName for "An agent name". */
-export function requireAgentName(raw: string): string {
-  return requireDisplayName(raw, "An agent name");
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +193,8 @@ export class FileStore implements CommsStore {
 
   async getAgent(id: string): Promise<AgentIdentity | undefined> {
     try {
-      return AgentIdentitySchema.parse(
+      return parseStandardSchema(
+        AgentIdentitySchema,
         await this.readJsonFile(this.agentPath(id)),
       );
     } catch {
@@ -229,7 +210,7 @@ export class FileStore implements CommsStore {
   ): Promise<AgentIdentity> {
     const agent = await this.getAgent(id);
     if (!agent)
-      throw new CommsError(`Agent ${id} not found`, "AGENT_NOT_FOUND");
+      throw new CommsErrorClass(`Agent ${id} not found`, "AGENT_NOT_FOUND");
 
     const updated: AgentIdentity = {
       ...agent,
@@ -259,7 +240,8 @@ export class FileStore implements CommsStore {
     const agents: AgentIdentity[] = [];
     for (const file of files) {
       if (!file.endsWith(".json")) continue;
-      const agent = AgentIdentitySchema.parse(
+      const agent = parseStandardSchema(
+        AgentIdentitySchema,
         await this.readJsonFile(path.join(dir, file)),
       );
       if (agent.visibility === "ghost" && agent.id !== requesterId) continue;
@@ -292,7 +274,7 @@ export class FileStore implements CommsStore {
     const id = opts.type === "secret" ? `_${opts.name}` : opts.name;
     const existing = await this.getRoom(id);
     if (existing)
-      throw new CommsError(`Room ${id} already exists`, "ROOM_EXISTS");
+      throw new CommsErrorClass(`Room ${id} already exists`, "ROOM_EXISTS");
 
     const room: Room = {
       id,
@@ -317,7 +299,10 @@ export class FileStore implements CommsStore {
 
   async getRoom(id: string): Promise<Room | undefined> {
     try {
-      return RoomSchema.parse(await this.readJsonFile(this.roomPath(id)));
+      return parseStandardSchema(
+        RoomSchema,
+        await this.readJsonFile(this.roomPath(id)),
+      );
     } catch {
       return undefined;
     }
@@ -330,7 +315,8 @@ export class FileStore implements CommsStore {
       const rooms: Room[] = [];
       for (const file of files) {
         if (!file.endsWith(".json")) continue;
-        const room = RoomSchema.parse(
+        const room = parseStandardSchema(
+          RoomSchema,
           await this.readJsonFile(path.join(dir, file)),
         );
         if (room.type === "secret" && !room.members.includes(requesterId))
@@ -346,7 +332,7 @@ export class FileStore implements CommsStore {
   async joinRoom(roomId: string, agentId: string): Promise<Room> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
 
     if (
       room.type !== "public" &&
@@ -354,7 +340,7 @@ export class FileStore implements CommsStore {
       room.owner !== agentId &&
       !room.members.includes(agentId)
     ) {
-      throw new CommsError(`Not invited to room ${roomId}`, "NOT_INVITED");
+      throw new CommsErrorClass(`Not invited to room ${roomId}`, "NOT_INVITED");
     }
 
     room.version += 1;
@@ -386,7 +372,7 @@ export class FileStore implements CommsStore {
   async leaveRoom(roomId: string, agentId: string): Promise<void> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
 
     room.version += 1;
     room.memberLeaves[agentId] = room.version;
@@ -422,9 +408,9 @@ export class FileStore implements CommsStore {
   ): Promise<void> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
     if (room.owner !== inviterId)
-      throw new CommsError("Only the room owner can invite", "NOT_OWNER");
+      throw new CommsErrorClass("Only the room owner can invite", "NOT_OWNER");
 
     if (!room.invited.includes(targetId) && !room.members.includes(targetId)) {
       room.version += 1;
@@ -453,10 +439,10 @@ export class FileStore implements CommsStore {
   ): Promise<void> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
 
     if (!room.invited.includes(agentId))
-      throw new CommsError(
+      throw new CommsErrorClass(
         `Agent ${agentId} was not invited to ${roomId}`,
         "NOT_INVITED",
       );
@@ -485,9 +471,9 @@ export class FileStore implements CommsStore {
   ): Promise<void> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
     if (room.owner !== kickerId)
-      throw new CommsError("Only the room owner can kick", "NOT_OWNER");
+      throw new CommsErrorClass("Only the room owner can kick", "NOT_OWNER");
 
     room.version += 1;
     room.memberLeaves[targetId] = room.version;
@@ -505,9 +491,9 @@ export class FileStore implements CommsStore {
   async destroyRoom(roomId: string, agentId: string): Promise<void> {
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
     if (room.owner !== agentId)
-      throw new CommsError("Only the room owner can destroy", "NOT_OWNER");
+      throw new CommsErrorClass("Only the room owner can destroy", "NOT_OWNER");
 
     for (const memberId of room.members) {
       const member = await this.getAgent(memberId);
@@ -538,9 +524,9 @@ export class FileStore implements CommsStore {
     const { replyTo, streamingBehavior } = options ?? {};
     const room = await this.getRoom(roomId);
     if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
+      throw new CommsErrorClass(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
     if (!room.members.includes(from))
-      throw new CommsError(`Not a member of ${roomId}`, "NOT_MEMBER");
+      throw new CommsErrorClass(`Not a member of ${roomId}`, "NOT_MEMBER");
 
     const id = `${String(Date.now())}-${nanoid(MESSAGE_ID_SUFFIX_LENGTH)}`;
     const message: RoomMessage = {
@@ -588,7 +574,8 @@ export class FileStore implements CommsStore {
       const messages: RoomMessage[] = [];
       for (const file of files) {
         if (!file.endsWith(".json")) continue;
-        const msg = RoomMessageSchema.parse(
+        const msg = parseStandardSchema(
+          RoomMessageSchema,
           await this.readJsonFile(path.join(dir, file)),
         );
         if (since === undefined || msg.timestamp > since) {
@@ -616,9 +603,9 @@ export class FileStore implements CommsStore {
     if (to !== from) {
       const recipient = await this.getAgent(to);
       if (!recipient)
-        throw new CommsError(`Agent ${to} not found`, "AGENT_NOT_FOUND");
+        throw new CommsErrorClass(`Agent ${to} not found`, "AGENT_NOT_FOUND");
       if (recipient.visibility === "ghost")
-        throw new CommsError(`Cannot DM agent ${to}`, "AGENT_NOT_FOUND");
+        throw new CommsErrorClass(`Cannot DM agent ${to}`, "AGENT_NOT_FOUND");
     }
 
     const id = `${String(Date.now())}-${nanoid(MESSAGE_ID_SUFFIX_LENGTH)}`;
@@ -669,7 +656,10 @@ export class FileStore implements CommsStore {
       const filePath = path.join(dir, file);
       let event: DeliveryEvent;
       try {
-        event = DeliveryEventSchema.parse(await this.readJsonFile(filePath));
+        event = parseStandardSchema(
+          DeliveryEventSchema,
+          await this.readJsonFile(filePath),
+        );
       } catch {
         reportDeliveryFileOnce(
           filePath,

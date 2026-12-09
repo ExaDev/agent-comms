@@ -30,7 +30,11 @@ function packedPaths(): string[] {
       stdio: ["ignore", "pipe", "ignore"],
     }),
   );
-  const first: unknown = Array.isArray(output) ? output[0] : undefined;
+  const first: unknown = Array.isArray(output)
+    ? output[0]
+    : typeof output === "object" && output !== null
+      ? Object.values(output)[0]
+      : undefined;
   const files: unknown =
     typeof first === "object" && first !== null && "files" in first
       ? first.files

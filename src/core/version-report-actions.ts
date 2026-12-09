@@ -1,9 +1,14 @@
 /**
- * CommsTool's version-reporting formatting and the query_version action handler (agent-comms#198) -- split out of tool.ts purely to keep that file under the repo's max-lines cap, the same reason gateway-trust-actions.ts and its siblings were split out before it. Free functions over MeshOnlyFeatures's own version methods rather than class methods, since CommsTool owns no state of its own for this concern -- every one of these is a pure translation from whatever the store/local process knows into either a CommsResult or a formatted line, mirroring gateway-trust-actions.ts's own shape.
+ * CommsTool's version-reporting formatting and query_version action handler
+ * (agent-comms#198), delegating listed-agent formatting and query-version
+ * outcomes to the Rust/Wasm core module (`generated/`).
  */
+import {
+  formatListedAgentVersions as wasmFormatListedAgentVersions,
+  handleQueryVersionOutcome,
+} from "../../generated/core.js";
 import type { CommsAction } from "./types.js";
 import type { CommsResult, MeshOnlyFeatures } from "./tool.js";
-import { notMeshBacked } from "./tool.js";
 import { getOwnPackageVersion } from "./package-version.js";
 import { getWireMeshCoreVersion } from "./wire-mesh-core-version.js";
 
@@ -16,26 +21,26 @@ export type VersionReportStore = Pick<
   | "getPeerCcPeerVersion"
 >;
 
-/** Answers query_version by asking the target device for its own, currently-running wire-mesh-core version live, right now -- the cache-bust counterpart to whatever it last gossiped. */
+/** Answers query_version by asking the target device for its live wire-mesh-core version. */
 export async function handleQueryVersion(
   store: Readonly<VersionReportStore>,
   action: CommsAction & { action: "query_version" },
 ): Promise<CommsResult> {
-  if (!store.queryVersion) return notMeshBacked("query_version");
-  const result = await store.queryVersion(action.device);
-  if ("error" in result) {
-    return {
-      content: `Failed to query ${action.device}'s version: ${result.error}`,
-      isError: true,
-    };
+  if (!store.queryVersion) {
+    return handleQueryVersionOutcome(
+      false,
+      undefined,
+      undefined,
+      action.device,
+    );
   }
-  return {
-    content: `${action.device} is running wire-mesh-core ${result.version}.`,
-    isError: false,
-  };
+  const result = await store.queryVersion(action.device);
+  return "error" in result
+    ? handleQueryVersionOutcome(true, undefined, result.error, action.device)
+    : handleQueryVersionOutcome(true, result.version, undefined, action.device);
 }
 
-/** This process's own wire-mesh-core version line, plus a cc-peer version line when getCcPeerVersion answers one -- whoami's own trailing version lines, appended after its existing "Version: ..." line. */
+/** This process's own wire-mesh-core version line, plus a cc-peer line when present. */
 export function formatSelfVersionLines(
   getCcPeerVersion: (() => string | undefined) | undefined,
 ): string[] {
@@ -45,7 +50,7 @@ export function formatSelfVersionLines(
   return lines;
 }
 
-/** The trailing ", wireMeshCore=..., ccPeer=..." fragment update's own single summary line appends after its existing "version=..." field. */
+/** Trailing ", wireMeshCore=..., ccPeer=..." fragment for update's summary line. */
 export function formatSelfVersionSuffix(
   getCcPeerVersion: (() => string | undefined) | undefined,
 ): string {
@@ -55,25 +60,21 @@ export function formatSelfVersionSuffix(
   return `, wireMeshCore=${getWireMeshCoreVersion()}${ccPeerSuffix}`;
 }
 
-/** One listed agent's own "agent-comms X, wire-mesh-core Y[, cc-peer Z]" summary for list_agents -- read locally (this process's own installed versions) for the requester's own entry, or from whatever deviceId last gossiped for every other listed agent. "unknown" stands in for a value neither source has (a peer that hasn't gossiped yet, or is running an agent-comms/wire-mesh-core predating this feature) -- cc-peer is omitted entirely rather than shown as "unknown", since it is only ever present at all while that specific device is actually fronting/bridging cc-peer. */
+/** One listed agent's "agent-comms X, wire-mesh-core Y[, cc-peer Z]" summary. */
 export function formatListedAgentVersions(
   store: Readonly<VersionReportStore>,
   deviceId: string,
   isSelf: boolean,
   getCcPeerVersion: (() => string | undefined) | undefined,
 ): string {
-  const agentCommsVersion = isSelf
+  const agentComms = isSelf
     ? getOwnPackageVersion()
     : store.getPeerAgentCommsVersion?.(deviceId);
-  const wireMeshCoreVersion = isSelf
+  const wireMeshCore = isSelf
     ? getWireMeshCoreVersion()
     : store.getPeerWireMeshCoreVersion?.(deviceId);
-  const ccPeerVersion = isSelf
+  const ccPeer = isSelf
     ? getCcPeerVersion?.()
     : store.getPeerCcPeerVersion?.(deviceId);
-  return [
-    `agent-comms ${agentCommsVersion ?? "unknown"}`,
-    `wire-mesh-core ${wireMeshCoreVersion ?? "unknown"}`,
-    ...(ccPeerVersion !== undefined ? [`cc-peer ${ccPeerVersion}`] : []),
-  ].join(", ");
+  return wasmFormatListedAgentVersions({ agentComms, wireMeshCore, ccPeer });
 }

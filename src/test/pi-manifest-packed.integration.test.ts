@@ -47,10 +47,15 @@ function packedPaths(): string[] {
     throw new Error(`npm pack --dry-run failed: ${result.stderr}`);
   }
   const listing: unknown = JSON.parse(result.stdout);
-  if (!Array.isArray(listing) || !isRecord(listing[0])) {
+  const entry: unknown = Array.isArray(listing)
+    ? listing[0]
+    : isRecord(listing)
+      ? Object.values(listing)[0]
+      : undefined;
+  if (!isRecord(entry)) {
     throw new Error("npm pack --dry-run printed no package listing");
   }
-  const { files } = listing[0];
+  const { files } = entry;
   if (!Array.isArray(files)) {
     throw new Error("npm pack --dry-run listing has no files");
   }

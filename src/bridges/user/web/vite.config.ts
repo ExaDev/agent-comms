@@ -26,6 +26,14 @@ function meshWorkerPlugin(): Plugin {
       await viteBuild({
         configFile: false,
         logLevel: "warn",
+        resolve: {
+          alias: {
+            "#init": path.resolve(
+              __dirname,
+              "../../../../generated/init.node.js",
+            ),
+          },
+        },
         build: {
           outDir: DIST_DIR,
           emptyOutDir: false,
@@ -58,6 +66,7 @@ export default defineConfig({
     }),
   ],
   build: {
+    target: "es2022",
     outDir: DIST_DIR,
     emptyOutDir: true,
     rollupOptions: {

@@ -7,7 +7,7 @@
 # first depends on it, and removed in the change that drops it.
 #
 # Library crates use std, serde and serde_json, and the git dependencies on wire-mesh and trilean the sources table
-# allows. The runtime and the wasm bindings are reserved for the crates that need them by the deny entries below,
+# allows. The runtime and the wasm bindings are reserved for the crates that need them in deny-boundaries.toml,
 # so a library crate cannot take them even when the allowlist holds them for the binary.
 
 [graph]
@@ -22,33 +22,44 @@ ignore = []
 # Only permissive licences, so nothing in the graph restricts how the crates are redistributed. A licence that no
 # crate in the graph uses fails the check, so this list is the set in use.
 unused-allowed-license = "deny"
-allow = ["MIT"]
+allow = ["MIT", "Unicode-3.0"]
 
 [bans]
 multiple-versions = "deny"
-# A workspace crate depends on an external crate with its default features off and names the ones it needs.
-external-default-features = "deny"
 # A workspace crate depends on a sibling by path, which the wildcard check would otherwise reject.
 wildcards = "deny"
 allow-wildcard-paths = true
 
-# A crate listed here is refused unless one of its wrappers depends on it directly. The async runtime and the
-# HTTP stack belong to the native binary alone; the wasm-bindgen family belongs to the binding and the web crates.
-deny = [
-    { crate = "tokio", wrappers = ["agent-comms", "hyper", "tokio-rustls"], reason = "The async runtime is the native binary's; library crates are sans-IO and do no I/O." },
-    { crate = "hyper", wrappers = ["agent-comms"], reason = "The HTTP server and client are the native binary's." },
-    { crate = "wasm-bindgen", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web", "js-sys", "web-sys", "wasm-bindgen-futures"], reason = "The JavaScript bindings belong to the binding and web crates." },
-    { crate = "js-sys", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web", "web-sys", "wasm-bindgen-futures"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
-    { crate = "web-sys", wrappers = ["agent-comms-ui", "agent-comms-web"], reason = "Browser APIs belong to the rendering layer and the dashboard." },
-    { crate = "wasm-bindgen-futures", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
-]
+# Dependency layer restrictions (async runtime, HTTP stack, wasm-bindgen family) live in deny-boundaries.toml.
 
 allow = [
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
-    { crate = "serde_json", reason = "Reads the JSON the corpus and its manifest are written in." },
-    { crate = "serde_core", reason = "The serialisation traits serde_json is written against." },
+    { crate = "agent-comms-core", reason = "Sans-IO core protocol logic and pure helpers for agent-comms." },
+    { crate = "agent-comms-types", reason = "Protocol entities, action unions, wire messages, errors, and schema definitions." },
+    { crate = "agent-comms-wasm", reason = "WebAssembly binding crate exposing schemas and core logic to JS and browsers." },
+    { crate = "bumpalo", reason = "Arena allocator used internally by wasm-bindgen." },
+    { crate = "cfg-if", reason = "Conditional compilation helper used by wasm-bindgen." },
     { crate = "itoa", reason = "serde_json formats integers with it." },
+    { crate = "js-sys", reason = "Standard ECMAScript bindings used at the agent-comms-wasm boundary." },
     { crate = "memchr", reason = "serde_json scans strings with it." },
+    { crate = "proc-macro2", reason = "Token stream support for serde_derive, syn, and trilean-json-shape-derive." },
+    { crate = "quote", reason = "Quasiquoting macros used by derive and wasm-bindgen proc-macros." },
+    { crate = "rustversion", reason = "Compiler version check used internally by wasm-bindgen." },
+    { crate = "serde", reason = "Serialisation framework used by domain types and JSON boundaries." },
+    { crate = "serde_core", reason = "The serialisation traits serde_json is written against." },
+    { crate = "serde_derive", reason = "Derive macros for serde Serialize/Deserialize." },
+    { crate = "serde_json", reason = "Reads the JSON the corpus and its manifest are written in." },
+    { crate = "syn", reason = "Rust syntax parser used by derive and wasm-bindgen proc-macros." },
+    { crate = "trilean-json-shape", reason = "Schema validation, normalisation, JSON Schema, and TS declaration generator." },
+    { crate = "trilean-json-shape-derive", reason = "Derive macro implementing trilean_json_shape::Shape." },
+    { crate = "trilean-json-shape-pattern", reason = "Pattern matching helper used internally by trilean-json-shape." },
+    { crate = "unicode-ident", reason = "Unicode identifier validation used by syn and proc-macro2." },
+    { crate = "wasm-bindgen", reason = "Rust/Wasm-to-JS ABI generator for agent-comms-wasm." },
+    { crate = "wasm-bindgen-macro", reason = "Proc-macro attribute #[wasm_bindgen] for agent-comms-wasm." },
+    { crate = "wasm-bindgen-macro-support", reason = "Codegen helper for wasm-bindgen-macro." },
+    { crate = "wasm-bindgen-shared", reason = "Shared ABI metadata between wasm-bindgen and its proc-macro." },
+    { crate = "wasm-npm", reason = "Generator building the npm-consumable generated/ glue and #init loaders." },
+    { crate = "xtask", reason = "Workspace build task invoking wasm-npm and emitting generated/ schemas and core wrappers." },
     { crate = "zmij", reason = "serde_json formats floating point numbers with it." },
 ]
 

@@ -696,6 +696,29 @@ function handleRequest(
     }
   }
 
+  // Emitted assets (e.g. compiled Wasm module)
+  if (url.pathname.startsWith("/assets/") && req.method === "GET") {
+    const filename = url.pathname.slice("/assets/".length);
+    const assets = frontendOrUnavailable(res);
+    if (assets === undefined) return;
+    const asset = assets.assets.get(filename);
+    if (asset !== undefined) {
+      const contentType = filename.endsWith(".wasm")
+        ? "application/wasm"
+        : filename.endsWith(".js")
+          ? "application/javascript; charset=utf-8"
+          : filename.endsWith(".css")
+            ? "text/css; charset=utf-8"
+            : "application/octet-stream";
+      res.writeHead(HTTP_OK, {
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=604800",
+      });
+      res.end(asset);
+      return;
+    }
+  }
+
   // API routes
   if (url.pathname === "/api/agents" && req.method === "GET") {
     serveRoute(req, res, async () => {

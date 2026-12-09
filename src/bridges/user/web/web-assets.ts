@@ -23,6 +23,8 @@ export interface FrontendAssets {
   manifestJson: string;
   /** The PWA icons by file name. A map, not an object: the name comes from the request path, and an object would also answer a name that is a member of every object (`constructor`, `toString`). */
   icons: ReadonlyMap<string, Buffer>;
+  /** Emitted Vite assets (such as the compiled `.wasm` module) served under `/assets/*`. */
+  assets: ReadonlyMap<string, Buffer>;
 }
 
 /** The frontend build output is absent from the directory it should be in. */
@@ -48,6 +50,30 @@ function readIfPresent(file: string): string | undefined {
     }
     throw error;
   }
+}
+
+function readAssetsDir(dir: string): ReadonlyMap<string, Buffer> {
+  const assets = new Map<string, Buffer>();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    ) {
+      return assets;
+    }
+    throw error;
+  }
+  for (const name of entries) {
+    const full = path.join(dir, name);
+    if (fs.statSync(full).isFile()) {
+      assets.set(name, fs.readFileSync(full));
+    }
+  }
+  return assets;
 }
 
 /**
@@ -77,6 +103,7 @@ export function loadFrontendAssets(assetDir: string): FrontendAssets {
       "utf-8",
     ),
     icons,
+    assets: readAssetsDir(path.join(assetDir, "assets")),
   };
 }
 

@@ -15,4 +15,5 @@ python3 -I scripts/test_check_tool_pins.py
 python3 -I scripts/check-workspace-members.py
 sh scripts/rust.sh fmt
 sh scripts/rust.sh clippy
+sh scripts/rust.sh check-wasm
 sh scripts/rust.sh test

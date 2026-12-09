@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 import { MCP_TOOL_PARAMS } from "../core/bridge.js";
 import { MeshStore } from "../core/mesh-store.js";
 import { CommsTool } from "../core/tool.js";
+import { jsonSchemaObjectToZod } from "../core/zod-adapter.js";
 import { wireTestTransport } from "./test-transport.js";
 
 const TEST_PORT = 0;
@@ -52,11 +53,13 @@ describe("what an agent is told about an unsigned connection code", () => {
   });
 
   test("the parameters the tool shows say that an unsigned code authenticates nothing", () => {
-    const { shape } = MCP_TOOL_PARAMS;
+    const { shape } = jsonSchemaObjectToZod(MCP_TOOL_PARAMS.jsonSchema);
     for (const field of [shape.code, shape.publicKey, shape.fingerprint]) {
-      expect(field.description).toBeDefined();
+      expect(field?.description).toBeDefined();
     }
-    expect(shape.code.description).toContain("bearer hint, not authentication");
-    expect(shape.fingerprint.description).toContain("unsigned code refused");
+    expect(shape.code?.description).toContain(
+      "bearer hint, not authentication",
+    );
+    expect(shape.fingerprint?.description).toContain("unsigned code refused");
   });
 });

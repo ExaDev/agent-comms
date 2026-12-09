@@ -1,0 +1,16 @@
+# Architecture boundaries separating sans-IO core crates from async I/O, HTTP, and Wasm/browser crates.
+
+[graph]
+all-features = true
+
+[bans]
+# A crate listed here is refused unless one of its wrappers depends on it directly. The async runtime and the
+# HTTP stack belong to the native binary alone; the wasm-bindgen family belongs to the binding and web crates.
+deny = [
+    { crate = "tokio", wrappers = ["agent-comms", "hyper", "tokio-rustls"], reason = "The async runtime is the native binary's; library crates are sans-IO and do no I/O." },
+    { crate = "hyper", wrappers = ["agent-comms"], reason = "The HTTP server and client are the native binary's." },
+    { crate = "wasm-bindgen", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web", "js-sys", "web-sys", "wasm-bindgen-futures"], reason = "The JavaScript bindings belong to the binding and web crates." },
+    { crate = "js-sys", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web", "web-sys", "wasm-bindgen-futures"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
+    { crate = "web-sys", wrappers = ["agent-comms-ui", "agent-comms-web"], reason = "Browser APIs belong to the rendering layer and the dashboard." },
+    { crate = "wasm-bindgen-futures", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web"], reason = "Part of the wasm-bindgen family reserved for the binding and web crates." },
+]

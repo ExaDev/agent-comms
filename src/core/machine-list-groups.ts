@@ -1,10 +1,11 @@
 /**
- * list_agents' machine grouping (agent-comms#343): the listed agents split into one group per machine, this host first, then every other machine by id, then the agents no machine proof places. Split out of tool.ts to keep that file under the repo's max-lines cap.
+ * list_agents' machine grouping (agent-comms#343), delegated to the Rust/Wasm
+ * core module (`generated/`).
  */
 
+import { groupAgentsByMachine as wasmGroupAgentsByMachine } from "../../generated/core.js";
 import type { AgentIdentity } from "./types.js";
 import type { Namer } from "./naming.js";
-import { compareCodeUnits } from "./ordering.js";
 
 /** One run of listed agents and the heading above it; no heading when nothing is grouped at all. */
 export interface AgentGroup {
@@ -12,43 +13,33 @@ export interface AgentGroup {
   agents: AgentIdentity[];
 }
 
-/** agents grouped by machine, each group keeping the agents' listed order and each heading naming its machine by the display convention (namer). machines maps device id to machine id (MeshStore.listAgentMachines); undefined on a store with no machine identity, in which case, as when no agent is placed on a machine, the list is one ungrouped run. */
+/**
+ * agents grouped by machine, keeping the agents' listed order and naming each
+ * machine heading via `namer`.
+ */
 export function groupAgentsByMachine(
   agents: readonly AgentIdentity[],
   machines: ReadonlyMap<string, string> | undefined,
   ownMachine: string | undefined,
   namer: Namer,
 ): AgentGroup[] {
-  if (
-    machines === undefined ||
-    !agents.some((agent) => machines.has(agent.id))
-  ) {
-    return [{ heading: undefined, agents: [...agents] }];
-  }
-  const byMachine = new Map<string, AgentIdentity[]>();
-  const unplaced: AgentIdentity[] = [];
+  const byId = new Map<string, AgentIdentity[]>();
   for (const agent of agents) {
-    const machine = machines.get(agent.id);
-    if (machine === undefined) {
-      unplaced.push(agent);
-      continue;
-    }
-    const group = byMachine.get(machine);
-    if (group === undefined) byMachine.set(machine, [agent]);
-    else group.push(agent);
+    const bucket = byId.get(agent.id);
+    if (bucket === undefined) byId.set(agent.id, [agent]);
+    else bucket.push(agent);
   }
-  const groups: AgentGroup[] = [...byMachine]
-    .sort(([a], [b]) => {
-      if (a === ownMachine) return -1;
-      if (b === ownMachine) return 1;
-      return compareCodeUnits(a, b);
-    })
-    .map(([machine, members]) => ({
-      heading: `Machine ${namer(machine)}${machine === ownMachine ? " (this machine)" : ""}:`,
-      agents: members,
-    }));
-  if (unplaced.length > 0) {
-    groups.push({ heading: "Machine not proven:", agents: unplaced });
-  }
-  return groups;
+  const grouped = wasmGroupAgentsByMachine(
+    agents.map((agent) => agent.id),
+    machines ?? null,
+    ownMachine ?? null,
+    namer,
+  );
+  return grouped.map((group) => ({
+    heading: group.heading,
+    agents: group.agents.flatMap((id) => {
+      const next = byId.get(id)?.shift();
+      return next === undefined ? [] : [next];
+    }),
+  }));
 }

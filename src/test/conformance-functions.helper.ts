@@ -91,7 +91,8 @@ import {
   classifyManageOutcome,
   describeRefusal,
 } from "../core/send-outcome.js";
-import type { Room } from "../core/types.js";
+import { parseStandardSchema } from "../core/zod-adapter.js";
+import type { AgentCommsSchema, AgentIdentity, Room } from "../core/types.js";
 import { CommsError } from "../core/store.js";
 import {
   AgentIdentitySchema,
@@ -197,8 +198,8 @@ function buildError(value: unknown): Error {
   return new PeerLinkError(action, str(spec.peerId), port, cause);
 }
 
-function agent(id: string): ReturnType<typeof AgentIdentitySchema.parse> {
-  return AgentIdentitySchema.parse({
+function agent(id: string): AgentIdentity {
+  return parseStandardSchema(AgentIdentitySchema, {
     id,
     version: 0,
     name: id,
@@ -369,7 +370,7 @@ type FrontendEvent = Parameters<typeof deliveryEventToMessage>[0];
 
 /** The dashboard declares its own DeliveryEvent, whose optional fields cannot hold undefined, while the schema's output type allows it; a parsed event never carries an undefined field, since an absent optional key stays absent. */
 function frontendEvent(value: unknown): FrontendEvent {
-  return DeliveryEventSchema.parse(value) as FrontendEvent;
+  return parseStandardSchema(DeliveryEventSchema, value) as FrontendEvent;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -468,7 +469,7 @@ function roomOf(value: unknown): Room {
     throw new TypeError("expected a room type");
   }
 
-  return RoomSchema.parse({
+  return parseStandardSchema(RoomSchema, {
     id: str(parts.id),
     version: 0,
     name: str(parts.name),
@@ -559,9 +560,9 @@ export const FUNCTIONS: Readonly<Record<string, CorpusFunction>> = {
     });
   },
   "bridge.formatDeliveryEvent": (event) =>
-    formatDeliveryEvent(DeliveryEventSchema.parse(event)),
+    formatDeliveryEvent(parseStandardSchema(DeliveryEventSchema, event)),
   "bridge.isActionableEvent": (event) =>
-    isActionableEvent(DeliveryEventSchema.parse(event)),
+    isActionableEvent(parseStandardSchema(DeliveryEventSchema, event)),
   "bridge.buildAction": (params) => buildAction(rec(params)),
   "default-command.resolveDefaultCommand": (args, stdinIsTerminal) =>
     resolveDefaultCommand(strings(args), bool(stdinIsTerminal)),
@@ -736,7 +737,7 @@ export const FUNCTIONS: Readonly<Record<string, CorpusFunction>> = {
   "messages.deliveryEventToMessage": (event, currentRoom) =>
     deliveryEventToMessage(frontendEvent(event), optionalString(currentRoom)),
   "messages.roomMessageToDisplay": (message) =>
-    roomMessageToDisplay(RoomMessageSchema.parse(message)),
+    roomMessageToDisplay(parseStandardSchema(RoomMessageSchema, message)),
   "ordering.compareCodeUnits": (a, b) => compareCodeUnits(str(a), str(b)),
   "ordering.compareDisplayNames": (a, b) => compareDisplayNames(str(a), str(b)),
   "project-tree.buildProjectTree": (agents, rooms) =>
@@ -824,20 +825,25 @@ export const FUNCTIONS: Readonly<Record<string, CorpusFunction>> = {
     ),
 };
 
-function toIssues(error: {
-  readonly issues: readonly {
-    readonly path: readonly PropertyKey[];
-    readonly code: string;
-    readonly message: string;
-  }[];
-}): ValidateResult {
+function validateWithStandardSchema<T>(
+  schema: AgentCommsSchema<T>,
+  input: unknown,
+): ValidateResult {
+  const result = schema["~standard"].validate(input);
+  if (result.issues === undefined) {
+    return { ok: true, value: result.value };
+  }
   return {
     ok: false,
-    issues: error.issues.map((issue) => ({
-      path: issue.path.map((step) =>
-        typeof step === "number" ? step : String(step),
-      ),
-      code: issue.code,
+    issues: result.issues.map((issue) => ({
+      path: (issue.path ?? []).map((step) => {
+        const key =
+          typeof step === "object" && step !== null && "key" in step
+            ? step.key
+            : step;
+        return typeof key === "number" ? key : String(key);
+      }),
+      code: issue.code ?? "custom",
       message: issue.message,
     })),
   };
@@ -846,20 +852,9 @@ function toIssues(error: {
 export const SCHEMAS: Readonly<
   Record<string, (input: unknown) => ValidateResult>
 > = {
-  "tool-params": (input) => {
-    const result = MCP_TOOL_PARAMS.safeParse(input);
-
-    return result.success
-      ? { ok: true, value: result.data }
-      : toIssues(result.error);
-  },
-  "comms-action": (input) => {
-    const result = CommsActionSchema.safeParse(input);
-
-    return result.success
-      ? { ok: true, value: result.data }
-      : toIssues(result.error);
-  },
+  "tool-params": (input) => validateWithStandardSchema(MCP_TOOL_PARAMS, input),
+  "comms-action": (input) =>
+    validateWithStandardSchema(CommsActionSchema, input),
 };
 
 /** Exposed for the CommsError code check the runner makes on a `throws` expectation. */

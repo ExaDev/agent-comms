@@ -56,6 +56,7 @@ import type { DeliveryEngine } from "./delivery-engine.js";
 import type { RoomVerbHandler } from "./room-router.js";
 import type { ConnectionHandle, MeshTransport } from "./transport.js";
 import { z } from "zod";
+import { standardSchemaToZod } from "./zod-adapter.js";
 import { DeliveryEventSchema, StreamingBehavior } from "./types.js";
 import type {
   AgentIdentity,
@@ -86,7 +87,9 @@ function messageIdFromParams(
 }
 
 /** room.notify's own params shape: the already-validated DeliveryEvent to deliver, and nothing else -- room.notify carries no content of its own beyond the event, unlike room.send's own message/dm fields. Not a wire-mesh-generated schema (room.notify is agent-comms' own verb, riding manage-command-params' open socket the same way the legacy opaque frame carriage always did, never a real wire-mesh CDDL type other clients need to interoperate with). */
-const RoomNotifyParamsSchema = z.object({ event: DeliveryEventSchema });
+const RoomNotifyParamsSchema = z.object({
+  event: standardSchemaToZod(DeliveryEventSchema),
+});
 
 /** The state and collaborators RoomProtocol needs from MeshStore. rooms/messages/dms/agents/dmRequestsInitiatedByMe are direct references into MeshStore's own fields; deliveryEngine is the already-constructed instance, narrowed to what a room-verb handler ever needs; revokeMemberGrant is deferred (RoomLifecycle, which owns it, doesn't exist yet when RoomProtocol is constructed -- construction order: ... -\> roomProtocol -\> roomMessaging -\> roomLifecycle -\> ...), wired the same lazy-`this`-capture way DeliveryEngine's own sendRoomRequestToMember closure is. */
 export interface RoomProtocolDeps {
@@ -166,8 +169,8 @@ export class RoomProtocol {
   ): StreamingBehavior | undefined {
     const raw = params["streaming-behavior"];
     if (raw === undefined) return undefined;
-    const result = StreamingBehavior.safeParse(raw);
-    return result.success ? result.data : undefined;
+    const result = StreamingBehavior["~standard"].validate(raw);
+    return result.issues === undefined ? result.value : undefined;
   }
 
   /**

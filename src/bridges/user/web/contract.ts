@@ -7,13 +7,20 @@
 import { z } from "zod";
 import { oc, eventIterator } from "@orpc/contract";
 import { MAX_EVENT_ID_LENGTH } from "./event-id.js";
+import { standardSchemaToZod } from "../../../core/zod-adapter.js";
 import {
-  AgentIdentitySchema,
-  RoomSchema,
-  RoomMessageSchema,
-  DmMessageSchema,
-  DeliveryEventSchema,
+  AgentIdentitySchema as RawAgentIdentitySchema,
+  RoomSchema as RawRoomSchema,
+  RoomMessageSchema as RawRoomMessageSchema,
+  DmMessageSchema as RawDmMessageSchema,
+  DeliveryEventSchema as RawDeliveryEventSchema,
 } from "../../../core/types.js";
+
+const AgentIdentitySchema = standardSchemaToZod(RawAgentIdentitySchema);
+const RoomSchema = standardSchemaToZod(RawRoomSchema);
+const RoomMessageSchema = standardSchemaToZod(RawRoomMessageSchema);
+const DmMessageSchema = standardSchemaToZod(RawDmMessageSchema);
+const DeliveryEventSchema = standardSchemaToZod(RawDeliveryEventSchema);
 
 // ---------------------------------------------------------------------------
 // Shared fragments

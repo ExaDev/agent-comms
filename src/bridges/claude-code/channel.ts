@@ -32,6 +32,7 @@ import {
   MCP_TOOL_PARAMS,
   type BridgeRunOptions,
 } from "../../core/index.js";
+import { jsonSchemaObjectToZod } from "../../core/zod-adapter.js";
 import {
   releaseIdentityLock,
   type IdentitySlot,
@@ -230,7 +231,7 @@ export async function run(options?: Readonly<BridgeRunOptions>): Promise<void> {
         'Incoming messages appear as <channel source="agent-comms"> events or [comms] Pending prefix.',
         "Use streamingBehavior on send/dm: steer (act now), followUp (act when idle), info (whenever, default).",
       ].join(" "),
-      inputSchema: MCP_TOOL_PARAMS,
+      inputSchema: jsonSchemaObjectToZod(MCP_TOOL_PARAMS.jsonSchema),
     },
     async (rawParams: unknown) => {
       const params = isRecord(rawParams) ? rawParams : {};
