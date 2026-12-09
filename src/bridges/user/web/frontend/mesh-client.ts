@@ -151,7 +151,7 @@ export class MeshClient {
   connect(): void {
     if (this.worker) return;
 
-    const worker = new SharedWorker("./mesh-worker.js");
+    const worker = new SharedWorker("./mesh-worker.js", { type: "module" });
     this.worker = worker;
 
     // Legacy protocol: kept alive on this same port specifically for its connected/disconnected broadcasts (see class docstring). "state"/"patch"/"actionResult"/"actionError" frames are ignored here -- the oRPC stream pumped below is the real source for agents/rooms now.

@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 trilean-json-shape.workspace = true
 wasm-bindgen.workspace = true
+wire-mesh-core.workspace = true
+wire-mesh-wire.workspace = true
 
 [lints]
 workspace = true

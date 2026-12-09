@@ -1065,6 +1065,268 @@ export class FileStore {{
     unwrapWave2A(wasm.fileStoreInit(this.#host, this.root));
   }}
 }}
+
+const _wave3aConstants = wasm.wave3aConstants();
+export const ROOM_MEMBER_CAPABILITY = _wave3aConstants.ROOM_MEMBER_CAPABILITY;
+export const DM_SEND_CAPABILITY = _wave3aConstants.DM_SEND_CAPABILITY;
+export const DM_SEND_SCOPE_KIND = _wave3aConstants.DM_SEND_SCOPE_KIND;
+export const DEVICE_MEMBER_CAPABILITY = _wave3aConstants.DEVICE_MEMBER_CAPABILITY;
+export const MAX_MEMBERSHIP_PROOF_LENGTH = _wave3aConstants.MAX_MEMBERSHIP_PROOF_LENGTH;
+export const MEMBERSHIP_PROOF_LIFETIME_MS = _wave3aConstants.MEMBERSHIP_PROOF_LIFETIME_MS;
+export const PROOF_REFRESH_INTERVAL_MS = _wave3aConstants.PROOF_REFRESH_INTERVAL_MS;
+export const MAX_NAME_CLAIM_LENGTH = _wave3aConstants.MAX_NAME_CLAIM_LENGTH;
+export const VERDICT_CACHE_LIMIT = _wave3aConstants.VERDICT_CACHE_LIMIT;
+
+export function encodeTokenText(token) {{
+  return wasm.encodeTokenText(token);
+}}
+
+export function decodeTokenText(text) {{
+  return unwrapWave2A(wasm.decodeTokenTextResult(text));
+}}
+
+export function groupPath(issuerDeviceId) {{
+  return wasm.groupPath(issuerDeviceId);
+}}
+
+async function collectRevocationsForTokenIds(initialIds, revocation) {{
+  const queue = [...initialIds];
+  const seen = new Set();
+  const pairs = [];
+  while (queue.length > 0) {{
+    const id = queue.shift();
+    const key = Array.from(id, (b) => b.toString(16).padStart(2, "0")).join("");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entries = await revocation.entriesFor(id);
+    const copied = [];
+    for (const entry of entries) {{
+      copied.push(entry);
+      if (entry.authorization instanceof Uint8Array) {{
+        for (const childId of wasm.collectTokenChainIdsFromBytes(entry.authorization)) {{
+          const childKey = Array.from(childId, (b) => b.toString(16).padStart(2, "0")).join("");
+          if (!seen.has(childKey)) queue.push(childId);
+        }}
+      }}
+    }}
+    pairs.push([Uint8Array.from(id), copied]);
+  }}
+  return pairs;
+}}
+
+export async function verifyRoomToken(token, options) {{
+  const chainIds = wasm.collectTokenChainIds(token);
+  const revocations = await collectRevocationsForTokenIds(chainIds, options.revocation);
+  return unwrapWave2A(
+    wasm.verifyRoomTokenResolved(
+      token,
+      options.identity.deviceId,
+      options.identity.identityKey,
+      options.clock.now(),
+      revocations,
+      options.expectedBearer,
+      options.roomPath,
+    ),
+  );
+}}
+
+export async function verifyDmSendToken(token, options) {{
+  const chainIds = wasm.collectTokenChainIds(token);
+  const revocations = await collectRevocationsForTokenIds(chainIds, options.revocation);
+  return wasm.verifyDmSendTokenResolved(
+    token,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+    options.expectedBearer,
+    options.userPrincipalDeviceId,
+  );
+}}
+
+export async function verifyDeviceMembership(token, options) {{
+  const chainIds = wasm.collectTokenChainIds(token);
+  const revocations = await collectRevocationsForTokenIds(chainIds, options.revocation);
+  return wasm.verifyDeviceMembershipResolved(
+    token,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+    options.expectedBearer,
+    options.groupIssuerId,
+  );
+}}
+
+export async function identifyGroupIssuer(token, options) {{
+  const chainIds = wasm.collectTokenChainIds(token);
+  const revocations = await collectRevocationsForTokenIds(chainIds, options.revocation);
+  return wasm.identifyGroupIssuerResolved(
+    token,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+    options.expectedBearer,
+  );
+}}
+
+export async function mintGroupMembership(options) {{
+  const prepared = wasm.prepareGroupMembershipMint(
+    options.issuer.deviceId,
+    options.issuer.identityKey,
+    options.clock.now(),
+    options.tokenId,
+    options.deviceId,
+    options.expires,
+  );
+  if (!prepared.ok) return prepared;
+  const sig = await options.issuer.sign(prepared.signingInput);
+  prepared.token[3] = Uint8Array.from(sig);
+  return {{ ok: true, token: prepared.token }};
+}}
+
+export async function admitDevice(options) {{
+  const verdict = await mintGroupMembership({{
+    issuer: options.userIdentity,
+    clock: options.clock,
+    tokenId: options.tokenId,
+    deviceId: options.deviceId,
+    expires: options.expires,
+  }});
+  if (!verdict.ok) return verdict;
+  await options.accountLedger.recordGrant(
+    "device",
+    groupPath(options.deviceId),
+    options.tokenId,
+  );
+  return verdict;
+}}
+
+export async function removeDevice(options) {{
+  const deviceHex = groupPath(options.deviceId);
+  const {{ grants: outstanding, unreadable }} =
+    await options.accountLedger.outstandingGrantsChecked("device", deviceHex);
+  const entries = [];
+  for (const {{ tokenId }} of outstanding) {{
+    const prepared = wasm.prepareRevocationEntryMint(
+      options.userIdentity.deviceId,
+      options.userIdentity.identityKey,
+      tokenId,
+      options.clock.now(),
+    );
+    const sig = await options.userIdentity.sign(prepared.signingInput);
+    prepared.entry[3] = Uint8Array.from(sig);
+    await options.revocation.record(prepared.entry, {{ identity: options.userIdentity }});
+    await options.accountLedger.recordRevocation("device", deviceHex, tokenId, prepared.entry);
+    entries.push(prepared.entry);
+  }}
+  return {{ entries, unreadable }};
+}}
+
+export async function delegateDmSendToDevice(options) {{
+  const prepared = wasm.prepareDmSendDelegationMint(
+    options.userIdentity.deviceId,
+    options.userIdentity.identityKey,
+    options.clock.now(),
+    options.tokenId,
+    options.parent,
+    options.deviceId,
+    options.remoteUserPrincipalDeviceId,
+    options.expires,
+    options.delegationsRemaining,
+  );
+  if (!prepared.ok) return prepared;
+  const sig = await options.userIdentity.sign(prepared.signingInput);
+  prepared.token[3] = Uint8Array.from(sig);
+  await options.accountLedger.recordGrant(
+    "dm",
+    groupPath(options.deviceId),
+    options.tokenId,
+  );
+  return {{ ok: true, token: prepared.token }};
+}}
+
+export async function mintMembershipProof(options) {{
+  let tokenId;
+  if (options.tokenId !== undefined) {{
+    tokenId = options.tokenId;
+  }} else if (options.host !== undefined) {{
+    tokenId = new Uint8Array(16);
+    options.host.fillRandom(tokenId);
+  }} else {{
+    tokenId = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  }}
+  const verdict = await mintGroupMembership({{
+    issuer: options.issuer,
+    clock: options.clock,
+    tokenId,
+    deviceId: options.deviceId,
+    expires: options.clock.now() + MEMBERSHIP_PROOF_LIFETIME_MS,
+  }});
+  if (!verdict.ok) {{
+    throw new CommsError(`Failed to mint a membership proof: ${{verdict.reason}}`, "MINT_FAILED");
+  }}
+  return encodeTokenText(verdict.token);
+}}
+
+export async function verifyMembershipProof(options) {{
+  const decoded = wasm.decodeMembershipProofForRevocation(options.proof);
+  if (!decoded.ok) return decoded;
+  const revocations = await collectRevocationsForTokenIds(decoded.tokenIds, options.revocation);
+  return wasm.verifyMembershipProofResolved(
+    options.proof,
+    options.deviceId,
+    options.issuerId,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+  );
+}}
+
+export async function identifyMembershipProofIssuer(options) {{
+  const decoded = wasm.decodeMembershipProofForRevocation(options.proof);
+  if (!decoded.ok) return decoded;
+  const revocations = await collectRevocationsForTokenIds(decoded.tokenIds, options.revocation);
+  return wasm.identifyMembershipProofIssuerResolved(
+    options.proof,
+    options.deviceId,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+    revocations,
+  );
+}}
+
+export async function mintNameClaim(options) {{
+  const subject = groupPath(options.issuer.deviceId);
+  const expires = options.clock.now() + options.lifetimeMs;
+  const signedBytes = wasm.nameClaimSignedBytes(subject, options.name, expires);
+  const sig = await options.issuer.sign(signedBytes);
+  return wasm.finishNameClaimMint(
+    subject,
+    options.name,
+    expires,
+    options.issuer.identityKey.alg,
+    options.issuer.identityKey["public-key"],
+    sig,
+  );
+}}
+
+export async function verifyNameClaim(options) {{
+  return wasm.verifyNameClaimSync(
+    options.claim,
+    options.subject,
+    options.identity.deviceId,
+    options.identity.identityKey,
+    options.clock.now(),
+  );
+}}
+
+export const WasmMembershipProofs = wasm.WasmMembershipProofs;
+export const WasmSelfNameClaim = wasm.WasmSelfNameClaim;
+export const WasmIssuerGrouping = wasm.WasmIssuerGrouping;
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -2064,6 +2326,378 @@ export declare class FileStore {
   deliver(agentId: string, event: DeliveryEvent): Promise<void>;
   drainDelivery(agentId: string): Promise<DeliveryEvent[]>;
   init(): Promise<void>;
+}
+
+export declare const ROOM_MEMBER_CAPABILITY: string;
+export declare const DM_SEND_CAPABILITY: string;
+export declare const DM_SEND_SCOPE_KIND: string;
+export declare const DEVICE_MEMBER_CAPABILITY: string;
+export declare const MAX_MEMBERSHIP_PROOF_LENGTH: number;
+export declare const MEMBERSHIP_PROOF_LIFETIME_MS: number;
+export declare const PROOF_REFRESH_INTERVAL_MS: number;
+export declare const MAX_NAME_CLAIM_LENGTH: number;
+export declare const VERDICT_CACHE_LIMIT: number;
+
+export interface CoreIdentityKey {
+  alg: number;
+  "public-key": Uint8Array<ArrayBuffer>;
+}
+
+export interface CoreIdentityKeyInput {
+  alg: number;
+  "public-key": Uint8Array;
+}
+
+export interface CoreCapabilityScope {
+  kind: string;
+  path?: string | undefined;
+}
+
+export interface CoreTokenClaims {
+  "token-id": Uint8Array<ArrayBuffer>;
+  issuer: Uint8Array<ArrayBuffer>;
+  "issuer-key": CoreIdentityKey;
+  bearer: Uint8Array<ArrayBuffer>;
+  capability: string;
+  scope: CoreCapabilityScope;
+  expires: number;
+  "not-before"?: number | undefined;
+  parent?: Uint8Array<ArrayBuffer> | undefined;
+  "authorised-by"?: Uint8Array<ArrayBuffer> | undefined;
+  "delegations-remaining"?: number | undefined;
+  "valid-until"?: number | undefined;
+  conditions?: Uint8Array<ArrayBuffer> | undefined;
+  "grants-capability"?: string | undefined;
+  "requests-capability"?: string | undefined;
+  [key: string]: unknown;
+}
+
+export interface CoreRevocationClaimsInput {
+  "token-id": Uint8Array;
+  issuer: Uint8Array;
+  "issuer-key": CoreIdentityKeyInput;
+  "revoked-at": number;
+  authorization?: Uint8Array | undefined;
+}
+
+export interface CoreClock {
+  now: () => number;
+}
+
+export interface CoreIdentityPort {
+  readonly deviceId: Uint8Array<ArrayBuffer>;
+  readonly identityKey: CoreIdentityKey;
+  readonly sign: (message: Uint8Array) => Promise<Uint8Array<ArrayBuffer>>;
+  readonly verify: (
+    key: CoreIdentityKey,
+    message: Uint8Array,
+    signature: Uint8Array,
+  ) => Promise<boolean>;
+  readonly deriveDeviceId: (
+    publicKey: Uint8Array,
+  ) => Promise<Uint8Array<ArrayBuffer>>;
+  readonly deriveSharedSecret?: (
+    peerKey: CoreIdentityKey,
+  ) => Promise<Uint8Array<ArrayBuffer>>;
+}
+
+export interface CoreRevocationCheck {
+  entriesFor: (
+    tokenId: Uint8Array,
+  ) => Promise<readonly CoreRevocationClaimsInput[]>;
+}
+
+export interface CoreRevocationView extends CoreRevocationCheck {
+  record: (
+    entry: CoreCapabilityToken,
+    options: { identity: CoreIdentityPort },
+  ) => Promise<unknown>;
+}
+
+export interface CoreGrantLedger {
+  recordGrant: (
+    kind: "device" | "dm",
+    subject: string,
+    tokenId: Uint8Array<ArrayBuffer>,
+  ) => Promise<void>;
+  outstandingGrantsChecked: (
+    kind: "device" | "dm",
+    subject: string,
+  ) => Promise<{
+    grants: readonly { tokenId: Uint8Array<ArrayBuffer> }[];
+    unreadable: number;
+  }>;
+  recordRevocation: (
+    kind: "device" | "dm",
+    subject: string,
+    tokenId: Uint8Array<ArrayBuffer>,
+    entry: CoreCapabilityToken,
+  ) => Promise<void>;
+}
+
+export type CoreTokenVerdictReason =
+  | "malformed"
+  | "bad_signature"
+  | "wrong_issuer"
+  | "bearer_mismatch"
+  | "expired"
+  | "not_yet_valid"
+  | "content_expired"
+  | "revoked"
+  | "delegation_exceeds_parent"
+  | "parent_invalid"
+  | "authorisation_invalid"
+  | "chain_too_deep"
+  | "chain_cycle"
+  | "conditions_invalid"
+  | "conditions_not_satisfied";
+
+export type CoreScopedTokenVerdictReason =
+  | CoreTokenVerdictReason
+  | "wrong_capability"
+  | "wrong_scope_kind"
+  | "wrong_scope_path"
+  | "wrong_chain_root";
+
+export type CoreScopedTokenVerdict =
+  | { ok: true; claims: CoreTokenClaims }
+  | { ok: false; reason: CoreScopedTokenVerdictReason };
+
+export type CoreDeviceMembershipVerdict =
+  | { ok: true; claims: CoreTokenClaims; depth: number }
+  | { ok: false; reason: CoreScopedTokenVerdictReason };
+
+export type CoreGroupIssuerVerdict =
+  | { ok: true; issuerHex: string; claims: CoreTokenClaims; depth: number }
+  | { ok: false; reason: CoreScopedTokenVerdictReason };
+
+export type CoreMintRefusalReason =
+  | "already_expired"
+  | "invalid_capability"
+  | "parent_malformed"
+  | "parent_bearer_mismatch"
+  | "expires_exceeds_parent"
+  | "scope_does_not_narrow"
+  | "capability_mismatch"
+  | "delegation_exceeds_parent"
+  | "links_exclusive"
+  | "authorisation_malformed"
+  | "authorisation_parent_forbidden"
+  | "authorisation_bearer_mismatch"
+  | "authorisation_capability_mismatch"
+  | "authorisation_scope_does_not_narrow"
+  | "authorisation_exceeds_authoriser"
+  | "authorisation_delegation_exceeds"
+  | "authorisation_conditions_not_satisfied";
+
+export type CoreMintVerdict =
+  | { ok: true; token: CoreCapabilityToken }
+  | { ok: false; reason: CoreMintRefusalReason };
+
+export declare function encodeTokenText(token: CoreCapabilityTokenInput): string;
+export declare function decodeTokenText(text: string): CoreCapabilityToken;
+export declare function groupPath(issuerDeviceId: Uint8Array): string;
+
+export declare function verifyRoomToken(
+  token: CoreCapabilityTokenInput,
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+    expectedBearer: Uint8Array;
+    roomPath: string;
+  }>,
+): Promise<CoreScopedTokenVerdict>;
+
+export declare function verifyDmSendToken(
+  token: CoreCapabilityTokenInput,
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+    expectedBearer: Uint8Array;
+    userPrincipalDeviceId: Uint8Array;
+  }>,
+): Promise<CoreScopedTokenVerdict>;
+
+export declare function verifyDeviceMembership(
+  token: CoreCapabilityTokenInput,
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+    expectedBearer: Uint8Array;
+    groupIssuerId: Uint8Array;
+  }>,
+): Promise<CoreDeviceMembershipVerdict>;
+
+export declare function identifyGroupIssuer(
+  token: CoreCapabilityTokenInput,
+  options: Readonly<{
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+    expectedBearer: Uint8Array;
+  }>,
+): Promise<CoreGroupIssuerVerdict>;
+
+export declare function mintGroupMembership(
+  options: Readonly<{
+    issuer: CoreIdentityPort;
+    clock: CoreClock;
+    tokenId: Uint8Array;
+    deviceId: Uint8Array;
+    expires: number;
+  }>,
+): Promise<CoreMintVerdict>;
+
+export declare function admitDevice(
+  options: Readonly<{
+    userIdentity: CoreIdentityPort;
+    accountLedger: CoreGrantLedger;
+    clock: CoreClock;
+    tokenId: Uint8Array<ArrayBuffer>;
+    deviceId: Uint8Array;
+    expires: number;
+  }>,
+): Promise<CoreMintVerdict>;
+
+export declare function removeDevice(
+  options: Readonly<{
+    userIdentity: CoreIdentityPort;
+    accountLedger: CoreGrantLedger;
+    clock: CoreClock;
+    revocation: CoreRevocationView;
+    deviceId: Uint8Array;
+  }>,
+): Promise<{ entries: CoreCapabilityToken[]; unreadable: number }>;
+
+export declare function delegateDmSendToDevice(
+  options: Readonly<{
+    userIdentity: CoreIdentityPort;
+    accountLedger: CoreGrantLedger;
+    clock: CoreClock;
+    tokenId: Uint8Array<ArrayBuffer>;
+    parent: CoreCapabilityTokenInput;
+    deviceId: Uint8Array;
+    remoteUserPrincipalDeviceId: Uint8Array;
+    expires: number;
+    delegationsRemaining?: number | undefined;
+  }>,
+): Promise<CoreMintVerdict>;
+
+export declare function mintMembershipProof(
+  options: Readonly<{
+    issuer: CoreIdentityPort;
+    clock: CoreClock;
+    deviceId: Uint8Array;
+    tokenId?: Uint8Array;
+    host?: HostAdapter;
+  }>,
+): Promise<string>;
+
+export type CoreMembershipProofVerdict =
+  | { ok: true; expires: number }
+  | { ok: false; reason: string };
+
+export type CoreIdentifiedMembershipProof =
+  | { ok: true; issuerHex: string; expires: number }
+  | { ok: false; reason: string };
+
+export declare function verifyMembershipProof(
+  options: Readonly<{
+    proof: string;
+    deviceId: Uint8Array;
+    issuerId: Uint8Array;
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+  }>,
+): Promise<CoreMembershipProofVerdict>;
+
+export declare function identifyMembershipProofIssuer(
+  options: Readonly<{
+    proof: string;
+    deviceId: Uint8Array;
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+    revocation: CoreRevocationCheck;
+  }>,
+): Promise<CoreIdentifiedMembershipProof>;
+
+export type CoreNameClaimVerdict =
+  | { ok: true; name: string; expires: number }
+  | { ok: false; reason: string };
+
+export declare function mintNameClaim(
+  options: Readonly<{
+    issuer: CoreIdentityPort;
+    clock: CoreClock;
+    name: string;
+    lifetimeMs: number;
+  }>,
+): Promise<string>;
+
+export declare function verifyNameClaim(
+  options: Readonly<{
+    claim: string;
+    subject: string;
+    identity: CoreIdentityPort;
+    clock: CoreClock;
+  }>,
+): Promise<CoreNameClaimVerdict>;
+
+export declare class WasmMembershipProofs {
+  constructor();
+  current(): string | undefined;
+  beginRefresh(): boolean;
+  finishRefreshOk(proof: string): void;
+  finishRefreshErr(): void;
+  checkAccountMemberCache(
+    deviceHex: string,
+    proof: string,
+    principal: string,
+    nowMs: number,
+  ): boolean | undefined;
+  recordAccountMemberVerdict(
+    deviceHex: string,
+    proof: string,
+    principal: string,
+    expiresMs?: number | undefined,
+  ): void;
+}
+
+export declare class WasmSelfNameClaim {
+  constructor();
+  current(): string | undefined;
+  setClaim(claim?: string | undefined): void;
+}
+
+export declare class WasmIssuerGrouping {
+  constructor(field: "membership" | "machine");
+  lookupVerdict(
+    proof: string,
+    deviceHex: string,
+    nowMs: number,
+  ): { hit: true; issuer?: string } | { hit: false };
+  rememberVerdict(
+    proof: string,
+    deviceHex: string,
+    issuer: string | undefined,
+    untilMs: number,
+  ): void;
+  lookupName(
+    claim: string,
+    subject: string,
+    nowMs: number,
+  ): { hit: true; name?: string } | { hit: false };
+  rememberName(
+    claim: string,
+    subject: string,
+    name: string | undefined,
+    untilMs: number,
+  ): void;
+  errorMessageFor(deviceHex: string): string;
 }
 "#
     .to_owned()

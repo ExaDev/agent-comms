@@ -450,7 +450,7 @@ fn parse_machine_options(val: &JsValue) -> Result<Option<MachineIdentityOptions>
     }))
 }
 
-fn parse_capability_token_js(val: &JsValue) -> Result<CapabilityTokenData, String> {
+pub(crate) fn parse_capability_token_js(val: &JsValue) -> Result<CapabilityTokenData, String> {
     if !Array::is_array(val) {
         return Err("expected CapabilityToken tuple array".to_owned());
     }
@@ -493,7 +493,7 @@ fn parse_capability_token_js(val: &JsValue) -> Result<CapabilityTokenData, Strin
     })
 }
 
-fn capability_token_to_js(tok: &CapabilityTokenData) -> JsValue {
+pub(crate) fn capability_token_to_js(tok: &CapabilityTokenData) -> JsValue {
     let arr = Array::new_with_length(4);
     arr.set(0, Uint8Array::from(tok.protected_header.as_slice()).into());
     let hdr = Object::new();

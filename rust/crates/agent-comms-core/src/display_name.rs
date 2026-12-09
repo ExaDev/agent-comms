@@ -79,6 +79,14 @@ fn push_json_quoted_utf16(out: &mut Vec<u16>, text: &[u16]) {
     out.push(u16::from(b'"'));
 }
 
+/// Quotes a UTF-16 slice as a JSON string matching `JSON.stringify` (including lowercase `\uXXXX`
+/// controls and lone surrogates), returning valid UTF-8.
+pub(crate) fn json_quote_utf16_to_utf8(text: &[u16]) -> String {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    push_json_quoted_utf16(&mut out, text);
+    String::from_utf16(&out).unwrap_or_else(|_| String::from_utf16_lossy(&out))
+}
+
 /// Formats local petname and self-asserted name (omitting the prefix if valid names are absent).
 #[must_use]
 pub fn format_names_utf16(petname: Option<&[u16]>, self_name: Option<&[u16]>) -> Vec<u16> {

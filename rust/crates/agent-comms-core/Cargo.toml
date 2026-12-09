@@ -12,6 +12,7 @@ publish = false
 aes.workspace = true
 aes-gcm.workspace = true
 agent-comms-types.workspace = true
+async-trait.workspace = true
 hkdf.workspace = true
 p256.workspace = true
 scrypt.workspace = true

@@ -2,8 +2,10 @@
 
 mod wave2a;
 mod wave2b;
+mod wave3a;
 pub use wave2a::*;
 pub use wave2b::*;
+pub use wave3a::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

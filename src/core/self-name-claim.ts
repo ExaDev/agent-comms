@@ -1,8 +1,9 @@
 /**
- * One grouping issuer's self display name claim (agent-comms#345 for the machine, agent-comms#359 for the user principal), kept fresh beside that issuer's proof: re-minted on the proofs' own cadence from whatever name the issuer's identity file currently holds, so a name set or cleared by any bridge on the host reaches every bridge's advert within one refresh, and the setting bridge's at once.
+ * One grouping issuer's self display name claim (agent-comms#345 for the machine, agent-comms#359 for the user principal), backed by `WasmSelfNameClaim` (`#503`).
  */
 
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
+import * as generatedCore from "../../generated/core.js";
 import type { MeshStoreIdentity } from "./mesh-store-shared.js";
 import { MEMBERSHIP_PROOF_LIFETIME_MS } from "./membership-proof.js";
 import { PROOF_REFRESH_INTERVAL_MS } from "./membership-proofs.js";
@@ -19,14 +20,14 @@ export interface SelfNameClaimDeps {
 }
 
 export class SelfNameClaim {
-  private claim: string | undefined;
+  private readonly core = new generatedCore.WasmSelfNameClaim();
   private timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(private readonly deps: Readonly<SelfNameClaimDeps>) {}
 
   /** The current claim, undefined while the issuer has no name or before the first claim is minted. */
   current(): string | undefined {
-    return this.claim;
+    return this.core.current();
   }
 
   start(): void {
@@ -43,21 +44,22 @@ export class SelfNameClaim {
     this.timer = undefined;
   }
 
-  /** Re-reads the issuer's name and re-mints its claim now; drops the claim when the issuer has no name. A failed mint is reported and the previous claim is kept until the next refresh. */
+  /** Re-reads the issuer's name and re-mints its claim now; drops the claim when the issuer has no name. */
   async refresh(): Promise<void> {
     const identity = this.deps.getIdentity();
     const name = this.deps.loadName(identity);
     if (name === undefined) {
-      this.claim = undefined;
+      this.core.setClaim(undefined);
       return;
     }
     try {
-      this.claim = await mintNameClaim({
+      const minted = await mintNameClaim({
         issuer: this.deps.issuerOf(identity),
         clock: identity.clock,
         name,
         lifetimeMs: MEMBERSHIP_PROOF_LIFETIME_MS,
       });
+      this.core.setClaim(minted);
     } catch (error) {
       this.deps.onError(
         error instanceof Error ? error : new Error(String(error)),

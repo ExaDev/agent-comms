@@ -1,5 +1,5 @@
 /**
- * This device's membership proofs under both of its grouping issuers, its user principal (agent-comms#266) and its machine (agent-comms#343), and the self display name claims of both (agent-comms#345 for the machine, agent-comms#359 for the principal), with the checks for other devices' proofs and claims and the machine grouping and names list_agents shows. Split out of MeshStore, which hands it its identity, peer id, transport and error sink.
+ * This device's membership proofs under both of its grouping issuers, its user principal (agent-comms#266) and its machine (agent-comms#343), and the self display name claims of both (agent-comms#345 for the machine, agent-comms#359 for the principal), delegating proof/claim checks and caching to the Rust-backed collaborators (`#503`).
  */
 
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
@@ -61,14 +61,14 @@ export class GroupProofs {
       listKnownDevices: () =>
         deps.requireTransport().listKnownDevices?.() ?? [],
       identify: async (claim: Readonly<{ proof: string; deviceHex: string }>) =>
-        this.identify(claim),
+        await this.identify(claim),
       getPeerId: deps.getPeerId,
       onError: deps.onError,
       verifyName: async (
         claim: Readonly<{ claim: string; subject: string }>,
       ) => {
         const { identity, clock } = deps.getIdentity();
-        return verifyNameClaim({
+        return await verifyNameClaim({
           claim: claim.claim,
           subject: claim.subject,
           identity,
@@ -125,11 +125,11 @@ export class GroupProofs {
     });
   }
 
-  /** Whether a gossiped proof shows that deviceHex belongs to the account this store holds, judged against the user principal's own proofs (MembershipProofs.isAccountMember). */
+  /** Whether a gossiped proof shows that deviceHex belongs to the account this store holds. */
   async isAccountMember(
     claim: Readonly<{ proof: string; deviceHex: string }>,
   ): Promise<boolean> {
-    return this.principal.isAccountMember(claim);
+    return await this.principal.isAccountMember(claim);
   }
 
   /** The agent/self advert fields carrying this device's current proofs, each absent until it has first been minted. */
@@ -164,41 +164,41 @@ export class GroupProofs {
     this.principalName.stop();
   }
 
-  /** Sets (or, given undefined, clears) this machine's self display name and re-mints its claim now rather than on the next refresh. Throws if the store has no identity yet. */
+  /** Sets (or, given undefined, clears) this machine's self display name and re-mints its claim now rather than on the next refresh. */
   async saveMachineName(name: string | undefined): Promise<void> {
     await saveMachineDisplayName(
       this.getIdentity().machineIdentityOptions,
       name,
     );
-    return this.machineName.refresh();
+    await this.machineName.refresh();
   }
 
-  /** Sets (or, given undefined, clears) this account's self display name and re-mints its claim now rather than on the next refresh. Throws if the store has no identity yet. */
+  /** Sets (or, given undefined, clears) this account's self display name and re-mints its claim now rather than on the next refresh. */
   async saveUserName(name: string | undefined): Promise<void> {
     await saveUserDisplayName(this.getIdentity().userIdentityOptions, name);
-    return this.principalName.refresh();
+    await this.principalName.refresh();
   }
 
   /** Whether a gossiped proof shows that issuerHex, a principal or a machine, vouches for deviceHex. */
   async verify(
     claim: Readonly<{ proof: string; deviceHex: string; issuerHex: string }>,
   ): Promise<MembershipProofVerdict> {
-    return this.principal.verify(claim);
+    return await this.principal.verify(claim);
   }
 
-  /** Which issuer a gossiped proof shows vouching for deviceHex. Verification does not depend on which issuer an instance mints under, so the principal's instance serves for both. */
+  /** Which issuer a gossiped proof shows vouching for deviceHex. */
   async identify(
     claim: Readonly<{ proof: string; deviceHex: string }>,
   ): Promise<IdentifiedMembershipProof> {
-    return this.principal.identify(claim);
+    return await this.principal.identify(claim);
   }
 
   /** The machine (hex) of each device this side can place on one, keyed by device id. */
   async machinesByDevice(): Promise<Map<string, string>> {
-    return this.machineGrouping.issuersByDevice();
+    return await this.machineGrouping.issuersByDevice();
   }
 
-  /** The self display name of each grouping issuer this side can place a device under, machines and user principals together, keyed by issuer id. The two kinds of id never collide, since each is the hash of a different key. */
+  /** The self display name of each grouping issuer this side can place a device under, machines and user principals together, keyed by issuer id. */
   async issuerNames(): Promise<Map<string, string>> {
     return new Map([
       ...(await this.machineGrouping.issuerNames()),

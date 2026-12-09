@@ -17,10 +17,11 @@ pub use entities::{
 };
 pub use errors::{
     CODE_AGENT_NOT_FOUND, CODE_AMBIGUOUS_ROOM_NAME, CODE_INVALID_BUNDLE, CODE_INVALID_NAME,
-    CODE_INVALID_POLICY, CODE_NOT_INVITED, CODE_NOT_MEMBER, CODE_NOT_OWNER, CODE_ROOM_EXISTS,
-    CODE_ROOM_NOT_FOUND, CODE_WEAK_PASSPHRASE, CODE_WRONG_PASSPHRASE, CommsError,
-    InvalidToolParamsError, MAX_DISPLAY_NAME_LENGTH, SchemaIssue, parse_display_name,
-    parse_display_name_utf16, require_agent_name, require_display_name,
+    CODE_INVALID_POLICY, CODE_INVALID_TOKEN, CODE_MINT_FAILED, CODE_NOT_INVITED, CODE_NOT_MEMBER,
+    CODE_NOT_OWNER, CODE_ROOM_EXISTS, CODE_ROOM_NOT_FOUND, CODE_WEAK_PASSPHRASE,
+    CODE_WRONG_PASSPHRASE, CommsError, InvalidToolParamsError, MAX_DISPLAY_NAME_LENGTH,
+    SchemaIssue, parse_display_name, parse_display_name_utf16, require_agent_name,
+    require_display_name,
 };
 pub use iso_timestamp::{format_iso_timestamp_ms, is_iso_timestamp, parse_iso_timestamp_ms};
 pub use map::OrderedMap;

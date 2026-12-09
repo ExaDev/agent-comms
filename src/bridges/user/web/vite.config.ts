@@ -25,24 +25,20 @@ function meshWorkerPlugin(): Plugin {
     async writeBundle() {
       await viteBuild({
         configFile: false,
+        publicDir: false,
         logLevel: "warn",
-        resolve: {
-          alias: {
-            "#init": path.resolve(
-              __dirname,
-              "../../../../generated/init.node.js",
-            ),
-          },
-        },
         build: {
+          target: "es2022",
           outDir: DIST_DIR,
           emptyOutDir: false,
           minify: true,
-          lib: {
-            entry: path.join(FRONTEND_DIR, "mesh-worker.ts"),
-            formats: ["iife"],
-            name: "AgentCommsMeshWorker",
-            fileName: () => "mesh-worker.js",
+          rollupOptions: {
+            input: path.join(FRONTEND_DIR, "mesh-worker.ts"),
+            output: {
+              format: "es",
+              entryFileNames: "mesh-worker.js",
+              assetFileNames: "assets/[name][extname]",
+            },
           },
         },
       });

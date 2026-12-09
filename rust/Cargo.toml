@@ -20,6 +20,7 @@ aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
+async-trait = { version = "0.1", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 js-sys = { version = "0.3.107", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }

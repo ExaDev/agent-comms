@@ -57,6 +57,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "agent-comms-types",
+ "async-trait",
  "hkdf",
  "p256",
  "scrypt",
@@ -90,6 +91,8 @@ dependencies = [
  "serde_json",
  "trilean-json-shape",
  "wasm-bindgen",
+ "wire-mesh-core",
+ "wire-mesh-wire",
 ]
 
 [[package]]
