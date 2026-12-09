@@ -228,8 +228,8 @@ importers:
         specifier: 1.1.4
         version: 1.1.4(@mantine/core@9.6.1(@mantine/hooks@9.6.1(react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       wire-mesh-core:
-        specifier: 4.4.1
-        version: 4.4.1
+        specifier: 4.4.2
+        version: 4.4.2
       ws:
         specifier: 8.21.1
         version: 8.21.1
@@ -6487,8 +6487,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  wire-mesh-core@4.4.1:
-    resolution: {integrity: sha512-jokmppG0a/HIAROO/OSbUasLScxhjna/usMiXcPM53PTzGcolZzBwI/ekJgoSS3aGfzk//zLvRaRb5ccz0bJQg==}
+  wire-mesh-core@4.4.2:
+    resolution: {integrity: sha512-jdb4SG2BIZ2mh6Va/6tANAiYLPTGU+IIfOGdde06cAYDZLAGGUqn+eagJ9XFrU2T7Bt9M8ZIENOwF1i+Nn9sog==}
 
   word-wrap@1.2.5:
     resolution: {integrity: sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==}
@@ -6641,6 +6641,9 @@ packages:
 
   zod@4.6.6:
     resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
+
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
   zwitch@2.0.4:
     resolution: {integrity: sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==}
@@ -10000,11 +10003,11 @@ snapshots:
 
   ccount@2.0.1: {}
 
-  cddl.js@2.0.0(zod@4.6.6):
+  cddl.js@2.0.0(zod@4.6.7):
     dependencies:
       camelcase: 9.0.0
       cbor2: 2.3.0
-      zod: 4.6.6
+      zod: 4.6.7
 
   chai@6.2.2: {}
 
@@ -13523,12 +13526,12 @@ snapshots:
       siginfo: 2.0.0
       stackback: 0.0.2
 
-  wire-mesh-core@4.4.1:
+  wire-mesh-core@4.4.2:
     dependencies:
       cbor2: 2.3.0
-      cddl.js: 2.0.0(zod@4.6.6)
+      cddl.js: 2.0.0(zod@4.6.7)
       trilean: 1.6.2
-      zod: 4.6.6
+      zod: 4.6.7
 
   word-wrap@1.2.5: {}
 
@@ -13721,5 +13724,7 @@ snapshots:
   zod@4.6.5: {}
 
   zod@4.6.6: {}
+
+  zod@4.6.7: {}
 
   zwitch@2.0.4: {}
