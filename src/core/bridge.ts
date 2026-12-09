@@ -33,89 +33,173 @@ const RoomTypeEnum = z.enum(["public", "private", "secret"]);
 const MeshVisibilityEnum = z.enum(["discoverable", "quiet", "dark"]);
 
 export const MCP_TOOL_PARAMS = z.object({
-  action: z.enum([
-    "register",
-    "update",
-    "whoami",
-    "web_url",
-    "create_room",
-    "list_rooms",
-    "join_room",
-    "leave_room",
-    "send",
-    "dm",
-    "list_agents",
-    "read_room",
-    "invite",
-    "decline_invite",
-    "kick",
-    "destroy_room",
-    "mesh_connect",
-    "mesh_accept",
-    "mesh_reject",
-    "mesh_pending",
-    "room_accept",
-    "room_reject",
-    "room_pending",
-    "capability_accept",
-    "capability_reject",
-    "capability_pending",
-    "mesh_discover",
-    "mesh_advertise",
-    "mesh_unadvertise",
-    "mesh_interfaces",
-    "lan_web_uis",
-    "mesh_listen",
-    "mesh_unlisten",
-    "mesh_listeners",
-    "mesh_set_visibility",
-    "mesh_get_visibility",
-    "gateway_trust",
-    "gateway_untrust",
-    "gateway_list_trusted",
-    "petname_set",
-    "petname_clear",
-    "petname_list",
-    "machine_name",
-    "principal_name",
-    "dm_admit",
-    "dm_use_grant",
-    "dm_revoke",
-    "gateway_generate_connection_code",
-    "gateway_redeem_connection_code",
-    "query_version",
-    "mesh_graph",
-    "mesh_trace",
-  ]),
-  name: z.string().optional(),
-  visibility: VisibilityEnum.optional(),
-  tags: z.array(z.string()).optional(),
-  status: StatusEnum.optional(),
-  room: z.string().optional(),
-  type: RoomTypeEnum.optional(),
-  description: z.string().optional(),
-  target: z.string().optional(),
-  content: z.string().optional(),
-  agent: z.string().optional(),
-  since: z.string().optional(),
-  replyTo: z.string().optional(),
-  reason: z.string().optional(),
-  method: z.string().optional(),
-  host: z.string().optional(),
-  port: z.number().optional(),
-  policy: z.string().optional(),
-  adapter: z.string().optional(),
-  id: z.string().optional(),
-  meshVisibility: MeshVisibilityEnum.optional(),
-  connectionId: z.string().optional(),
-  requesterId: z.string().optional(),
-  streamingBehavior: z.enum(["steer", "followUp", "info"]).optional(),
-  requestId: z.string().optional(),
-  capability: z.string().optional(),
-  expires: z.number().optional(),
-  delegationsRemaining: z.number().optional(),
+  action: z
+    .enum([
+      "register",
+      "update",
+      "whoami",
+      "web_url",
+      "create_room",
+      "list_rooms",
+      "join_room",
+      "leave_room",
+      "send",
+      "dm",
+      "list_agents",
+      "read_room",
+      "invite",
+      "decline_invite",
+      "kick",
+      "destroy_room",
+      "mesh_connect",
+      "mesh_accept",
+      "mesh_reject",
+      "mesh_pending",
+      "room_accept",
+      "room_reject",
+      "room_pending",
+      "capability_accept",
+      "capability_reject",
+      "capability_pending",
+      "mesh_discover",
+      "mesh_advertise",
+      "mesh_unadvertise",
+      "mesh_interfaces",
+      "lan_web_uis",
+      "mesh_listen",
+      "mesh_unlisten",
+      "mesh_listeners",
+      "mesh_set_visibility",
+      "mesh_get_visibility",
+      "gateway_trust",
+      "gateway_untrust",
+      "gateway_list_trusted",
+      "petname_set",
+      "petname_clear",
+      "petname_list",
+      "machine_name",
+      "principal_name",
+      "dm_admit",
+      "dm_use_grant",
+      "dm_revoke",
+      "gateway_generate_connection_code",
+      "gateway_redeem_connection_code",
+      "query_version",
+      "mesh_graph",
+      "mesh_trace",
+    ])
+    .describe("Action to perform"),
+  name: z
+    .string()
+    .optional()
+    .describe(
+      "Agent display name (register/update/mesh_advertise), petname label (petname_set), or human label (machine_name/principal_name)",
+    ),
+  visibility: VisibilityEnum.optional().describe(
+    "Visibility to other agents (for register/update)",
+  ),
+  tags: z
+    .array(z.string())
+    .optional()
+    .describe("Agent capability tags (for register/update)"),
+  status: StatusEnum.optional().describe("Agent status (for update)"),
+  room: z.string().optional().describe("Room name or path"),
+  type: RoomTypeEnum.optional().describe("Room type (for create_room)"),
+  description: z
+    .string()
+    .optional()
+    .describe("Room description (for create_room)"),
+  target: z
+    .string()
+    .optional()
+    .describe(
+      "Target room or agent ID (for send/dm/dm_admit/dm_use_grant/dm_revoke/mesh_trace)",
+    ),
+  content: z.string().optional().describe("Message content (for send/dm)"),
+  agent: z.string().optional().describe("Target agent ID (for invite/kick/dm)"),
+  since: z
+    .string()
+    .optional()
+    .describe("ISO-8601 timestamp to read messages since (for read_room)"),
+  replyTo: z.string().optional().describe("Message ID to reply to (for send)"),
+  reason: z
+    .string()
+    .optional()
+    .describe(
+      "Reason for refusal/decline (for decline_invite/mesh_reject/room_reject/capability_reject)",
+    ),
+  method: z
+    .string()
+    .optional()
+    .describe("Discovery backend name (for mesh_discover/mesh_advertise)"),
+  host: z
+    .string()
+    .optional()
+    .describe("Host to connect to (mesh_connect) or bind (mesh_listen)"),
+  port: z
+    .number()
+    .optional()
+    .describe(
+      "Port to connect to (mesh_connect) or advertise/listen on (mesh_advertise/mesh_listen)",
+    ),
+  policy: z
+    .string()
+    .optional()
+    .describe("Connection policy (for mesh_connect/mesh_listen)"),
+  adapter: z
+    .string()
+    .optional()
+    .describe(
+      "Discovery adapter name (for mesh_advertise/mesh_set_visibility)",
+    ),
+  id: z
+    .string()
+    .optional()
+    .describe(
+      "Advertisement or listener ID (for mesh_unadvertise/mesh_unlisten)",
+    ),
+  meshVisibility: MeshVisibilityEnum.optional().describe(
+    "Mesh discovery visibility (for mesh_set_visibility)",
+  ),
+  connectionId: z
+    .string()
+    .optional()
+    .describe("Pending connection ID (for mesh_accept/mesh_reject)"),
+  requesterId: z
+    .string()
+    .optional()
+    .describe("Requester agent/device ID (for room_accept/room_reject)"),
+  streamingBehavior: z
+    .enum(["steer", "followUp", "info"])
+    .optional()
+    .describe(
+      "Delivery timing hint: steer (act now), followUp (act when idle), info (whenever convenient)",
+    ),
+  requestId: z
+    .string()
+    .optional()
+    .describe(
+      "Capability request ID (for capability_accept/capability_reject)",
+    ),
+  capability: z
+    .string()
+    .optional()
+    .describe("Capability name (for capability_accept)"),
+  expires: z
+    .number()
+    .optional()
+    .describe("Delegation expiry epoch ms (for capability_accept)"),
+  delegationsRemaining: z
+    .number()
+    .optional()
+    .describe("Allowed further delegations (for capability_accept)"),
   /** A remote gateway's own device-id (hex), for gateway_trust/gateway_untrust, for gateway_redeem_connection_code (the code's own embedded deviceId field), and the device-id petname_set/petname_clear label. */
-  device: z.string().optional(),
+  device: z
+    .string()
+    .optional()
+    .describe(
+      "Remote gateway device-id (hex), for gateway_trust/gateway_untrust, gateway_redeem_connection_code (the code's own embedded deviceId field), query_version, and petname_set/petname_clear",
+    ),
   /** The connection code's own nonce (gateway_redeem_connection_code). */
   code: z
     .string()
@@ -124,11 +208,24 @@ export const MCP_TOOL_PARAMS = z.object({
       "gateway_redeem_connection_code: the code's nonce. This tool redeems only a signed code, and only when publicKey or fingerprint names the signer you already trust, because an unsigned connection code is a bearer hint, not authentication: it names whatever device-id its text says, whoever wrote it. It refuses any other code, and only a person can redeem one by running `agent-comms gateway redeem` in a terminal; tell the person, never try to work round the refusal.",
     ),
   /** ISO-8601 expiry for gateway_generate_connection_code's ttlMs override, or the redeemed code's own expiresAt field for gateway_redeem_connection_code. */
-  expiresAt: z.string().optional(),
+  expiresAt: z
+    .string()
+    .optional()
+    .describe(
+      "ISO-8601 expiry for gateway_generate_connection_code's ttlMs override, or the redeemed code's own expiresAt field for gateway_redeem_connection_code",
+    ),
   /** ttlMs override for gateway_generate_connection_code; defaults to DEFAULT_CONNECTION_CODE_TTL_MS when omitted. */
-  ttlMs: z.number().optional(),
+  ttlMs: z
+    .number()
+    .optional()
+    .describe("TTL in ms override for gateway_generate_connection_code"),
   /** Armored PGP private key to sign a generated code with (gateway_generate_connection_code), or armored PGP public key to verify a redeemed code's signature against (gateway_redeem_connection_code). Both are supplied per call -- agent-comms never generates, stores, or manages PGP key material itself. */
-  privateKey: z.string().optional(),
+  privateKey: z
+    .string()
+    .optional()
+    .describe(
+      "Armored PGP private key to sign a generated code with (gateway_generate_connection_code)",
+    ),
   publicKey: z
     .string()
     .optional()
@@ -136,7 +233,12 @@ export const MCP_TOOL_PARAMS = z.object({
       "gateway_redeem_connection_code: armored PGP public key to verify the code's signature against. Required (or fingerprint) for this tool to redeem a code, and it makes an unsigned code refused.",
     ),
   /** Passphrase for privateKey, if it is passphrase-protected (gateway_generate_connection_code). */
-  passphrase: z.string().optional(),
+  passphrase: z
+    .string()
+    .optional()
+    .describe(
+      "Passphrase for privateKey when passphrase-protected (gateway_generate_connection_code)",
+    ),
   /** The redeemed code's own signature field (gateway_redeem_connection_code), or a PGP fingerprint the caller already independently trusts, used either to pin a supplied publicKey or to fetch one from a keyserver when publicKey is omitted. */
   signature: z
     .string()
@@ -151,13 +253,31 @@ export const MCP_TOOL_PARAMS = z.object({
       "gateway_redeem_connection_code: a PGP fingerprint you already trust. Required (or publicKey) for this tool to redeem a code, and it makes an unsigned code refused; the signing key must match it.",
     ),
   /** For gateway_trust/gateway_untrust (and dm_admit, where `target` names it): when true, the id names a user principal (agent-comms#187) rather than a bare remote device-id (agent-comms#193). */
-  principal: z.boolean().optional(),
+  principal: z
+    .boolean()
+    .optional()
+    .describe(
+      "For gateway_trust/gateway_untrust (and dm_admit, where target names it): when true, the id names a user principal rather than a bare remote device-id",
+    ),
   /** For gateway_trust/gateway_untrust: when true, the id names a machine (agent-comms#343), whose devices (every bridge one OS account runs on that host) are trusted or revoked at once. */
-  machine: z.boolean().optional(),
+  machine: z
+    .boolean()
+    .optional()
+    .describe(
+      "For gateway_trust/gateway_untrust: when true, the id names a machine whose devices are trusted or revoked together",
+    ),
   /** The dm:send grant text dm_admit returned, presented by dm_use_grant. */
-  grant: z.string().optional(),
+  grant: z
+    .string()
+    .optional()
+    .describe("The dm:send grant text returned by dm_admit (for dm_use_grant)"),
   /** How long mesh_trace waits for a path.trace response before giving up (agent-comms#199). */
-  timeoutMs: z.number().optional(),
+  timeoutMs: z
+    .number()
+    .optional()
+    .describe(
+      "How long mesh_trace waits for a path.trace response before giving up (ms)",
+    ),
 });
 
 export type ToolParams = z.infer<typeof MCP_TOOL_PARAMS>;
