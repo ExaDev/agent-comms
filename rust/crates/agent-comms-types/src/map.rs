@@ -1,7 +1,9 @@
 //! Insertion-ordered string-keyed map supporting both [`trilean_json_shape::Shape`] and [`serde::Serialize`].
 
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use trilean_json_shape::{Class, Issues, Map, Path, Registry, Shape, ShapeDef, Value};
 
@@ -27,6 +29,11 @@ impl<T> OrderedMap<T> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    #[must_use]
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut T> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
     pub fn set(&mut self, key: impl Into<String>, value: T) {
         let key = key.into();
         if let Some((_, slot)) = self.0.iter_mut().find(|(k, _)| *k == key) {
@@ -34,6 +41,11 @@ impl<T> OrderedMap<T> {
         } else {
             self.0.push((key, value));
         }
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<T> {
+        let idx = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(idx).1)
     }
 }
 
@@ -57,6 +69,30 @@ impl<T: Serialize> Serialize for OrderedMap<T> {
             map.serialize_entry(key, value)?;
         }
         map.end()
+    }
+}
+
+struct OrderedMapVisitor<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for OrderedMapVisitor<T> {
+    type Value = OrderedMap<T>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut map = OrderedMap::default();
+        while let Some((key, value)) = access.next_entry::<String, T>()? {
+            map.set(key, value);
+        }
+        Ok(map)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OrderedMap<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(OrderedMapVisitor(std::marker::PhantomData))
     }
 }
 

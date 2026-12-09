@@ -1327,6 +1327,83 @@ export async function verifyNameClaim(options) {{
 export const WasmMembershipProofs = wasm.WasmMembershipProofs;
 export const WasmSelfNameClaim = wasm.WasmSelfNameClaim;
 export const WasmIssuerGrouping = wasm.WasmIssuerGrouping;
+
+export const WasmOfflineOrderTracker = wasm.WasmOfflineOrderTracker;
+export const WasmReceiverSetIndex = wasm.WasmReceiverSetIndex;
+export const detailsShared = wasm.detailsShared;
+export const identityCacheKey = wasm.identityCacheKey;
+export function planRegisterAgent(opts, existingCachedId, peerId, startedAt) {{
+  return unwrapComms(wasm.planRegisterAgent(opts, existingCachedId, peerId, startedAt));
+}}
+export function planUpdateAgent(existing, id, patch) {{
+  return unwrapComms(wasm.planUpdateAgent(existing, id, patch));
+}}
+export const selectAgent = wasm.selectAgent;
+export const selectVisibleAgents = wasm.selectVisibleAgents;
+export const planSetAgentOffline = wasm.planSetAgentOffline;
+
+export const PROBE_INTERVAL_MS = wasm.probeIntervalMs();
+export const OFFLINE_PURGE_THRESHOLD_MS = wasm.offlinePurgeThresholdMs();
+export const findDeadActiveAgents = wasm.findDeadActiveAgents;
+export const findPurgeableOfflineAgents = wasm.findPurgeableOfflineAgents;
+
+export const WasmConnectionApproval = wasm.WasmConnectionApproval;
+export const buildConnectToRemote = wasm.buildConnectToRemote;
+export const buildSelfPeerInfo = wasm.buildSelfPeerInfo;
+
+export const formatNameFor = wasm.formatNameFor;
+export const plainNamer = wasm.plainNamer;
+export const idWithNames = wasm.idWithNames;
+export function validateMachineName(name) {{
+  const value = unwrapComms(wasm.validateMachineName(name));
+  return value === null ? undefined : value;
+}}
+export function validatePrincipalName(name) {{
+  const value = unwrapComms(wasm.validatePrincipalName(name));
+  return value === null ? undefined : value;
+}}
+export const mergeSelfNames = wasm.mergeSelfNames;
+export const collectNameParts = wasm.collectNameParts;
+export const WasmResolvedNamer = wasm.WasmResolvedNamer;
+
+export const namingUnavailable = wasm.namingUnavailable;
+export const formatPetnameSet = wasm.formatPetnameSet;
+export const formatPetnameClear = wasm.formatPetnameClear;
+export const formatPetnameList = wasm.formatPetnameList;
+export const formatMachineName = wasm.formatMachineName;
+export const formatPrincipalName = wasm.formatPrincipalName;
+
+export const LAN_WEB_UI_STALE_AFTER_MS = wasm.lanWebUiStaleAfterMs();
+export const WasmLanWebUis = wasm.WasmLanWebUis;
+export const formatLanWebUisAction = wasm.formatLanWebUisAction;
+
+export const abbreviateCwd = wasm.abbreviateCwd;
+export const renderAgentList = wasm.renderAgentList;
+
+export const MAX_LOCAL_DELIVERY_DEDUP_KEYS = wasm.maxLocalDeliveryDedupKeys();
+export const deliveryQueueEvictCount = wasm.deliveryQueueEvictCount;
+export const canonicalEventKey = wasm.canonicalEventKey;
+export const mergeRoomRecords = wasm.mergeRoomRecords;
+export const refreshRoomMembership = wasm.refreshRoomMembership;
+export const recordRoomMemberOp = wasm.recordRoomMemberOp;
+export const planPresenceAdvert = wasm.planPresenceAdvert;
+export const planAgentUpsert = wasm.planAgentUpsert;
+export const planAgentOffline = wasm.planAgentOffline;
+export const planRoomUpsert = wasm.planRoomUpsert;
+export const planApplyPatchDelivery = wasm.planApplyPatchDelivery;
+export const planFireLocalDelivery = wasm.planFireLocalDelivery;
+export const planDeliverToMemberRoute = wasm.planDeliverToMemberRoute;
+export const planDeliverToRoom = wasm.planDeliverToRoom;
+export const planNotifyRoomsOfStatus = wasm.planNotifyRoomsOfStatus;
+export function planNotifyRoomsOfNameChange(peerId, agentId, oldName, newName, subscribedRooms) {{
+  return unwrapComms(
+    wasm.planNotifyRoomsOfNameChange(peerId, agentId, oldName, newName, subscribedRooms),
+  );
+}}
+export const planEmitDeliveryStatus = wasm.planEmitDeliveryStatus;
+export const planMarkRead = wasm.planMarkRead;
+export const planDrainDelivery = wasm.planDrainDelivery;
+export const planStateSync = wasm.planStateSync;
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -1362,6 +1439,7 @@ fn core_dts() -> String {
   MeshMessage,
   MessageDelivery,
   NetworkInterface,
+  PeerInfo,
   Room,
   RoomMessage,
   RoomType,
@@ -2699,6 +2777,387 @@ export declare class WasmIssuerGrouping {
   ): void;
   errorMessageFor(deviceHex: string): string;
 }
+
+export declare class WasmOfflineOrderTracker {
+  constructor();
+  setStatus(agentId: string, offline: boolean): void;
+  delete(agentId: string): void;
+  clear(): void;
+  oldestFirst(): string[];
+}
+
+export declare class WasmReceiverSetIndex {
+  constructor();
+  add(): number;
+  remove(tokenId: number): boolean;
+  hasAny(hasPrimary: boolean): boolean;
+  isEmpty(): boolean;
+  snapshot(): number[];
+}
+
+export declare function detailsShared(agent: Readonly<AgentIdentity>): boolean;
+export declare function identityCacheKey(harness: string, cwd: string): string;
+export declare function planRegisterAgent(
+  opts: Readonly<{
+    name: string;
+    harness: string;
+    cwd: string;
+    pid: number;
+    visibility: Visibility;
+    tags: readonly string[];
+  }>,
+  existingCachedId: string | undefined,
+  peerId: string,
+  startedAt: string,
+):
+  | {
+      readonly kind: "create";
+      readonly validatedName: string;
+      readonly identityKey: string;
+      readonly agent: AgentIdentity;
+    }
+  | {
+      readonly kind: "update";
+      readonly existingId: string;
+      readonly validatedName: string;
+    };
+export declare function planUpdateAgent(
+  existing: Readonly<AgentIdentity> | undefined,
+  id: string,
+  patch: Readonly<{
+    name?: string | undefined;
+    visibility?: Visibility | undefined;
+    status?: AgentStatus | undefined;
+    tags?: readonly string[] | undefined;
+    pid?: number | undefined;
+  }>,
+): {
+  readonly updatedAgent: AgentIdentity;
+  readonly nameChange?: { readonly oldName: string; readonly newName: string } | undefined;
+  readonly statusChange?: AgentStatus | undefined;
+};
+export declare function selectAgent(
+  local: Readonly<AgentIdentity> | undefined,
+  knownDevices: ReadonlyArray<Readonly<{ deviceId: string; advert: object }>>,
+  nowMs: number,
+  presenceStaleAfterMs: number,
+  id: string,
+): AgentIdentity | undefined;
+export declare function selectVisibleAgents(
+  localAgents: ReadonlyArray<Readonly<AgentIdentity>>,
+  knownDevices: ReadonlyArray<Readonly<{ deviceId: string; advert: object }>>,
+  nowMs: number,
+  presenceStaleAfterMs: number,
+  requesterId: string,
+): AgentIdentity[];
+export declare function planSetAgentOffline(
+  existing: Readonly<AgentIdentity> | undefined,
+  id: string,
+  ownerPeerId: string,
+): { readonly apply: boolean; readonly broadcast: boolean };
+
+export declare const PROBE_INTERVAL_MS: number;
+export declare const OFFLINE_PURGE_THRESHOLD_MS: number;
+export declare function findDeadActiveAgents(
+  agents: ReadonlyArray<Readonly<AgentIdentity>>,
+  isAliveFn: (pid: number) => boolean,
+): string[];
+export declare function findPurgeableOfflineAgents(
+  agents: ReadonlyArray<Readonly<AgentIdentity>>,
+  nowMs: number,
+): string[];
+
+export interface CorePendingInboundConnection {
+  connectionId: string;
+  peerId: string;
+  dataPort: number;
+  name: string;
+  fingerprint: string;
+}
+
+export declare class WasmConnectionApproval {
+  constructor();
+  handleConnectionRequest(
+    connectionId: string,
+    req: Readonly<{ peerId: string; dataPort: number; name: string; fingerprint: string }>,
+  ): DeliveryEvent;
+  acceptConnection(connectionId: string): CorePendingInboundConnection;
+  rejectConnection(connectionId: string): CorePendingInboundConnection;
+  listPendingConnections(): CorePendingInboundConnection[];
+}
+
+export declare function buildConnectToRemote(
+  host: string,
+  port: number,
+  peerId: string,
+  dataPort: number,
+  localAgentName: string | undefined,
+): {
+  readonly host: string;
+  readonly port: number;
+  readonly peerId: string;
+  readonly dataPort: number;
+  readonly name: string;
+  readonly fingerprint: string;
+};
+export declare function buildSelfPeerInfo(
+  peerId: string,
+  dataPort: number,
+  startedAt: string,
+): PeerInfo;
+
+export interface CoreDisplayNameParts {
+  id: string;
+  petname?: string | undefined;
+  selfName?: string | undefined;
+}
+
+export declare function formatNameFor(
+  parts: Readonly<CoreDisplayNameParts>,
+  besideFullId?: boolean | undefined,
+): string;
+export declare function plainNamer(
+  id: string,
+  options?: Readonly<{ selfName?: string | undefined; besideFullId?: boolean | undefined }> | undefined,
+): string;
+export declare function idWithNames(id: string, namesBesideFullId: string): string;
+export declare function validateMachineName(name: string | undefined): string | undefined;
+export declare function validatePrincipalName(name: string | undefined): string | undefined;
+export declare function mergeSelfNames(
+  issuerNames: ReadonlyArray<readonly [string, string]>,
+  agents: ReadonlyArray<Readonly<{ id: string; name: string }>>,
+): Array<[string, string]>;
+export declare function collectNameParts(
+  petnames: ReadonlyArray<readonly [string, string]>,
+  selfNames: ReadonlyArray<readonly [string, string]>,
+): CoreDisplayNameParts[];
+
+export declare class WasmResolvedNamer {
+  constructor(
+    petnames: ReadonlyArray<readonly [string, string]>,
+    selfNames: ReadonlyArray<readonly [string, string]>,
+  );
+  format(
+    id: string,
+    options?: Readonly<{ selfName?: string | undefined; besideFullId?: boolean | undefined }> | undefined,
+  ): string;
+}
+
+export interface CoreToolActionResult {
+  content: string;
+  isError: boolean;
+}
+
+export declare function namingUnavailable(): CoreToolActionResult;
+export declare function formatPetnameSet(device: string, label: string): CoreToolActionResult;
+export declare function formatPetnameClear(device: string, cleared: boolean): CoreToolActionResult;
+export declare function formatPetnameList(
+  entries: ReadonlyArray<readonly [string, string]>,
+): CoreToolActionResult;
+export declare function formatMachineName(name: string | undefined): CoreToolActionResult;
+export declare function formatPrincipalName(name: string | undefined): CoreToolActionResult;
+
+export declare const LAN_WEB_UI_STALE_AFTER_MS: number;
+export interface CoreLanWebUiEntry {
+  peerId: string;
+  host: string;
+  webPort: number;
+  heardAtMs: number;
+}
+
+export declare class WasmLanWebUis {
+  constructor();
+  record(peerId: string, host: string, webPort: number, nowMs: number): CoreLanWebUiEntry;
+  list(nowMs: number): CoreLanWebUiEntry[];
+}
+
+export declare function formatLanWebUisAction(
+  entries: ReadonlyArray<readonly [Readonly<CoreLanWebUiEntry>, string]> | undefined,
+): CoreToolActionResult;
+
+export declare function abbreviateCwd(cwd: string, homeDir: string): string;
+export declare function renderAgentList(
+  input: Readonly<{
+    agents: ReadonlyArray<Readonly<AgentIdentity>>;
+    selfId: string;
+    homeDir: string;
+    agentNamesBesideId: Readonly<Record<string, string>>;
+    cachedDetails: Readonly<
+      Record<string, Readonly<{ cwd: string; roomPaths: readonly string[] }>>
+    >;
+    versions: Readonly<
+      Record<
+        string,
+        Readonly<{
+          agentComms?: string | undefined;
+          wireMeshCore?: string | undefined;
+          ccPeer?: string | undefined;
+        }>
+      >
+    >;
+    machines?: Readonly<Record<string, string>> | undefined;
+    ownMachine?: string | undefined;
+    machineLabels: Readonly<Record<string, string>>;
+  }>,
+): CoreToolActionResult;
+
+export declare const MAX_LOCAL_DELIVERY_DEDUP_KEYS: number;
+export declare function deliveryQueueEvictCount(queueLen: number): number;
+export declare function canonicalEventKey(event: Readonly<DeliveryEvent>): string;
+export declare function mergeRoomRecords(
+  existing: Readonly<Room> | undefined,
+  incoming: Readonly<Room>,
+): Room;
+export declare function refreshRoomMembership(room: Readonly<Room>): Room;
+export declare function recordRoomMemberOp(
+  room: Readonly<Room>,
+  isInvited: boolean,
+  isJoin: boolean,
+  agentId: string,
+): Room;
+export declare function planPresenceAdvert(
+  existing: Readonly<AgentIdentity> | undefined,
+  status: AgentStatus,
+): AgentIdentity | undefined;
+export declare function planAgentUpsert(
+  existing: Readonly<AgentIdentity> | undefined,
+  incoming: Readonly<AgentIdentity>,
+): AgentIdentity | undefined;
+export declare function planAgentOffline(
+  peerId: string,
+  existing: Readonly<AgentIdentity> | undefined,
+  agentId: string,
+):
+  | { readonly kind: "not_found" }
+  | { readonly kind: "mark_offline"; readonly agent: AgentIdentity }
+  | { readonly kind: "reassert_own"; readonly agent: AgentIdentity };
+export declare function planRoomUpsert(
+  existing: Readonly<Room> | undefined,
+  incoming: Readonly<Room>,
+): Room | undefined;
+
+export interface CoreDedupDecision {
+  readonly fire: boolean;
+  readonly eventKey?: string | undefined;
+  readonly evictKey?: string | undefined;
+  readonly scheduleMarkRead: boolean;
+}
+
+export declare function planApplyPatchDelivery(
+  peerId: string,
+  agentId: string,
+  hasOnDelivery: boolean,
+  event: Readonly<DeliveryEvent>,
+  localKeys: readonly string[],
+  isShutDown: boolean,
+): CoreDedupDecision;
+
+export interface CoreFireLocalDeliveryDecision {
+  readonly fire: boolean;
+  readonly eventKey?: string | undefined;
+  readonly evictKey?: string | undefined;
+  readonly removeQueueIndex?: number | undefined;
+  readonly scheduleMarkRead: boolean;
+}
+
+export declare function planFireLocalDelivery(
+  peerId: string,
+  agentId: string,
+  hasOnDelivery: boolean,
+  event: Readonly<DeliveryEvent>,
+  queued: ReadonlyArray<Readonly<DeliveryEvent>> | undefined,
+  localKeys: readonly string[],
+  isShutDown: boolean,
+): CoreFireLocalDeliveryDecision;
+
+export declare function planDeliverToMemberRoute(
+  peerId: string,
+  memberId: string,
+  queueLen: number,
+): { readonly isLocal: boolean; readonly evictCount: number };
+
+export type CoreDeliverToMemberPlan =
+  | { readonly kind: "local"; readonly agentId: string; readonly event: DeliveryEvent }
+  | {
+      readonly kind: "remote_notify";
+      readonly memberId: string;
+      readonly roomPath: string;
+      readonly event: DeliveryEvent;
+    };
+
+export declare function planDeliverToRoom(
+  peerId: string,
+  roomId: string,
+  members: readonly string[],
+  event: Readonly<DeliveryEvent>,
+  excludeAgent: string | undefined,
+): CoreDeliverToMemberPlan[];
+
+export declare function planNotifyRoomsOfStatus(
+  peerId: string,
+  agentId: string,
+  status: AgentStatus,
+  subscribedRooms: ReadonlyArray<readonly [string, readonly string[]]>,
+): CoreDeliverToMemberPlan[];
+
+export declare function planNotifyRoomsOfNameChange(
+  peerId: string,
+  agentId: string,
+  oldName: string,
+  newName: string,
+  subscribedRooms: ReadonlyArray<readonly [string, readonly string[]]>,
+): CoreDeliverToMemberPlan[];
+
+export declare function planEmitDeliveryStatus(
+  peerId: string,
+  messageId: string,
+  agentId: string,
+  delivery: Readonly<MessageDelivery>,
+  room: string | undefined,
+  roomPath: string | undefined,
+  senderId: string | undefined,
+): CoreDeliverToMemberPlan | undefined;
+
+export declare function planMarkRead(
+  messageId: string,
+  readBy: string,
+  roomPath: string,
+  senderId: string,
+  alreadyRead: boolean,
+  hasToken: boolean,
+  nowMs: number,
+): {
+  readonly appendReadBy: boolean;
+  readonly sendRemote: boolean;
+  readonly memberId?: string | undefined;
+  readonly roomPath?: string | undefined;
+  readonly messageIdBytes?: Uint8Array | undefined;
+  readonly at?: number | undefined;
+};
+
+export declare function planDrainDelivery(
+  events: ReadonlyArray<Readonly<DeliveryEvent>>,
+): Array<{ readonly messageId: string; readonly room?: string | undefined }>;
+
+export declare function planStateSync(
+  peerId: string,
+  local: Readonly<{
+    agents: Readonly<Record<string, AgentIdentity>>;
+    rooms: Readonly<Record<string, Room>>;
+    messages: Readonly<Record<string, ReadonlyArray<RoomMessage>>>;
+    dms: Readonly<Record<string, ReadonlyArray<DmMessage>>>;
+    deliveryQueues: Readonly<Record<string, ReadonlyArray<DeliveryEvent>>>;
+  }>,
+  incoming: Readonly<SerialisedState>,
+): {
+  readonly updatedAgents: Record<string, AgentIdentity>;
+  readonly reassertOwn?: AgentIdentity | undefined;
+  readonly updatedRooms: Record<string, Room>;
+  readonly updatedMessages: Record<string, RoomMessage[]>;
+  readonly updatedDms: Record<string, DmMessage[]>;
+  readonly updatedQueues: Record<string, DeliveryEvent[]>;
+  readonly replays: Array<{ readonly agentId: string; readonly event: DeliveryEvent }>;
+};
 "#
     .to_owned()
 }

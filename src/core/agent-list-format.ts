@@ -2,14 +2,11 @@
  * The list_agents listing's formatting, split out of tool.ts to keep that file under the repo's max-lines cap: the table, the per-agent describe block with rooms and versions, and the machine grouping.
  */
 
+import { renderAgentList as wasmRenderAgentList } from "../../generated/core.js";
 import type { Namer } from "./naming.js";
-import { detailsShared } from "./agent-registry.js";
-import { groupAgentsByMachine } from "./machine-list-groups.js";
-import { agentTable, type AgentTableRow } from "./agent-table.js";
-import {
-  formatListedAgentVersions,
-  type VersionReportStore,
-} from "./version-report-actions.js";
+import type { VersionReportStore } from "./version-report-actions.js";
+import { getOwnPackageVersion } from "./package-version.js";
+import { getWireMeshCoreVersion } from "./wire-mesh-core-version.js";
 import type { CommsResult } from "./tool.js";
 import type { AgentIdentity } from "./types.js";
 import type { AgentDetailsExchange } from "./agent-details.js";
@@ -38,60 +35,72 @@ export async function renderAgentList(
     store: Readonly<AgentListFormatStore>;
   }>,
 ): Promise<CommsResult> {
-  const homedir = process.env.HOME ?? "";
-  const abbreviateCwd = (cwd: string): string =>
-    homedir && cwd.startsWith(homedir) ? `~${cwd.slice(homedir.length)}` : cwd;
+  const homeDir = process.env.HOME ?? "";
+  const agentNamesBesideId: Record<string, string> = {};
+  const cachedDetails: Record<
+    string,
+    { cwd: string; roomPaths: readonly string[] }
+  > = {};
+  const versions: Record<
+    string,
+    {
+      agentComms?: string | undefined;
+      wireMeshCore?: string | undefined;
+      ccPeer?: string | undefined;
+    }
+  > = {};
 
-  // The full id is printed in its own column, so the name column carries the names alone.
-  const rowOf = (a: Readonly<AgentIdentity>): AgentTableRow => {
+  for (const a of agents) {
+    agentNamesBesideId[a.id] = opts.namer(a.id, {
+      selfName: a.name,
+      besideFullId: true,
+    });
     const asked = opts.store.agentDetailsExchange?.cached(a.id);
-    const shared = detailsShared(a) || asked !== undefined;
-    return {
-      id: a.id,
-      name: opts.namer(a.id, { selfName: a.name, besideFullId: true }),
-      harness: a.harness,
-      status: a.status,
-      visibility: a.visibility,
-      cwd: `${shared ? abbreviateCwd(asked?.cwd ?? a.cwd) : "(not shared)"}${a.id === opts.selfId ? " (you)" : ""}`,
-    };
-  };
-  const table = agentTable(agents.map(rowOf));
-  const describe = (a: Readonly<AgentIdentity>): string => {
+    if (asked !== undefined) {
+      cachedDetails[a.id] = {
+        cwd: asked.cwd,
+        roomPaths: asked.rooms.map((r) => r.path),
+      };
+    }
     const isSelf = a.id === opts.selfId;
-    const asked = opts.store.agentDetailsExchange?.cached(a.id);
-    const shared = detailsShared(a) || asked !== undefined;
-    const roomPaths =
-      asked === undefined ? a.subscribedRooms : asked.rooms.map((r) => r.path);
-    const rooms = !shared
-      ? "not shared"
-      : roomPaths.length > 0
-        ? roomPaths.join(", ")
-        : "none";
-    const versions = formatListedAgentVersions(
-      opts.store,
-      a.id,
-      isSelf,
-      opts.store.getCcPeerVersion,
-    );
-    return `${table.line(rowOf(a))}\n        Rooms: ${rooms}\n        Versions: ${versions}`;
-  };
-  const machines = await opts.store.listAgentMachines?.();
-  const groups = groupAgentsByMachine(
+    versions[a.id] = {
+      agentComms: isSelf
+        ? getOwnPackageVersion()
+        : opts.store.getPeerAgentCommsVersion?.(a.id),
+      wireMeshCore: isSelf
+        ? getWireMeshCoreVersion()
+        : opts.store.getPeerWireMeshCoreVersion?.(a.id),
+      ccPeer: isSelf
+        ? opts.store.getCcPeerVersion?.()
+        : opts.store.getPeerCcPeerVersion?.(a.id),
+    };
+  }
+
+  const machinesMap = await opts.store.listAgentMachines?.();
+  const ownMachine = opts.store.getMachineId?.();
+  const machines =
+    machinesMap !== undefined ? Object.fromEntries(machinesMap) : undefined;
+  const machineLabels: Record<string, string> = {};
+  if (machinesMap !== undefined) {
+    for (const machineId of machinesMap.values()) {
+      if (!(machineId in machineLabels)) {
+        machineLabels[machineId] = opts.namer(machineId);
+      }
+    }
+  }
+  if (ownMachine !== undefined && !(ownMachine in machineLabels)) {
+    machineLabels[ownMachine] = opts.namer(ownMachine);
+  }
+
+  return wasmRenderAgentList({
     agents,
+    selfId: opts.selfId,
+    homeDir,
+    agentNamesBesideId,
+    cachedDetails,
+    versions,
     machines,
-    opts.store.getMachineId?.(),
-    opts.namer,
-  );
-  const body = groups
-    .map((group) => {
-      const rows = group.agents.map((a) => `  ${describe(a)}`);
-      return group.heading === undefined
-        ? rows.join("\n")
-        : [`  ${group.heading}`, ...rows].join("\n");
-    })
-    .join("\n");
-  return {
-    content: `Agents:\n  ${table.header}\n${body}`,
-    isError: false,
-  };
+    ownMachine,
+    machineLabels,
+  });
 }

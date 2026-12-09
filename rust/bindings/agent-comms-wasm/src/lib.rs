@@ -3,9 +3,11 @@
 mod wave2a;
 mod wave2b;
 mod wave3a;
+mod wave3b;
 pub use wave2a::*;
 pub use wave2b::*;
 pub use wave3a::*;
+pub use wave3b::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -456,7 +458,9 @@ fn found_issues_to_js(issues: &[FoundIssue]) -> JsValue {
     answer.into()
 }
 
-fn comms_result_to_js<T: Serialize>(res: Result<T, CommsError>) -> Result<JsValue, JsValue> {
+pub(crate) fn comms_result_to_js<T: Serialize>(
+    res: Result<T, CommsError>,
+) -> Result<JsValue, JsValue> {
     let obj = Object::new();
     match res {
         Ok(value) => {

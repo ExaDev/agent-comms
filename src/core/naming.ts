@@ -5,12 +5,16 @@
  */
 
 import {
-  formatDisplayName,
-  formatNames,
-  type DisplayNameParts,
-} from "./display-name.js";
+  WasmResolvedNamer,
+  collectNameParts,
+  idWithNames as wasmIdWithNames,
+  mergeSelfNames,
+  plainNamer as wasmPlainNamer,
+  validateMachineName,
+  validatePrincipalName,
+} from "../../generated/core.js";
+import type { DisplayNameParts } from "./display-name.js";
 import type { Petnames } from "./petnames.js";
-import { requireDisplayName } from "./store.js";
 
 export interface NameOptions {
   /** The name the caller already knows the subject asserts (an agent's registered name); otherwise the namer supplies the one it knows, if any. */
@@ -22,24 +26,12 @@ export interface NameOptions {
 /** Formats one id by the display convention. */
 export type Namer = (id: string, options?: Readonly<NameOptions>) => string;
 
-/** Formats parts by options: formatNames beside a full id, formatDisplayName otherwise. */
-function formatFor(
-  parts: Readonly<DisplayNameParts>,
-  options: Readonly<NameOptions> | undefined,
-): string {
-  return options?.besideFullId === true
-    ? formatNames(parts)
-    : formatDisplayName(parts);
-}
-
 /** The namer for a surface with no naming wired: no petnames and no known self names, only what the caller passes. */
-export const plainNamer: Namer = (id, options) =>
-  formatFor({ id, selfName: options?.selfName }, options);
+export const plainNamer: Namer = (id, options) => wasmPlainNamer(id, options);
 
 /** id followed by its names, the form every listing whose entries are acted on by full id prints: two spaces between them, and the id alone when it has no name. */
 export function idWithNames(id: string, namer: Namer): string {
-  const names = namer(id, { besideFullId: true });
-  return names === "" ? id : `${id}  ${names}`;
+  return wasmIdWithNames(id, namer(id, { besideFullId: true }));
 }
 
 export interface NamingDeps {
@@ -76,11 +68,7 @@ export class Naming {
 
   /** Names this machine (undefined clears the name). Throws INVALID_NAME for an unusable name. Returns the name as stored. */
   async setMachineName(name: string | undefined): Promise<string | undefined> {
-    if (name === undefined) {
-      await this.deps.saveMachineName(undefined);
-      return undefined;
-    }
-    const parsed = requireDisplayName(name, "A machine name");
+    const parsed = validateMachineName(name);
     await this.deps.saveMachineName(parsed);
     return parsed;
   }
@@ -89,11 +77,7 @@ export class Naming {
   async setPrincipalName(
     name: string | undefined,
   ): Promise<string | undefined> {
-    if (name === undefined) {
-      await this.deps.saveUserName(undefined);
-      return undefined;
-    }
-    const parsed = requireDisplayName(name, "An account name");
+    const parsed = validatePrincipalName(name);
     await this.deps.saveUserName(parsed);
     return parsed;
   }
@@ -101,38 +85,27 @@ export class Naming {
   /** Every id requesterId has a name for, a petname or a known self name, with those names: the parts a surface outside this process (the dashboard) formats with formatDisplayName. */
   async nameParts(requesterId: string): Promise<DisplayNameParts[]> {
     const petnames = this.deps.petnames.list();
-    const selfNames = await this.selfNames(requesterId);
-    const ids = new Set([...petnames.keys(), ...selfNames.keys()]);
-    return [...ids].map((id) => ({
-      id,
-      ...(petnames.has(id) ? { petname: petnames.get(id) } : {}),
-      ...(selfNames.has(id) ? { selfName: selfNames.get(id) } : {}),
-    }));
+    const selfNamePairs = await this.selfNamePairs(requesterId);
+    return collectNameParts([...petnames.entries()], selfNamePairs);
   }
 
   /** Every self-asserted name this store knows, keyed by device-id: verified machine and principal names and the registered names of the agents requesterId may see. */
-  private async selfNames(requesterId: string): Promise<Map<string, string>> {
-    const names = await this.deps.issuerNames();
-    for (const agent of await this.deps.listAgents(requesterId)) {
-      names.set(agent.id, agent.name);
-    }
-    return names;
+  private async selfNamePairs(
+    requesterId: string,
+  ): Promise<[string, string][]> {
+    const issuers = await this.deps.issuerNames();
+    const agents = await this.deps.listAgents(requesterId);
+    return mergeSelfNames([...issuers.entries()], agents);
   }
 
   /** The namer for requesterId's view right now: the viewer's petnames, then the self names this store knows, then the short id. */
   async namer(requesterId: string): Promise<Namer> {
     const petnames = this.deps.petnames.list();
-    const selfNames = await this.selfNames(requesterId);
-    return (id, options) => {
-      const key = id.toLowerCase();
-      return formatFor(
-        {
-          id,
-          petname: petnames.get(key),
-          selfName: options?.selfName ?? selfNames.get(key),
-        },
-        options,
-      );
-    };
+    const selfNamePairs = await this.selfNamePairs(requesterId);
+    const resolved = new WasmResolvedNamer(
+      [...petnames.entries()],
+      selfNamePairs,
+    );
+    return (id, options) => resolved.format(id, options);
   }
 }
