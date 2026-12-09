@@ -1,3 +1,13 @@
+## [11.1.0](https://github.com/ExaDev/agent-comms/compare/v11.0.0...v11.1.0) (2026-12-09)
+
+### Features
+
+* **bridge:** derive pi tool schema from MCP_TOOL_PARAMS and drop typebox ([1c343a8](https://github.com/ExaDev/agent-comms/commit/1c343a88ecf4f130da1b0658a721407d418cef44)), closes [#455](https://github.com/ExaDev/agent-comms/issues/455) [#619](https://github.com/ExaDev/agent-comms/issues/619)
+
+### Build
+
+* **deps:** bump ExaDev/mcp-registry-publish from 1.0.4 to 1.0.8 ([0f3e03f](https://github.com/ExaDev/agent-comms/commit/0f3e03f9dd55a7118497855313c509b46a631c17)), references [#483](https://github.com/ExaDev/agent-comms/issues/483)
+
 ## [11.0.0](https://github.com/ExaDev/agent-comms/compare/v10.1.0...v11.0.0) (2026-12-09)
 
 ### ⚠ BREAKING CHANGES
