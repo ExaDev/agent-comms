@@ -14,8 +14,10 @@ import {
   type ConsumeStep,
 } from "../core/detached-work.js";
 import { drainHubRequests, type HubSessionDeps } from "../core/hub-session.js";
-import { createTransportEvents } from "../core/transport-events.js";
-import type { TransportEventTargets } from "../core/transport-events.js";
+import {
+  createTransportEvents,
+  type TransportEventTargets,
+} from "../../generated/core.js";
 import { createRoomRouter } from "../core/room-router.js";
 import type { ConnectionHandle, TransportEvents } from "../core/transport.js";
 import { ElectionSessions } from "../core/election-sessions.js";
@@ -110,7 +112,7 @@ describe("the transport events a peer drives", () => {
     [
       "onRevocationAnnounce",
       () => {
-        events.onRevocationAnnounce({} as never);
+        events.onRevocationAnnounce({});
       },
     ],
     [

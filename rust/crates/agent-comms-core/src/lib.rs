@@ -56,6 +56,7 @@ pub mod machine_list_groups;
 pub mod membership_proof;
 pub mod membership_proofs;
 pub mod mesh_graph;
+pub mod mesh_node;
 pub mod mesh_store_shared;
 pub mod message_limits;
 pub mod name_claim;

@@ -25,6 +25,7 @@ pub const CODE_NOT_PENDING: &str = "NOT_PENDING";
 pub const CODE_INVITE_TTL_TOO_LONG: &str = "INVITE_TTL_TOO_LONG";
 pub const CODE_INVITE_REFUSED: &str = "INVITE_REFUSED";
 pub const CODE_MESSAGE_TOO_LARGE: &str = "MESSAGE_TOO_LARGE";
+pub const CODE_NOT_SUPPORTED: &str = "NOT_SUPPORTED";
 
 /// Domain error raised by agent-comms operations; `code` stays an open string so peer-returned codes pass through unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]

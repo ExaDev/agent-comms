@@ -2,6 +2,8 @@
  * A connect_request held open awaiting a human decision, how long it may wait, and what happens when it waits too long: WireMeshTransport's pending-connection bookkeeping, split out of wire-mesh-transport.ts to keep it under the repo's max-lines cap.
  */
 
+import { decideQuarantinedFrame } from "../../generated/core.js";
+import type { ConsumeStep } from "./detached-work.js";
 import type {
   AcceptedMeshSession,
   IncomingManageRequest,
@@ -97,4 +99,80 @@ export async function holdConnectRequest(
       fingerprint: message.fingerprint,
     });
   });
+}
+
+export interface QuarantineStepContext {
+  readonly shutDown: boolean;
+  readonly approved: boolean;
+  readonly pendingConnections: Map<string, PendingConnection>;
+  readonly timeoutMs: number;
+  readonly events: Pick<
+    TransportEvents,
+    "onIntroduction" | "onConnectionRequest"
+  >;
+  readonly machineLocal: boolean;
+  readonly routeLocalRequest: (
+    request: IncomingManageRequest,
+    handle: Readonly<ConnectionHandle>,
+  ) => Promise<void>;
+  readonly trackSession: (id: string, session: AcceptedMeshSession) => void;
+  readonly enrolElection: (
+    session: AcceptedMeshSession,
+    handle: Readonly<ConnectionHandle>,
+  ) => void;
+}
+
+/** Evaluates one quarantine manage request via Rust/Wasm decideQuarantinedFrame and executes the edge transport actions. */
+export async function stepQuarantinedRequest(
+  ctx: Readonly<QuarantineStepContext>,
+  request: IncomingManageRequest,
+  handle: Readonly<ConnectionHandle>,
+  session: AcceptedMeshSession,
+): Promise<{ readonly step: ConsumeStep; readonly approved: boolean }> {
+  const d = decideQuarantinedFrame(
+    ctx.shutDown,
+    ctx.approved,
+    request.command,
+    ctx.timeoutMs,
+  );
+  if (d.kind === "stop") return { step: "stop", approved: ctx.approved };
+  if (d.kind === "routeLocalRequest") {
+    await ctx.routeLocalRequest(request, handle);
+    return { step: "continue", approved: true };
+  }
+  if (d.kind === "respondOkAndContinue") {
+    await request.respond({ result: "ok" }).catch(() => undefined);
+    return { step: "continue", approved: ctx.approved };
+  }
+  if (d.kind === "promoteAndIntroduce") {
+    ctx.trackSession(handle.id, session);
+    if (ctx.machineLocal) ctx.enrolElection(session, handle);
+    ctx.events.onIntroduction(handle, {
+      peerId: handle.id,
+      dataPort: d.dataPort,
+    });
+    await request.respond({ result: "ok" }).catch(() => undefined);
+    return { step: "continue", approved: true };
+  }
+  if (d.kind === "holdForApproval") {
+    const { dataPort, name, fingerprint, timeoutMs } = d;
+    const outcome = await holdConnectRequest(
+      {
+        pendingConnections: ctx.pendingConnections,
+        timeoutMs,
+        events: ctx.events,
+      },
+      { request, message: { dataPort, name, fingerprint }, handle, session },
+    );
+    if (outcome === "reject") {
+      await session.close().catch(() => undefined);
+      return { step: "stop", approved: false };
+    }
+    return { step: "continue", approved: true };
+  }
+  await request
+    .respond({ result: "error", code: "not_approved" })
+    .catch(() => undefined);
+  await session.close().catch(() => undefined);
+  return { step: "stop", approved: false };
 }

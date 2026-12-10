@@ -124,6 +124,11 @@ impl ConnectionApprovalCore {
     pub fn list_pending_connections(&self) -> &[PendingInboundConnection] {
         &self.pending
     }
+
+    /// Removes and returns all pending inbound connections (used during shutdown).
+    pub fn drain_all(&mut self) -> Vec<PendingInboundConnection> {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// Builds the remote dial request parameters, matching TS defaults (`name: ""`, `fingerprint: ""`).

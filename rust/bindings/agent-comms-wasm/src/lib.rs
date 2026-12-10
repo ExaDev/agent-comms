@@ -9,6 +9,7 @@ mod wave4b;
 mod wave4c;
 mod wave4d;
 mod wave5a;
+mod wave5b;
 pub use wave2a::*;
 pub use wave2b::*;
 pub use wave3a::*;
@@ -18,6 +19,7 @@ pub use wave4b::*;
 pub use wave4c::*;
 pub use wave4d::*;
 pub use wave5a::*;
+pub use wave5b::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

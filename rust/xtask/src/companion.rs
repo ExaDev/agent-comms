@@ -2633,6 +2633,142 @@ export function createMcpHandler(config) {{
     }},
   }};
 }}
+
+// ---------------------------------------------------------------------------
+// Wave 5B (#513, #542) — MeshNode orchestrator, quarantine gate & transport wiring
+// ---------------------------------------------------------------------------
+
+const _meshNodeConstants = wasm.meshNodeConstants();
+export const DEFAULT_COORDINATOR_PORT =
+  _meshNodeConstants.DEFAULT_COORDINATOR_PORT;
+export const DEVICE_ID_BYTE_LENGTH = _meshNodeConstants.DEVICE_ID_BYTE_LENGTH;
+export const DEFAULT_PENDING_CONNECTION_TIMEOUT_MS =
+  _meshNodeConstants.DEFAULT_PENDING_CONNECTION_TIMEOUT_MS;
+
+export function createMeshNode(host, options) {{
+  const node = new wasm.WasmMeshNode(host, options);
+  return {{
+    peerId: () => node.peerId(),
+    setPeerId: (peerId) => {{
+      node.setPeerId(peerId);
+    }},
+    startedAt: () => node.startedAt(),
+    coordinatorPort: () => node.coordinatorPort(),
+    hubUrl: () => node.hubUrl(),
+    roomJoinApprovalTimeoutMs: () => node.roomJoinApprovalTimeoutMs(),
+    presenceStaleAfterMs: () => node.presenceStaleAfterMs(),
+    firstContactPort: () => node.firstContactPort(),
+    coordinatorClaimWaitMs: () => node.coordinatorClaimWaitMs(),
+    pendingConnectionTimeoutMs: () => node.pendingConnectionTimeoutMs(),
+    setTransportAttached: (attached) => {{
+      node.setTransportAttached(attached);
+    }},
+    requireTransport: () => {{
+      node.requireTransport();
+    }},
+    setIdentityAttached: (attached, userPrincipalId, machineId) => {{
+      node.setIdentityAttached(attached, userPrincipalId, machineId);
+    }},
+    requireIdentity: () => {{
+      node.requireIdentity();
+    }},
+    isConnected: (isCoordinator, hasCoordinatorConnection) =>
+      node.isConnected(isCoordinator, hasCoordinatorConnection),
+    wantsHubSession: (visibility, hasAnyTrust) =>
+      node.wantsHubSession(visibility, hasAnyTrust),
+    selfAgentAdvert: (agent, groupFields) =>
+      node.selfAgentAdvert(agent, groupFields),
+    beginInit: () => node.beginInit(),
+    buildSelfPeerInfo: (dataPort) => node.buildSelfPeerInfo(dataPort),
+    beginShutdown: (hasSelfAgent) => node.beginShutdown(hasSelfAgent),
+    isShutDown: () => node.isShutDown(),
+  }};
+}}
+
+export function parseListenerPolicy(policy) {{
+  return unwrapComms(wasm.parseListenerPolicy(policy));
+}}
+
+export function requireMeshGraph(transport) {{
+  const graph = transport.meshGraph?.();
+  if (graph === undefined) {{
+    unwrapComms(wasm.requireMeshGraphError());
+  }}
+  return graph;
+}}
+
+export async function requireMeshTrace(transport, target, timeoutMs) {{
+  if (transport.meshTrace === undefined) {{
+    unwrapComms(wasm.requireMeshTraceError());
+  }}
+  return transport.meshTrace(target, timeoutMs);
+}}
+
+export function decideQuarantinedFrame(
+  shutDown,
+  approved,
+  command,
+  timeoutMs,
+) {{
+  return wasm.decideQuarantinedFrame(shutDown, approved, command, timeoutMs);
+}}
+
+export const transportEventTarget = wasm.transportEventTarget;
+
+export function createTransportEvents(store) {{
+  const detach = (work) => {{
+    work.catch(store.reportError);
+  }};
+  return {{
+    onMessage: (handle, msg) => {{
+      detach(store.peerLifecycle.handleDataMessage(handle, msg));
+    }},
+    onPeerConnected: (handle, info) => {{
+      detach(store.peerLifecycle.handlePeerConnected(handle, info));
+    }},
+    onPeerDisconnected: (handle) => {{
+      store.peerLifecycle.handlePeerDisconnected(handle);
+    }},
+    onIntroduction: (handle, msg) => {{
+      detach(store.peerLifecycle.handleIntroduction(handle, msg));
+    }},
+    onPeerList: (peers) => {{
+      store.peerLifecycle.handlePeerList(peers);
+    }},
+    onPeerJoined: (peer) => {{
+      store.peerLifecycle.handlePeerJoined(peer);
+    }},
+    onBecomeCoordinator: (peerList) => {{
+      void store.peerLifecycle
+        .handleBecomeCoordinator(peerList)
+        .catch(store.reportError);
+    }},
+    onConnectionRequest: (handle, request) => {{
+      store.connectionApproval.handleConnectionRequest(handle, request);
+    }},
+    onError: store.reportError,
+    onRevocationAnnounce: (entry) => {{
+      detach(store.deliveryEngine.handleRevocationAnnounce(entry));
+    }},
+    onCoordinatorClaim: (handle, frame) => {{
+      void store.coordinatorRole
+        .handleClaim(handle, frame)
+        .catch(store.reportError);
+    }},
+    onElectionSessionEnrolled: (handle) => {{
+      void store.coordinatorRole.announceTo(handle).catch(store.reportError);
+    }},
+    onPresenceAdvert: (handle, status) => {{
+      store.deliveryEngine.handlePresenceAdvert(handle.id, status);
+    }},
+    onPeerUnreachable: (peer) => {{
+      store.peerLifecycle.handlePeerUnreachable(peer);
+    }},
+    onDeviceReachable: (deviceHex) => {{
+      detach(store.roomProtocol.flushPendingRoomRequests(deviceHex));
+    }},
+  }};
+}}
 "##,
         domain = js_str(DOMAIN),
         frame_verb = js_str(FRAME_VERB),
@@ -2669,6 +2805,7 @@ fn core_dts() -> String {
   DeliveryEvent,
   DmMessage,
   MeshMessage,
+  MeshStatePatch,
   MeshVisibility,
   MessageDelivery,
   NetworkInterface,
@@ -6093,6 +6230,237 @@ export declare const MCP_ERROR_CODES: McpErrorCodes;
 export declare function createMcpHandler(
   config: Readonly<McpServerConfig>,
 ): McpHandler;
+
+export type CoreListenerPolicy = "full" | "observe" | "rooms-only" | "gateway";
+
+export interface CoreConnectionHandle {
+  readonly id: string;
+  readonly policy?: CoreListenerPolicy | undefined;
+}
+
+export interface MeshNodeOptionsInput {
+  readonly coordinatorPort?: number | undefined;
+  readonly hubUrl?: string | undefined;
+  readonly roomJoinApprovalTimeoutMs?: number | undefined;
+  readonly presenceStaleAfterMs?: number | undefined;
+  readonly firstContactPort?: number | undefined;
+  readonly coordinatorClaimWaitMs?: number | undefined;
+  readonly pendingConnectionTimeoutMs?: number | undefined;
+}
+
+export interface CoreAgentSelfAdvert {
+  name: string;
+  harness: string;
+  cwd: string;
+  pid: number;
+  startedAt: string;
+  tags: string[];
+  subscribedRooms: string[];
+  membership?: string;
+  machine?: string;
+  machineName?: string;
+  principalName?: string;
+}
+
+export interface InitStartPlan {
+  readonly run: boolean;
+  readonly hubUrl?: string | undefined;
+}
+
+export interface ShutdownStartPlan {
+  readonly run: boolean;
+  readonly farewellPatch?: MeshStatePatch | undefined;
+}
+
+export interface WasmMeshNodeHandle {
+  peerId(): string;
+  setPeerId(peerId: string): void;
+  startedAt(): string;
+  coordinatorPort(): number;
+  hubUrl(): string | undefined;
+  roomJoinApprovalTimeoutMs(): number;
+  presenceStaleAfterMs(): number;
+  firstContactPort(): number | undefined;
+  coordinatorClaimWaitMs(): number;
+  pendingConnectionTimeoutMs(): number;
+  setTransportAttached(attached: boolean): void;
+  requireTransport(): void;
+  setIdentityAttached(
+    attached: boolean,
+    userPrincipalId?: string,
+    machineId?: string,
+  ): void;
+  requireIdentity(): void;
+  isConnected(isCoordinator: boolean, hasCoordinatorConnection: boolean): boolean;
+  wantsHubSession(
+    visibility: Visibility | undefined,
+    hasAnyTrust: boolean,
+  ): boolean;
+  selfAgentAdvert(
+    agent: Readonly<AgentIdentity> | undefined,
+    groupFields: Readonly<{
+      membership?: string | undefined;
+      machine?: string | undefined;
+      machineName?: string | undefined;
+      principalName?: string | undefined;
+    }>,
+  ): CoreAgentSelfAdvert | undefined;
+  beginInit(): InitStartPlan;
+  buildSelfPeerInfo(dataPort: number): PeerInfo;
+  beginShutdown(hasSelfAgent: boolean): ShutdownStartPlan;
+  isShutDown(): boolean;
+}
+
+export type QuarantineDecision =
+  | { readonly kind: "stop" }
+  | { readonly kind: "routeLocalRequest" }
+  | { readonly kind: "respondOkAndContinue" }
+  | { readonly kind: "promoteAndIntroduce"; readonly dataPort: number }
+  | {
+      readonly kind: "holdForApproval";
+      readonly dataPort: number;
+      readonly name: string;
+      readonly fingerprint: string;
+      readonly timeoutMs: number;
+    }
+  | { readonly kind: "refuseNotApprovedAndClose" };
+
+export interface TransportEventTargets<
+  THandle = CoreConnectionHandle,
+  TRevocation = unknown,
+  TFrame = CoreCoordinatorFrame,
+> {
+  peerLifecycle: Readonly<{
+    handleDataMessage: (
+      handle: Readonly<THandle>,
+      msg: MeshMessage,
+    ) => Promise<void>;
+    handlePeerConnected: (
+      handle: Readonly<THandle>,
+      info: Readonly<PeerInfo>,
+    ) => Promise<void>;
+    handlePeerDisconnected: (handle: Readonly<THandle>) => void;
+    handleIntroduction: (
+      handle: Readonly<THandle>,
+      msg: Readonly<{ peerId: string; dataPort: number }>,
+    ) => Promise<void>;
+    handlePeerList: (peers: readonly PeerInfo[]) => void;
+    handlePeerJoined: (peer: Readonly<PeerInfo>) => void;
+    handleBecomeCoordinator: (peerList: readonly PeerInfo[]) => Promise<void>;
+    handlePeerUnreachable: (peer: Readonly<PeerInfo>) => void;
+  }>;
+  connectionApproval: Readonly<{
+    handleConnectionRequest: (
+      handle: Readonly<THandle>,
+      info: Readonly<{
+        peerId: string;
+        dataPort: number;
+        name: string;
+        fingerprint: string;
+      }>,
+    ) => void;
+  }>;
+  deliveryEngine: Readonly<{
+    handleRevocationAnnounce: (entry: TRevocation) => Promise<void>;
+    handlePresenceAdvert: (agentId: string, status: AgentStatus) => void;
+  }>;
+  roomProtocol: Readonly<{
+    flushPendingRoomRequests: (deviceHex: string) => Promise<void>;
+  }>;
+  coordinatorRole: Readonly<{
+    handleClaim: (
+      handle: Readonly<THandle>,
+      frame: Readonly<TFrame>,
+    ) => Promise<void>;
+    announceTo: (handle: Readonly<THandle>) => Promise<void>;
+  }>;
+  reportError: (error: unknown) => void;
+}
+
+export interface TransportEventsDispatch<
+  THandle = CoreConnectionHandle,
+  TRevocation = unknown,
+  TFrame = CoreCoordinatorFrame,
+> {
+  onMessage: (handle: Readonly<THandle>, message: MeshMessage) => void;
+  onPeerConnected: (
+    handle: Readonly<THandle>,
+    info: Readonly<PeerInfo>,
+  ) => void;
+  onPeerDisconnected: (handle: Readonly<THandle>) => void;
+  onError: (error: unknown) => void;
+  onIntroduction: (
+    handle: Readonly<THandle>,
+    msg: Readonly<{ peerId: string; dataPort: number }>,
+  ) => void;
+  onConnectionRequest: (
+    handle: Readonly<THandle>,
+    info: Readonly<{
+      peerId: string;
+      dataPort: number;
+      name: string;
+      fingerprint: string;
+    }>,
+  ) => void;
+  onPeerList: (peers: readonly PeerInfo[]) => void;
+  onPeerJoined: (peer: Readonly<PeerInfo>) => void;
+  onBecomeCoordinator: (peerList: readonly PeerInfo[]) => void;
+  onRevocationAnnounce: (entry: TRevocation) => void;
+  onCoordinatorClaim: (
+    handle: Readonly<THandle>,
+    frame: Readonly<TFrame>,
+  ) => void;
+  onElectionSessionEnrolled: (handle: Readonly<THandle>) => void;
+  onPeerUnreachable: (peer: Readonly<PeerInfo>) => void;
+  onDeviceReachable: (deviceHex: string) => void;
+  onPresenceAdvert: (handle: Readonly<THandle>, status: AgentStatus) => void;
+}
+
+export declare const DEFAULT_COORDINATOR_PORT: number;
+export declare const DEVICE_ID_BYTE_LENGTH: number;
+export declare const DEFAULT_PENDING_CONNECTION_TIMEOUT_MS: number;
+
+export declare function createMeshNode(
+  host: Readonly<HostAdapter>,
+  options?: Readonly<MeshNodeOptionsInput>,
+): WasmMeshNodeHandle;
+
+export declare function parseListenerPolicy(
+  policy: string,
+): CoreListenerPolicy;
+
+export declare function requireMeshGraph<TGraph>(
+  transport: Readonly<{ readonly meshGraph?: (() => TGraph) | undefined }>,
+): TGraph;
+
+export declare function requireMeshTrace<TTrace>(
+  transport: Readonly<{
+    readonly meshTrace?:
+      | ((target: string, timeoutMs?: number) => Promise<TTrace>)
+      | undefined;
+  }>,
+  target: string,
+  timeoutMs?: number,
+): Promise<TTrace>;
+
+export declare function decideQuarantinedFrame(
+  shutDown: boolean,
+  approved: boolean,
+  command: unknown,
+  timeoutMs: number,
+): QuarantineDecision;
+
+export declare function transportEventTarget(
+  eventName: string,
+): string | undefined;
+
+export declare function createTransportEvents<
+  THandle = CoreConnectionHandle,
+  TRevocation = unknown,
+  TFrame = CoreCoordinatorFrame,
+>(
+  store: Readonly<TransportEventTargets<THandle, TRevocation, TFrame>>,
+): TransportEventsDispatch<THandle, TRevocation, TFrame>;
 "#
         .to_owned()
 }

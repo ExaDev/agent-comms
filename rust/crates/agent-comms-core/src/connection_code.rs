@@ -262,6 +262,12 @@ impl ConnectionCodeLedger {
         })
     }
 
+    /// Whether an issued code nonce is currently tracked in the ledger.
+    #[must_use]
+    pub fn has_issued(&self, code: &str) -> bool {
+        self.issued.iter().any(|(c, _)| c == code)
+    }
+
     fn prune(&mut self, now_ms: i64) {
         self.issued
             .retain(|(_, rec)| !has_expired(&rec.expires_at, now_ms));

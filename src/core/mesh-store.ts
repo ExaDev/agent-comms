@@ -8,14 +8,20 @@
  * MeshStore itself is an orchestrator: it owns the shared state (the core agents/rooms/messages/dms/deliveryQueues Maps and a handful of smaller fields) and constructs the collaborators that implement almost every behaviour against direct references into that state -- DeliveryEngine, RoomProtocol, RoomMessaging, RoomLifecycle, AgentRegistry, ConnectionApproval, StaleAgentChecker, and PeerLifecycle. Every public method below that isn't inherently a MeshStore-level concern (transport/identity wiring, init/shutdown lifecycle, the events getter, mesh visibility, listener management) is a thin delegating wrapper to whichever collaborator now owns the real implementation, kept here only because CommsStore/MeshOnlyFeatures and a handful of concrete-only call sites (tests, bridge-mesh.ts, the web server, etc.) reach these names directly on a MeshStore-typed value.
  */
 
-import { bytesToHex, deviceIdToHex } from "wire-mesh-core/domain/device-id";
-import { GroupProofs } from "./group-proofs.js";
-import { Naming } from "./naming.js";
-import { Petnames } from "./petnames.js";
+import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import {
-  ROOM_JOIN_APPROVAL_TIMEOUT_MS,
-  ROOM_REQUEST_TIMEOUT_MS,
-} from "./request-timeouts.js";
+  createMeshNode,
+  createTransportEvents,
+  parseListenerPolicy,
+  requireMeshGraph,
+  requireMeshTrace,
+  type WasmMeshNodeHandle,
+} from "../../generated/core.js";
+import { GroupProofs } from "./group-proofs.js";
+import type { IdentitySlot } from "./identity-store.js";
+import { Naming } from "./naming.js";
+import { nodeHost } from "./node-host.js";
+import { Petnames } from "./petnames.js";
 import type { DiscoveryManager } from "./discovery.js";
 import { createDefaultDiscovery } from "./discovery-default.js";
 import type { MeshStoreIdentity } from "./mesh-store-shared.js";
@@ -27,7 +33,6 @@ import {
   type RedeemConnectionCodeOptions,
   type RedeemConnectionCodeResult,
 } from "./connection-code.js";
-import type { MeshStoreOptions } from "./mesh-store-options.js";
 import { DeliveryEngine } from "./delivery-engine.js";
 import { RoomProtocol } from "./room-protocol.js";
 import { RoomMessaging } from "./room-messaging.js";
@@ -50,7 +55,6 @@ import {
   type CoordinatorClaimView,
 } from "./coordinator-role.js";
 import type { RoomVerbHandler } from "./room-router.js";
-import { DEFAULT_PRESENCE_STALE_AFTER_MS } from "./gossip-extensions.js";
 import {
   hostedRoomAdverts,
   type AgentSelfAdvert,
@@ -58,11 +62,6 @@ import {
 } from "./gossip-extensions.js";
 import { peerVersionReaders } from "./peer-versions.js";
 import { listNetworkInterfaces } from "./network-interfaces.js";
-import {
-  parseListenerPolicy,
-  requireMeshGraph,
-  requireMeshTrace,
-} from "./transport-queries.js";
 import { ACCOUNT_JOIN_VERB, AccountJoin } from "./account-join.js";
 import { LanWebUis } from "./lan-web-uis.js";
 import { AGENT_DETAILS_VERB, AgentDetailsExchange } from "./agent-details.js";
@@ -78,7 +77,6 @@ import type {
   MeshTransport,
   TransportEvents,
 } from "./transport.js";
-import { createTransportEvents } from "./transport-events.js";
 import type {
   CommsStore,
   SendRoomMessageOptions,
@@ -102,28 +100,49 @@ import type {
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
-// Constants
+// Options
 // ---------------------------------------------------------------------------
 
-const DEFAULT_COORDINATOR_PORT = 19876;
-/** A device-id is a SHA-256 digest, so the stand-in peer ID a store starts with (every bridge replaces it with its identity's own device-id) has the same shape and can take part in the coordinator election. */
-const DEVICE_ID_BYTE_LENGTH = 32;
+/** Construction options for MeshStore. */
+export interface MeshStoreOptions {
+  /** Localhost TCP port the coordinator role is contested on. Defaults to DEFAULT_COORDINATOR_PORT. */
+  readonly coordinatorPort?: number | undefined;
+  /** Relay hub URL this store connects to from init until shutdown; omitted in local/test stores. */
+  readonly hubUrl?: string | undefined;
+  /** Approval timeout window (ms) for inbound room.join and first-contact DM requests. */
+  readonly roomJoinApprovalTimeoutMs?: number | undefined;
+  /** Maximum age (ms) of a gossiped advert before listAgents reports the peer offline. */
+  readonly presenceStaleAfterMs?: number | undefined;
+  /** UDP port for coordinator-free first-contact beacons/probes; omitted in inert/test stores. */
+  readonly firstContactPort?: number | undefined;
+  /** Wait window (ms) for an incumbent coordinator claim before contesting a vacant role. */
+  readonly coordinatorClaimWaitMs?: number | undefined;
+  /** Locates persisted connectionCodes and shared gatewayTrust/petname state. */
+  readonly slot?: Readonly<IdentitySlot> | undefined;
+}
 
 // ---------------------------------------------------------------------------
 // MeshStore
 // ---------------------------------------------------------------------------
 
 export class MeshStore implements CommsStore {
-  peerId: string;
+  private readonly node: WasmMeshNodeHandle;
   readonly startedAt: string;
   readonly coordinatorPort: number;
-  private readonly hubUrl: string | undefined;
   /** Read by whoever wires this store to a transport, so both halves of a room.join agree on the approval window. */
   readonly roomJoinApprovalTimeoutMs: number;
   /** Forwards a collaborator's failure to this store's own error channel, normalising a non-Error rejection on the way so a bridge always sees one shape. An arrow field rather than a method, so every collaborator can take it as a bare callback reference. */
   private readonly reportError = (error: unknown): void => {
     this.onError?.(error instanceof Error ? error : new Error(String(error)));
   };
+
+  get peerId(): string {
+    return this.node.peerId();
+  }
+
+  set peerId(value: string) {
+    this.node.setPeerId(value);
+  }
 
   /** This device's own membership proofs under its user principal and its machine, and the checks for other devices' proofs (agent-comms#266, agent-comms#343). */
   readonly membership = new GroupProofs({
@@ -148,8 +167,6 @@ export class MeshStore implements CommsStore {
 
   private transport: MeshTransport | undefined;
   private storeIdentity: MeshStoreIdentity | undefined;
-  private isShutDown = false;
-  private initialised = false;
 
   discovery: DiscoveryManager;
 
@@ -201,18 +218,10 @@ export class MeshStore implements CommsStore {
 
   /** This store's own gossip-safe agent-identity advert, synchronously, in the shape WireMeshTransport's own gossip re-advertisement timer reads on every tick -- the write half of P3.8's eventual agent register/update/offline retirement (agent-comms#48). undefined before registerAgent has ever run (nothing to advertise yet), or when this agent's own visibility isn't "visible" -- gossip already reaches every connected peer regardless of mesh-approval status (see wire-mesh-transport.ts's own allSessions/quarantine comments), so advertising a hidden or ghost agent's identity this way would leak exactly what those visibility levels exist to withhold. */
   get selfAgentAdvert(): AgentSelfAdvert | undefined {
-    const agent = this.agents.get(this.peerId);
-    if (agent?.visibility !== "visible") return undefined;
-    return {
-      name: agent.name,
-      harness: agent.harness,
-      cwd: agent.cwd,
-      pid: agent.pid,
-      startedAt: agent.startedAt,
-      tags: agent.tags,
-      subscribedRooms: agent.subscribedRooms,
-      ...this.membership.advertFields(),
-    };
+    return this.node.selfAgentAdvert(
+      this.agents.get(this.peerId),
+      this.membership.advertFields(),
+    );
   }
 
   /**
@@ -220,10 +229,9 @@ export class MeshStore implements CommsStore {
    */
   private wantsHubSession(): boolean {
     const self = this.agents.get(this.peerId);
-    return (
-      self !== undefined &&
-      self.visibility !== "ghost" &&
-      this.gatewayTrust.hasAny()
+    return this.node.wantsHubSession(
+      self?.visibility,
+      this.gatewayTrust.hasAny(),
     );
   }
 
@@ -234,10 +242,8 @@ export class MeshStore implements CommsStore {
 
   /** Whether the mesh has a live coordinator connection. */
   get connected(): boolean {
-    return (
-      this.requireTransport().isCoordinator ||
-      this.requireTransport().hasCoordinatorConnection
-    );
+    const t = this.requireTransport();
+    return this.node.isConnected(t.isCoordinator, t.hasCoordinatorConnection);
   }
 
   onDelivery:
@@ -297,21 +303,11 @@ export class MeshStore implements CommsStore {
   }
 
   constructor(options?: Readonly<MeshStoreOptions>) {
-    const {
-      coordinatorPort = DEFAULT_COORDINATOR_PORT,
-      hubUrl,
-      roomJoinApprovalTimeoutMs = ROOM_JOIN_APPROVAL_TIMEOUT_MS,
-      presenceStaleAfterMs = DEFAULT_PRESENCE_STALE_AFTER_MS,
-      coordinatorClaimWaitMs = ROOM_REQUEST_TIMEOUT_MS,
-      slot,
-    } = options ?? {};
-    this.peerId = bytesToHex(
-      crypto.getRandomValues(new Uint8Array(DEVICE_ID_BYTE_LENGTH)),
-    );
-    this.startedAt = new Date().toISOString();
-    this.coordinatorPort = coordinatorPort;
-    this.hubUrl = hubUrl;
-    this.roomJoinApprovalTimeoutMs = roomJoinApprovalTimeoutMs;
+    const { slot } = options ?? {};
+    this.node = createMeshNode(nodeHost, options);
+    this.startedAt = this.node.startedAt();
+    this.coordinatorPort = this.node.coordinatorPort();
+    this.roomJoinApprovalTimeoutMs = this.node.roomJoinApprovalTimeoutMs();
     this.gatewayTrust = new GatewayTrust({ location: slot });
     this.naming = new Naming({
       petnames: new Petnames(slot),
@@ -350,7 +346,7 @@ export class MeshStore implements CommsStore {
         this.deliveryReceivers.handler(this.onDelivery, this.reportError),
       getOnPatch: () =>
         this.patchReceivers.handler(this.onPatch, this.reportError),
-      isShutDown: () => this.isShutDown,
+      isShutDown: () => this.node.isShutDown(),
       // RoomProtocol doesn't exist yet at this point in the constructor -- this closure resolves `this.roomProtocol` lazily, only once markRead actually calls it at runtime, well after the constructor has finished.
       sendRoomRequestToMember: async (...args) =>
         this.roomProtocol.sendRoomRequestToMember(...args),
@@ -404,7 +400,7 @@ export class MeshStore implements CommsStore {
       startedAt: this.startedAt,
       getPeerId: () => this.peerId,
       requireTransport: () => this.requireTransport(),
-      presenceStaleAfterMs,
+      presenceStaleAfterMs: this.node.presenceStaleAfterMs(),
       deliveryEngine: this.deliveryEngine,
     });
 
@@ -446,7 +442,7 @@ export class MeshStore implements CommsStore {
     this.coordinatorRole = new CoordinatorRole({
       getPeerId: () => this.peerId,
       requireTransport: () => this.requireTransport(),
-      claimWaitMs: coordinatorClaimWaitMs,
+      claimWaitMs: this.node.coordinatorClaimWaitMs(),
       onGained: async () => {
         this.staleAgentChecker.start();
         this.requireTransport().setRelayEligible?.(true);
@@ -464,7 +460,7 @@ export class MeshStore implements CommsStore {
       peerInfo: this.peerInfo,
       agents: this.agents,
       coordinatorPort: this.coordinatorPort,
-      firstContactPort: options?.firstContactPort,
+      firstContactPort: this.node.firstContactPort(),
       onWebBeacon: (b) => {
         this.lanWebUis.recordBeacon(b);
       },
@@ -483,15 +479,13 @@ export class MeshStore implements CommsStore {
   /** Sets the transport (e.g. WireMeshTransport for encrypted connections). Must be called before init() or any other transport-using method. */
   setTransport(transport: Readonly<MeshTransport>): void {
     this.transport = transport;
+    this.node.setTransportAttached(true);
   }
 
   /** The set transport, or throws if setTransport() hasn't been called yet -- the single place every transport-using method reads through, so the "must call setTransport() first" contract is enforced at one boundary rather than checked ad hoc at each call site. */
   private requireTransport(): MeshTransport {
-    if (this.transport === undefined) {
-      throw new Error(
-        "MeshStore: no transport set; call setTransport() before using the store",
-      );
-    }
+    this.node.requireTransport();
+    if (this.transport === undefined) throw new Error("unreachable");
     return this.transport;
   }
 
@@ -501,6 +495,7 @@ export class MeshStore implements CommsStore {
   /** Sets the identity/clock/slot this store mints and persists room-membership grants against. Must be called before createRoom() or any other identity-using method, mirroring setTransport()'s own contract. */
   setIdentity(identity: MeshStoreIdentity): void {
     this.storeIdentity = identity;
+    this.node.setIdentityAttached(true);
     this.membership.start();
     this.stopFollowingLedger?.();
     this.stopFollowingLedger = followLedgerRevocations(
@@ -524,11 +519,8 @@ export class MeshStore implements CommsStore {
 
   /** The set identity, or throws if setIdentity() hasn't been called yet -- the single place every identity-using method reads through, mirroring requireTransport() above. */
   private requireIdentity(): MeshStoreIdentity {
-    if (this.storeIdentity === undefined) {
-      throw new Error(
-        "MeshStore: no identity set; call setIdentity() before using the store",
-      );
-    }
+    this.node.requireIdentity();
+    if (this.storeIdentity === undefined) throw new Error("unreachable");
     return this.storeIdentity;
   }
 
@@ -537,25 +529,23 @@ export class MeshStore implements CommsStore {
   // -----------------------------------------------------------------------
 
   async init(): Promise<void> {
-    if (this.initialised) return;
-    this.initialised = true;
-    await this.requireTransport().startDataServer();
-    if (this.hubUrl !== undefined) {
-      this.requireTransport().joinHub?.(this.hubUrl, () =>
-        this.wantsHubSession(),
-      );
+    const plan = this.node.beginInit();
+    if (!plan.run) return;
+    const transport = this.requireTransport();
+    await transport.startDataServer();
+    if (plan.hubUrl !== undefined) {
+      transport.joinHub?.(plan.hubUrl, () => this.wantsHubSession());
     }
 
     // Register our own peer info
-    this.peerInfo.set(this.peerId, {
-      id: this.peerId,
-      port: this.requireTransport().dataPort,
-      startedAt: this.startedAt,
-    });
+    this.peerInfo.set(
+      this.peerId,
+      this.node.buildSelfPeerInfo(transport.dataPort),
+    );
 
     await this.peerLifecycle.joinWellKnownPort();
 
-    this.requireTransport().unref();
+    transport.unref();
 
     // First contact (agent-comms#341): a coordinator-free presence on this machine or LAN, owned by PeerLifecycle; a no-op unless a firstContactPort was configured, which only bridge-mesh (every real bridge's shared bootstrap) does.
     this.peerLifecycle.startFirstContact();
@@ -1082,8 +1072,9 @@ export class MeshStore implements CommsStore {
 
   async shutdown(): Promise<void> {
     // Idempotent: a bridge's signal handler and whatever already owns its exit path can both reach here, and a second pass would try to hand the coordinator role on over sessions the first pass has already closed.
-    if (this.isShutDown) return;
-    this.isShutDown = true;
+    const agent = this.agents.get(this.peerId);
+    const plan = this.node.beginShutdown(agent !== undefined);
+    if (!plan.run) return;
     this.membership.stop();
     this.peerLifecycle.stopFirstContact();
     await this.discovery.stop();
@@ -1093,13 +1084,12 @@ export class MeshStore implements CommsStore {
     }
     this.pendingMarkReadTimers.length = 0;
 
-    const agent = this.agents.get(this.peerId);
     // Sent first, so the notice goes out ahead of every session closing, but not waited on until the transport has shut down. A peer that cannot be told is a peer that has gone, so a failure to send it is dropped. Each peer's answer comes under the network deadline, so waiting here would spend that whole deadline on a peer that has gone without this side noticing yet; closing the sessions is what ends every wait that is still open.
     let farewell: Promise<void> | undefined;
-    if (agent) {
+    if (agent && plan.farewellPatch !== undefined) {
       agent.status = "offline";
       farewell = this.deliveryEngine
-        .broadcastPatch({ type: "agent_offline", agentId: this.peerId })
+        .broadcastPatch(plan.farewellPatch)
         .catch(() => undefined);
     }
 
