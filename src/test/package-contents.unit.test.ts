@@ -29,6 +29,8 @@ function check(paths: readonly string[]): {
 describe("the package contents check", () => {
   const runtime = [
     "package.json",
+    "host-node.mjs",
+    "bin/linux-x64/agent-comms",
     "dist/cli.js",
     "dist/core/tool.js",
     "dist/core/tool.d.ts",

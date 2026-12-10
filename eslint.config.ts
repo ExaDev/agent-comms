@@ -68,7 +68,7 @@ export default defineConfig(
   },
   // @exadev/eslint-config auto-wires eslint-plugin-react once it's a devDependency, but doesn't set its own React version -- without this, every lint run prints "React version not specified in eslint-plugin-react settings" even though nothing is actually misconfigured. `version: "detect"` crashes outright ("contextOrFilename.getFilename is not a function") -- eslint-plugin-react 7.37.5's detection codepath calls a context method ESLint 10's flat-config rule context no longer exposes the way it expects -- so this pins the installed react version explicitly instead; bump it when react's own version bumps.
   {
-    files: ["**/*.{ts,tsx}"],
+    files: ["**/*.{ts,tsx,mjs}"],
     settings: { react: { version: "19.3.0" } },
   },
   // The frontend's own React component tests (rendering + user-interaction simulation via @testing-library/react) are a genuinely different kind of test from a plain unit test of a pure module -- deliberately named with their own '.component.test.tsx' suffix rather than folded into '.unit.', so exadev/test-file-kind's own default kinds list is extended here rather than relabelling that existing, meaningful distinction away.
@@ -82,11 +82,12 @@ export default defineConfig(
     },
   },
   {
-    files: ["**/*.{ts,tsx}"],
+    files: ["**/*.{ts,tsx,mjs}"],
     languageOptions: {
       parserOptions: {
         projectService: {
           allowDefaultProject: [
+            "host-node.mjs",
             "eslint.config.ts",
             "release.config.ts",
             "commitlint.config.ts",

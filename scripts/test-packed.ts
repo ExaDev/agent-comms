@@ -72,24 +72,34 @@ try {
     },
   });
   const home = join(work, "home");
-  const bridge = spawnSync(
-    "node",
-    [join(installed, "dist", "cli.js"), "bridge", "mcp"],
-    {
-      input: `${initialize}\n`,
-      encoding: "utf8",
-      timeout: 20_000,
-      killSignal: "SIGKILL",
-      env: { ...process.env, HOME: home, USERPROFILE: home },
-    },
-  );
+  const launcher = join(installed, "host-node.mjs");
+  const statusCheck = spawnSync("node", [launcher, "status"], {
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+  });
+  if (
+    statusCheck.status !== 0 ||
+    !statusCheck.stdout.includes("Agent Comms status")
+  ) {
+    throw new Error(
+      `the installed native binary did not report status:\n${statusCheck.stdout}\n${statusCheck.stderr}`,
+    );
+  }
+  const bridge = spawnSync("node", [launcher, "bridge", "mcp"], {
+    input: `${initialize}\n`,
+    encoding: "utf8",
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+  });
   if (!bridge.stdout.includes('"protocolVersion"')) {
     throw new Error(
       `the installed bridge did not answer initialize:\n${bridge.stdout}\n${bridge.stderr}`,
     );
   }
   console.log(
-    "the installed package passed the smoke test and answered initialize",
+    "the installed package passed status, the smoke test and answered initialize",
   );
 } finally {
   rmSync(work, { recursive: true, force: true });

@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createSystemClock } from "wire-mesh-core/adapters/system-clock";
 import {
@@ -28,7 +30,7 @@ import {
   loadOrCreateMachineIdentity,
 } from "../core/machine-identity.js";
 import { openAccountLedger } from "../core/account-ledger-store.js";
-import { runAccountCommand, type AccountCliIo } from "../account-cli.js";
+import { ACCOUNT_PASSPHRASE_ENV } from "../account-cli.js";
 import {
   freeLocalPort,
   TeardownStack,
@@ -221,24 +223,27 @@ it("the environment selects the shared folder, while legacy slot.dir keeps its e
   ).toBe(true);
 });
 
-it("account export and import use the environment's directory", async () => {
+it("account export and import use the environment's directory", () => {
+  const hostNode = fileURLToPath(
+    new URL("../../host-node.mjs", import.meta.url),
+  );
   const bundle = path.join(root, "account.bundle");
-  const io: AccountCliIo = {
-    readSecret: async () => "A private test account passphrase",
-    log: () => undefined,
-    env: {},
-    openStore: async () => {
-      throw new Error("export/import must not start a mesh");
-    },
+  const envPassphrase = "A private test account passphrase";
+  const runNativeAccount = (args: readonly string[]): void => {
+    const res = spawnSync(process.execPath, [hostNode, "account", ...args], {
+      encoding: "utf-8",
+      env: { ...process.env, [ACCOUNT_PASSPHRASE_ENV]: envPassphrase },
+    });
+    expect(res.status, res.stderr).toBe(0);
   };
-  await runAccountCommand(["export", bundle], io);
+  runNativeAccount(["export", bundle]);
   const original = fs.readFileSync(
     path.join(defaultDir, "user-identity.json"),
     "utf-8",
   );
   const importedDir = path.join(root, "imported");
   vi.stubEnv(DATA_DIR_ENV_VAR, importedDir);
-  await runAccountCommand(["import", bundle], io);
+  runNativeAccount(["import", bundle]);
   expect(loadOrCreateUserIdentity({ dir: importedDir }).deviceId).toEqual(
     loadOrCreateUserIdentity({ dir: defaultDir }).deviceId,
   );

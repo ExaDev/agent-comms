@@ -62,8 +62,11 @@ jobs:
 
   test:
     name: Test
+    needs: [native-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      AGENT_COMMS_USE_PREBUILT_BIN: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -71,6 +74,11 @@ jobs:
         with:
           node-version-file: .tool-versions
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v7
+        with:
+          name: agent-comms-bin-linux-x64
+          path: bin
+      - run: chmod +x bin/linux-x64/agent-comms
       - uses: actions/cache@v6
         with:
           path: .turbo
@@ -197,11 +205,74 @@ jobs:
       - name: Test that check against a platform-gated crate
         run: python3 -I scripts/test_check_deny_allowlist.py
 
+  native-binaries:
+    name: Native binaries (${{ matrix.platform }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            target: x86_64-unknown-linux-musl
+            runs_on: ubuntu-latest
+            native_test: true
+          - platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            runs_on: ubuntu-24.04-arm
+            native_test: true
+          - platform: darwin-arm64
+            target: aarch64-apple-darwin
+            runs_on: macos-15
+            native_test: true
+          - platform: darwin-x64
+            target: x86_64-apple-darwin
+            runs_on: macos-15
+            native_test: false
+          - platform: win32-x64
+            target: x86_64-pc-windows-msvc
+            runs_on: windows-latest
+            native_test: true
+          - platform: win32-arm64
+            target: aarch64-pc-windows-msvc
+            runs_on: windows-latest
+            native_test: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl linker tools on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install the pinned toolchain and target
+        working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: ${{ matrix.platform }}-${{ matrix.target }}
+      - name: Test native binary crate
+        if: matrix.native_test
+        shell: bash
+        run: sh scripts/rust.sh test-bin "${{ matrix.target }}"
+      - name: Build stripped release binary
+        shell: bash
+        run: sh scripts/rust.sh build-bin "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: agent-comms-bin-${{ matrix.platform }}
+          path: bin
+          if-no-files-found: error
+
   # The single stable target for the main ruleset: it aggregates every job that runs on a pull request, so the required check never needs updating when a job is added, renamed or split. It runs even when a needed job fails or is cancelled, because a skipped aggregate would read as passing. A needed job that finishes as skipped counts as passing. Jobs that run only on a push or a dispatch are not needed, and src/test/ci-required-checks.unit.test.ts holds that to the exact conditions it recognises.
   required-checks:
     name: Required Checks
     if: always()
-    needs: [lint, typecheck, test, e2e, rust, cargo-deny]
+    needs: [lint, typecheck, test, e2e, rust, cargo-deny, native-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -254,7 +325,7 @@ jobs:
   release:
     name: Release
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [lint, typecheck, test, e2e]
+    needs: [lint, typecheck, test, e2e, rust, cargo-deny, native-binaries]
     runs-on: ubuntu-latest
     steps:
       # The release commit is a direct push to main, and main's ruleset requires status checks on every change unless the actor is a bypass actor. The default GITHUB_TOKEN is not one, so the push authenticates as the org-wide "exadev" GitHub App instead, which is an Integration bypass actor on this repository's ruleset. GITHUB_TOKEN stays in the semantic-release env below for creating the GitHub release and commenting on issues and pull requests.
@@ -275,7 +346,19 @@ jobs:
           node-version-file: .tool-versions
           # Do NOT set registry-url — it creates an .npmrc that overrides OIDC
       - run: pnpm install --frozen-lockfile
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: agent-comms-bin-*
+          merge-multiple: true
+          path: bin
+      - name: Mark downloaded Unix binaries executable
+        run: chmod +x bin/linux-*/* bin/darwin-*/*
       - run: pnpm run build
+      - name: Check packed package size budget
+        run: sh scripts/rust.sh xtask package-size
       - run: HUSKY=0 pnpm exec semantic-release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,6 +1,7 @@
 node_modules/
 rust/target/
 dist/
+bin/
 generated/
 *.tsbuildinfo
 .DS_Store

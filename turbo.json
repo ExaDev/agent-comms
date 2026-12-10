@@ -9,6 +9,11 @@
       "inputs": ["generated/**", "src/**", "!src/bridges/user/web/dist/**", "scripts/copy-web-assets.ts", "tsconfig.json", "tsconfig.build.json"],
       "outputs": ["dist/**"]
     },
+    "_build:bin": {
+      "inputs": ["rust/**", "scripts/rust.sh"],
+      "outputs": ["bin/**"],
+      "passThroughEnv": ["AGENT_COMMS_USE_PREBUILT_BIN"]
+    },
     "_build:frontend": {
       "dependsOn": ["_build:wasm"],
       "inputs": ["generated/**", "src/bridges/user/web/vite.config.ts", "src/bridges/user/web/frontend/**"],
@@ -32,7 +37,7 @@
       // The web-bridge integration tests request the frontend routes, which serve src/bridges/user/web/dist.
       // Without this dependency, a fresh checkout with no prior build (a new worktree running the tests, in
       // particular) gets 503 from those routes and fails those suites rather than actually exercising them.
-      "dependsOn": ["_build:frontend", "_build:wasm"]
+      "dependsOn": ["_build:bin", "_build:frontend", "_build:wasm"]
     },
     "_test:e2e": {
       // A real browser driving a real server over a real socket -- exactly the kind of run where replaying a stale cached pass could mask a genuine regression in the actual runtime environment, so it's never cached.

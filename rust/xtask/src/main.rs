@@ -1,7 +1,9 @@
-//! The `npm agent-comms` task builds the WebAssembly bindings via `wasm-npm` and generates
-//! `generated/schemas.{js,d.ts}` and `generated/core.{js,d.ts}`, run via `sh scripts/rust.sh xtask npm agent-comms`.
+//! Build and release tasks (`npm agent-comms`, `sync-release-metadata`, `package-size`),
+//! run via `sh scripts/rust.sh xtask <subcommand>`.
 
 mod companion;
+mod package_size;
+mod release_metadata;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,10 +34,11 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
+    let rust = rust_directory();
+    let root = rust.parent().ok_or("the rust directory has no parent")?;
+
     match arguments {
         [command, name] if command == "npm" && name == AGENT_COMMS_PACKAGE.name => {
-            let rust = rust_directory();
-            let root = rust.parent().ok_or("the rust directory has no parent")?;
             let layout = Layout {
                 rust: &rust,
                 package_directory: root,
@@ -66,7 +69,22 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 .map_err(|err| format!("failed to write {}: {err}", init_node.display()))?;
             Ok(())
         }
-        _ => Err("usage: sh scripts/rust.sh xtask npm agent-comms".to_owned()),
+        [command] if command == "sync-release-metadata" => {
+            release_metadata::sync_release_metadata(root)
+        }
+        [command] if command == "package-size" => {
+            package_size::check_package_size(root, package_size::MAX_PACKED_TARBALL_BYTES)
+        }
+        [command, flag, raw_budget] if command == "package-size" && flag == "--max-bytes" => {
+            let max_bytes: u64 = raw_budget
+                .parse()
+                .map_err(|_| format!("invalid --max-bytes value: {raw_budget}"))?;
+            package_size::check_package_size(root, max_bytes)
+        }
+        _ => Err(
+            "usage: sh scripts/rust.sh xtask <npm agent-comms | sync-release-metadata | package-size [--max-bytes <bytes>]>"
+                .to_owned(),
+        ),
     }
 }
 

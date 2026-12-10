@@ -2,8 +2,10 @@
  * Unit tests for the account key's export and import (agent-comms#344): the passphrase-sealed bundle, the `account export`/`account import` commands built on it, and what importing does to the machine it lands on.
  */
 
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createSystemClock } from "wire-mesh-core/adapters/system-clock";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
@@ -26,14 +28,13 @@ import {
   loadOrCreateUserIdentity,
 } from "../core/user-identity.js";
 import { generateWriterNonce } from "../core/account-ledger-crypto.js";
-import {
-  ACCOUNT_PASSPHRASE_ENV,
-  runAccountCommand,
-  type AccountCliIo,
-} from "../account-cli.js";
+import { ACCOUNT_PASSPHRASE_ENV } from "../account-cli.js";
 import { scratchDirectory } from "./scratch-directory.helper.js";
 
 const PASSPHRASE = "correct horse battery staple";
+const HOST_NODE = fileURLToPath(
+  new URL("../../host-node.mjs", import.meta.url),
+);
 
 function tempDir(): string {
   return scratchDirectory("agent-comms-account-transfer-");
@@ -45,17 +46,33 @@ function principalIn(dir: string): string {
   );
 }
 
-function io(passphrase: string): AccountCliIo & { lines: string[] } {
-  const lines: string[] = [];
+function runNativeAccountCli(
+  args: readonly string[],
+  options: Readonly<{ dir: string; passphrase?: string }>,
+): { lines: string[]; stderr: string } {
+  const baseEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => key !== ACCOUNT_PASSPHRASE_ENV,
+    ),
+  );
+  const env: Record<string, string | undefined> =
+    options.passphrase === undefined
+      ? { ...baseEnv, AGENT_COMMS_DATA_DIR: options.dir }
+      : {
+          ...baseEnv,
+          AGENT_COMMS_DATA_DIR: options.dir,
+          [ACCOUNT_PASSPHRASE_ENV]: options.passphrase,
+        };
+  const result = spawnSync(process.execPath, [HOST_NODE, "account", ...args], {
+    encoding: "utf-8",
+    env,
+  });
+  if (result.status !== 0) {
+    throw new Error(result.stderr || result.stdout || "account CLI failed");
+  }
   return {
-    lines,
-    readSecret: async () => Promise.resolve(passphrase),
-    log: (line) => {
-      lines.push(line);
-    },
-    env: {},
-    openStore: async () =>
-      Promise.reject(new Error("export and import open no store")),
+    lines: result.stdout.split("\n").filter((line) => line !== ""),
+    stderr: result.stderr,
   };
 }
 
@@ -123,17 +140,19 @@ describe("account bundle", () => {
 });
 
 describe("account export and import", () => {
-  it("round-trips the account from one machine to another", async () => {
+  it("round-trips the account from one machine to another", () => {
     const machineA = tempDir();
     const machineB = tempDir();
     const file = path.join(tempDir(), "account.bundle");
     const principal = principalIn(machineA);
 
-    await runAccountCommand(["export", file], io(PASSPHRASE), {
+    runNativeAccountCli(["export", file], {
       dir: machineA,
+      passphrase: PASSPHRASE,
     });
-    await runAccountCommand(["import", file], io(PASSPHRASE), {
+    runNativeAccountCli(["import", file], {
       dir: machineB,
+      passphrase: PASSPHRASE,
     });
 
     expect(principalIn(machineB)).toBe(principal);
@@ -147,11 +166,13 @@ describe("account export and import", () => {
     loadOrCreateUserIdentity({ dir: machineA });
     await saveUserDisplayName({ dir: machineA }, "work account");
 
-    await runAccountCommand(["export", file], io(PASSPHRASE), {
+    runNativeAccountCli(["export", file], {
       dir: machineA,
+      passphrase: PASSPHRASE,
     });
-    await runAccountCommand(["import", file], io(PASSPHRASE), {
+    runNativeAccountCli(["import", file], {
       dir: machineB,
+      passphrase: PASSPHRASE,
     });
 
     expect(loadUserDisplayName({ dir: machineB })).toBe("work account");
@@ -186,11 +207,13 @@ describe("account export and import", () => {
       generateWriterNonce,
     );
 
-    await runAccountCommand(["export", file], io(PASSPHRASE), {
+    runNativeAccountCli(["export", file], {
       dir: machineA,
+      passphrase: PASSPHRASE,
     });
-    await runAccountCommand(["import", file], io(PASSPHRASE), {
+    runNativeAccountCli(["import", file], {
       dir: machineB,
+      passphrase: PASSPHRASE,
     });
 
     const nonceB = await loadOrCreateLedgerWriterNonce(
@@ -213,11 +236,13 @@ describe("account export and import", () => {
     const tokenId = randomId();
     await ledgerA.recordGrant("device", "device-a", tokenId);
 
-    await runAccountCommand(["export", file], io(PASSPHRASE), {
+    runNativeAccountCli(["export", file], {
       dir: machineA,
+      passphrase: PASSPHRASE,
     });
-    await runAccountCommand(["import", file], io(PASSPHRASE), {
+    runNativeAccountCli(["import", file], {
       dir: machineB,
+      passphrase: PASSPHRASE,
     });
     const ledgerB = await openAccountLedger({
       userIdentityOptions: { dir: machineB },
@@ -235,17 +260,20 @@ describe("account export and import", () => {
     expect(grants.map((grant) => grant.tokenId)).toEqual([tokenId]);
   });
 
-  it("sets aside a different account the importing machine already held", async () => {
+  it("sets aside a different account the importing machine already held", () => {
     const machineA = tempDir();
     const machineB = tempDir();
     const file = path.join(tempDir(), "account.bundle");
     const previous = principalIn(machineB);
-    const output = io(PASSPHRASE);
 
-    await runAccountCommand(["export", file], io(PASSPHRASE), {
+    runNativeAccountCli(["export", file], {
       dir: machineA,
+      passphrase: PASSPHRASE,
     });
-    await runAccountCommand(["import", file], output, { dir: machineB });
+    const output = runNativeAccountCli(["import", file], {
+      dir: machineB,
+      passphrase: PASSPHRASE,
+    });
 
     const replaced = path.join(
       machineB,
@@ -256,29 +284,36 @@ describe("account export and import", () => {
     expect(output.lines.join("\n")).toContain(replaced);
   });
 
-  it("does not overwrite an existing file on export", async () => {
+  it("does not overwrite an existing file on export", () => {
     const machineA = tempDir();
     const file = path.join(tempDir(), "account.bundle");
     fs.writeFileSync(file, "keep me");
 
-    await expect(
-      runAccountCommand(["export", file], io(PASSPHRASE), { dir: machineA }),
-    ).rejects.toThrow(/EEXIST/);
+    expect(() =>
+      runNativeAccountCli(["export", file], {
+        dir: machineA,
+        passphrase: PASSPHRASE,
+      }),
+    ).toThrow(/EEXIST/);
     expect(fs.readFileSync(file, "utf-8")).toBe("keep me");
   });
 
-  it("takes the passphrase from the environment when it is set", async () => {
+  it("takes the passphrase from the environment and refuses a non-TTY prompt when unset", () => {
     const machineA = tempDir();
     const machineB = tempDir();
     const file = path.join(tempDir(), "account.bundle");
-    const fromEnv = {
-      ...io("not the passphrase at all"),
-      env: { [ACCOUNT_PASSPHRASE_ENV]: PASSPHRASE },
-    };
 
-    await runAccountCommand(["export", file], fromEnv, { dir: machineA });
-    await runAccountCommand(["import", file], io(PASSPHRASE), {
+    expect(() =>
+      runNativeAccountCli(["export", file], { dir: machineA }),
+    ).toThrow(new RegExp(ACCOUNT_PASSPHRASE_ENV));
+
+    runNativeAccountCli(["export", file], {
+      dir: machineA,
+      passphrase: PASSPHRASE,
+    });
+    runNativeAccountCli(["import", file], {
       dir: machineB,
+      passphrase: PASSPHRASE,
     });
 
     expect(principalIn(machineB)).toBe(principalIn(machineA));

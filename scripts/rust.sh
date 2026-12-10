@@ -12,6 +12,8 @@
 #   metadata [manifest]         the workspace members as cargo metadata JSON on stdout
 #   check-wasm                  check the Wasm binding crate on wasm32-unknown-unknown
 #   xtask <arguments>           build tasks, e.g. `xtask npm agent-comms`
+#   build-bin [target]          builds the release native binary into bin/<platform>/
+#   test-bin [target]           runs the native CLI binary crate tests
 #   install-wasm-bindgen        installs wasm-bindgen-cli at the version Cargo.lock pins
 set -eu
 
@@ -38,6 +40,38 @@ CARGO_BUILD_BUILD_DIR=$PWD/target
 export RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 unset CARGO_BUILD_TARGET_DIR
 
+resolve_bin_platform() {
+  if [ -n "${1:-}" ]; then
+    case "$1" in
+      x86_64-unknown-linux-*) printf '%s %s\n' "linux-x64" "agent-comms" ;;
+      aarch64-unknown-linux-*) printf '%s %s\n' "linux-arm64" "agent-comms" ;;
+      aarch64-apple-darwin) printf '%s %s\n' "darwin-arm64" "agent-comms" ;;
+      x86_64-apple-darwin) printf '%s %s\n' "darwin-x64" "agent-comms" ;;
+      x86_64-pc-windows-*) printf '%s %s\n' "win32-x64" "agent-comms.exe" ;;
+      aarch64-pc-windows-*) printf '%s %s\n' "win32-arm64" "agent-comms.exe" ;;
+      *)
+        echo "rust.sh: unsupported binary target '$1'" >&2
+        exit 2
+        ;;
+    esac
+    return
+  fi
+  os_name=$(uname -s)
+  arch_name=$(uname -m)
+  case "${os_name}:${arch_name}" in
+    Linux:x86_64|Linux:amd64) printf '%s %s\n' "linux-x64" "agent-comms" ;;
+    Linux:aarch64|Linux:arm64) printf '%s %s\n' "linux-arm64" "agent-comms" ;;
+    Darwin:arm64) printf '%s %s\n' "darwin-arm64" "agent-comms" ;;
+    Darwin:x86_64) printf '%s %s\n' "darwin-x64" "agent-comms" ;;
+    MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64|Windows_NT:x86_64) printf '%s %s\n' "win32-x64" "agent-comms.exe" ;;
+    MINGW*:ARM64|MSYS*:ARM64|Windows_NT:ARM64|MINGW*:aarch64) printf '%s %s\n' "win32-arm64" "agent-comms.exe" ;;
+    *)
+      echo "rust.sh: unsupported host OS/arch '${os_name}/${arch_name}'" >&2
+      exit 2
+      ;;
+  esac
+}
+
 check=${1:-}
 [ "$#" -eq 0 ] || shift
 case "$check" in
@@ -60,6 +94,31 @@ case "$check" in
     fi
     ;;
   xtask) cargo run --locked --package xtask -- "$@" ;;
+  build-bin)
+    target=${1:-}
+    set -- $(resolve_bin_platform "$target")
+    platform=$1 bin_name=$2
+    if [ "${AGENT_COMMS_USE_PREBUILT_BIN:-0}" = "1" ] && [ -f "../bin/$platform/$bin_name" ]; then
+      exit 0
+    fi
+    if [ -n "$target" ]; then
+      cargo build --locked --release --package agent-comms --target "$target"
+      built=target/$target/release/$bin_name
+    else
+      cargo build --locked --release --package agent-comms
+      built=target/release/$bin_name
+    fi
+    mkdir -p "../bin/$platform"
+    cp "$built" "../bin/$platform/$bin_name"
+    chmod +x "../bin/$platform/$bin_name" 2>/dev/null || true
+    ;;
+  test-bin)
+    if [ "$#" -gt 0 ]; then
+      cargo test --locked --package agent-comms --target "$1"
+    else
+      cargo test --locked --package agent-comms
+    fi
+    ;;
   install-wasm-bindgen)
     version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
     [ -n "$version" ] || { echo "Cargo.lock does not pin wasm-bindgen" >&2; exit 1; }
@@ -68,7 +127,7 @@ case "$check" in
     fi
     ;;
   *)
-    echo "usage: rust.sh fmt|clippy|test|check-wasm|deny|advisories|deny-bans|deny-bans-json|metadata|xtask|install-wasm-bindgen [arguments]" >&2
+    echo "usage: rust.sh fmt|clippy|test|check-wasm|deny|advisories|deny-bans|deny-bans-json|metadata|xtask|build-bin|test-bin|install-wasm-bindgen [arguments]" >&2
     exit 2
     ;;
 esac
