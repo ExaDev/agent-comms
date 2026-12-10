@@ -5,13 +5,14 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// Packed tarball budget for Wave 6 (`#514`):
-/// - Baseline package with 1 stripped linux-x64 binary (634 KB raw, 329,748 B gzipped):
-///   `4,617,847` packed bytes (`14,546,325` unpacked bytes, 864 files).
-/// - Projected 6-platform tarball (`linux-{x64,arm64}`, `darwin-{arm64,x64}`, `win32-{x64,arm64}`):
-///   `~4.62 MB + 5 * ~350 KB ≈ 6.37 MB`.
-/// - 8 MiB (`8_388_608` bytes) leaves headroom for platform size variance while catching accidental bloat;
-///   will be revised in `#515` when `tokio` and `rustls` enter the native binary.
+/// Packed tarball budget for Wave 7 (`#515`):
+/// - Stripped `linux-x64` binary (`649,128` B raw, `329,624` B gzipped): `agent_comms::mesh`
+///   (`tokio`/`rustls`) is unrouted from `main.rs` until switchover (`#525`/`#526`) and is
+///   stripped by release LTO in `#515`.
+/// - Measured package tarball (`npm pack --dry-run`): `4,613,239` packed bytes
+///   (`14,516,699` unpacked bytes, 864 files).
+/// - 8 MiB (`8_388_608` bytes) leaves headroom for 6-platform variance while catching bloat;
+///   this budget will be re-measured and revised when `#525`/`#526` link `agent_comms::mesh`.
 pub const MAX_PACKED_TARBALL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

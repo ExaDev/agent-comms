@@ -1,7 +1,9 @@
-//! Native `agent-comms` CLI crate (`setup`, `status`, `remove`, `account export`/`import`).
+//! Native `agent-comms` CLI crate (`setup`, `status`, `remove`, `account export`/`import`,
+//! and the native peer mesh runtime).
 
 pub mod account;
 pub mod args;
+pub mod mesh;
 pub mod setup;
 pub mod std_host;
 

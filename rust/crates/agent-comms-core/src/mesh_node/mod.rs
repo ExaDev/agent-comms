@@ -77,6 +77,7 @@ pub use effects::{
     AgentSelfAdvertPayload, InitStartPlan, ManageResponseOutcome, MeshEffect, QuarantineDecision,
     ShutdownStartPlan, TransportEvent, decide_quarantined_frame, transport_event_target,
 };
+pub use events::GossipDirectoryEntry;
 pub use options::{
     DEFAULT_COORDINATOR_PORT, DEFAULT_PENDING_CONNECTION_TIMEOUT_MS, DEVICE_ID_BYTE_LENGTH,
     ListenerPolicy, MeshNodeOptions, REQUIRE_IDENTITY_ERROR, REQUIRE_TRANSPORT_ERROR,
@@ -179,6 +180,11 @@ impl MeshNode {
             data_dir: None,
         };
 
+        let mut slot_store = SlotStore::new();
+        if options.slot.is_none() {
+            let _ = slot_store.mark_ephemeral(host, &fallback_slot);
+        }
+
         Ok(Self {
             peer_id: peer_id.clone(),
             started_at,
@@ -195,7 +201,7 @@ impl MeshNode {
             transport_data_port: 0,
             trust_location,
             fallback_slot,
-            slot_store: SlotStore::new(),
+            slot_store,
             delivery: DeliveryEngineCore::new(peer_id),
             identity_cache: HashMap::new(),
             peer_info: OrderedMap::default(),

@@ -287,6 +287,20 @@ impl SlotStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Marks `slot` as backed by ephemeral in-memory token records so headless or
+    /// unpersisted nodes never read or write slot files on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolving `slot`'s path fails.
+    pub fn mark_ephemeral(&mut self, host: &dyn Host, slot: &IdentitySlot) -> Result<(), String> {
+        let paths = slot_paths(host, slot)?;
+        self.ephemeral_token_records
+            .entry(paths.identity_file)
+            .or_default();
+        Ok(())
+    }
 }
 
 /// Failure during slot identity loading or token updates.

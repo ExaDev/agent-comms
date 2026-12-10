@@ -320,10 +320,9 @@ impl MeshNode {
     fn on_peer_connected(
         &mut self,
         connection_id: &str,
-        info: &PeerInfo,
+        _info: &PeerInfo,
         effects: &mut Vec<MeshEffect>,
     ) {
-        self.peer_info.set(info.id.clone(), info.clone());
         if !self.delivery.agents.is_empty()
             && let Ok(val) = serde_json::to_value(self.serialise())
             && let Ok(snap_obj) = serde_json::from_value::<OrderedJsonObject>(val)
@@ -971,5 +970,131 @@ impl MeshNode {
             self.gateway_trust
                 .note_verified_member(now_ms, device_hex, v, expires_at);
         }
+    }
+
+    /// Merges one local peer gossip advert into `known_devices_index` and
+    /// `known_device_adverts` without firing presence change events (presence
+    /// change deduplication is owned per-session by the transport watcher).
+    pub fn merge_local_gossip_advert(&mut self, entry: GossipDirectoryEntry) -> bool {
+        let pair = [(entry.device_id.clone(), entry.snapshot_seconds)];
+        let winning = self.known_devices_index.merge_decisions(&pair, true);
+        if winning.is_empty() {
+            return false;
+        }
+        let known_adv = KnownDeviceAdvert {
+            device_id: entry.device_id.clone(),
+            advert: entry.advert,
+        };
+        self.known_device_adverts
+            .set(entry.device_id, (known_adv, entry.raw_advert));
+        true
+    }
+
+    /// Drops an awaiting `connect_request` entry when an unapproved requester
+    /// disconnects before an accept/reject decision arrives, without emitting
+    /// a `PeerDisconnected` event.
+    pub fn clear_pending_connection_on_disconnect(&mut self, connection_id: &str) -> bool {
+        let removed = self
+            .connection_approval
+            .reject_connection(connection_id)
+            .is_ok();
+        self.unapproved_sessions.remove(connection_id);
+        removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::MemoryHost;
+    use crate::mesh_node::MeshNodeOptions;
+    use serde_json::json;
+
+    #[test]
+    fn merge_local_gossip_advert_keeps_freshest_snapshot_without_presence_side_effects() {
+        let host = MemoryHost::new("/home/tester", "test-host", 1001);
+        host.set_now_ms(1_700_000_000_000);
+        let mut node = MeshNode::new(&host, MeshNodeOptions::default()).expect("node");
+        let older = GossipDirectoryEntry {
+            device_id: "peer-1".to_owned(),
+            snapshot_seconds: 100,
+            advert: serde_json::from_value(json!({ "presence/status": "active" })).expect("map"),
+            raw_advert: json!({ "snapshot-seconds": 100 }),
+        };
+        assert!(node.merge_local_gossip_advert(older));
+        let stale = GossipDirectoryEntry {
+            device_id: "peer-1".to_owned(),
+            snapshot_seconds: 99,
+            advert: serde_json::from_value(json!({ "presence/status": "idle" })).expect("map"),
+            raw_advert: json!({ "snapshot-seconds": 99 }),
+        };
+        assert!(!node.merge_local_gossip_advert(stale));
+        let newer = GossipDirectoryEntry {
+            device_id: "peer-1".to_owned(),
+            snapshot_seconds: 101,
+            advert: serde_json::from_value(json!({ "presence/status": "busy" })).expect("map"),
+            raw_advert: json!({ "snapshot-seconds": 101 }),
+        };
+        assert!(node.merge_local_gossip_advert(newer));
+        assert_eq!(node.list_known_devices().len(), 1);
+    }
+
+    #[test]
+    fn clear_pending_connection_on_disconnect_removes_pending_entry() {
+        let host = MemoryHost::new("/home/tester", "test-host", 1001);
+        host.set_now_ms(1_700_000_000_000);
+        let mut node = MeshNode::new(&host, MeshNodeOptions::default()).expect("node");
+        node.note_unapproved_session("pending-peer");
+        let _ = node.handle_quarantined_frame(
+            &host,
+            "pending-peer",
+            1,
+            &json!({
+                "verb": crate::room_router::FRAME_VERB,
+                "params": {
+                    "message": {
+                        "method": "connect_request",
+                        "peerId": "pending-peer",
+                        "dataPort": 0,
+                        "name": "bob",
+                        "fingerprint": ""
+                    }
+                }
+            }),
+            true,
+        );
+        assert_eq!(node.list_pending_connections().len(), 1);
+        assert!(node.clear_pending_connection_on_disconnect("pending-peer"));
+        assert!(node.list_pending_connections().is_empty());
+        assert!(!node.clear_pending_connection_on_disconnect("pending-peer"));
+    }
+
+    #[test]
+    fn peer_connected_does_not_clobber_existing_peer_info_port() {
+        let host = MemoryHost::new("/home/tester", "test-host", 1001);
+        host.set_now_ms(1_700_000_000_000);
+        let mut node = MeshNode::new(&host, MeshNodeOptions::default()).expect("node");
+        node.peer_info.set(
+            "peer-1".to_owned(),
+            PeerInfo {
+                id: "peer-1".to_owned(),
+                port: 4123.0,
+                started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                host: None,
+            },
+        );
+        let _ = node.handle_transport_event(
+            &host,
+            TransportEvent::PeerConnected {
+                connection_id: "peer-1".to_owned(),
+                info: PeerInfo {
+                    id: "peer-1".to_owned(),
+                    port: 0.0,
+                    started_at: "2026-01-01T00:00:01.000Z".to_owned(),
+                    host: None,
+                },
+            },
+        );
+        assert_eq!(node.peer_info.get("peer-1").map(|p| p.port), Some(4123.0));
     }
 }

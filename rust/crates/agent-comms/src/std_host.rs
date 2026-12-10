@@ -14,7 +14,7 @@ use agent_comms_core::host::{FileStat, Host, HostError, HostErrorKind, PathStyle
 const PROC_STAT_START_TIME_INDEX: usize = 19;
 
 /// Native [`Host`] implementation backed by `std` and platform syscalls (`rustix` on Unix).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct StdHost {
     hostname: OnceLock<String>,
     own_start_marker: OnceLock<Option<String>>,

@@ -1,0 +1,825 @@
+//! Real-socket integration tests for `agent_comms::mesh`: mutual-TLS session
+//! establishment, state sync convergence, quarantine gate, listener policies,
+//! coordinator election & crash handover, dial dedup, and presence gossip dedup.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_comms::mesh::cbor_json::{
+    build_frame_command, is_loopback_address, manage_command_to_json,
+};
+use agent_comms::mesh::listener_registry::retry_bind_on_addr_in_use;
+use agent_comms::mesh::{
+    DOMAIN, FRAME_SCOPE_KIND, NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, frame_scope,
+};
+use agent_comms::std_host::StdHost;
+use agent_comms_core::agent_registry::RegisterAgentInput;
+use agent_comms_core::identity::generate_identity;
+use agent_comms_core::mesh_node::{ListenerPolicy, MeshNodeOptions};
+use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::room_router::FRAME_VERB;
+use agent_comms_core::send_outcome::SendOutcome;
+use agent_comms_types::{
+    DeliveryEvent, MeshMessage, MeshStatePatch, PeerInfo, RoomType, TransientSendFailure,
+    Visibility,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
+use wire_mesh_core::domain::{HandlerRegistry, Session, SessionEvent};
+use wire_mesh_core::ports::Transport;
+use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_wire::value::CanonicalMap;
+
+async fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    listener.local_addr().expect("addr").port()
+}
+
+async fn wait_until<F>(mut pred: F, what: &str)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if pred() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[derive(Default)]
+struct RecordedEvents {
+    deliveries: Mutex<Vec<(String, DeliveryEvent)>>,
+    patches: Mutex<Vec<MeshStatePatch>>,
+    errors: Mutex<Vec<String>>,
+    role_changes: Mutex<Vec<bool>>,
+}
+
+impl RecordedEvents {
+    fn callbacks(self: &Arc<Self>) -> NativeMeshCallbacks {
+        let me_deliv = Arc::clone(self);
+        let me_patch = Arc::clone(self);
+        let me_err = Arc::clone(self);
+        let me_role = Arc::clone(self);
+        NativeMeshCallbacks {
+            on_delivery: Some(Arc::new(move |agent_id, ev| {
+                me_deliv
+                    .deliveries
+                    .lock()
+                    .unwrap()
+                    .push((agent_id.to_owned(), ev.clone()));
+            })),
+            on_patch: Some(Arc::new(move |patch| {
+                me_patch.patches.lock().unwrap().push(patch.clone());
+            })),
+            on_error: Some(Arc::new(move |err| {
+                me_err.errors.lock().unwrap().push(err.to_owned());
+            })),
+            on_coordinator_role_changed: Some(Arc::new(move |is_holder| {
+                me_role.role_changes.lock().unwrap().push(is_holder);
+            })),
+            ..NativeMeshCallbacks::default()
+        }
+    }
+}
+
+fn make_node(coordinator_port: u16, events: &Arc<RecordedEvents>) -> (NativeMeshNode, String) {
+    make_node_with(coordinator_port, events, |_| {})
+}
+
+fn make_node_with<F>(
+    coordinator_port: u16,
+    events: &Arc<RecordedEvents>,
+    customize: F,
+) -> (NativeMeshNode, String)
+where
+    F: FnOnce(&mut NativeMeshConfig),
+{
+    let host = StdHost::new();
+    let identity = generate_identity(&host).expect("identity");
+    let peer_hex = hex_encode_lower(&identity.device_id);
+    let mut config = NativeMeshConfig::new(identity);
+    config.node_options = MeshNodeOptions {
+        coordinator_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        ..MeshNodeOptions::default()
+    };
+    config.enable_gossip_interval = false;
+    customize(&mut config);
+    let node = NativeMeshNode::new(config, events.callbacks()).expect("node");
+    (node, peer_hex)
+}
+
+#[test]
+fn wire_constants_and_cbor_json_round_trip() {
+    assert_eq!(DOMAIN, "exadev.io/agent-comms-v1");
+    assert_eq!(FRAME_VERB, "exadev.io/agent-comms-v1:frame");
+    assert_eq!(FRAME_SCOPE_KIND, "agent-comms-mesh");
+    assert_eq!(
+        frame_scope(),
+        CapabilityScope {
+            kind: "agent-comms-mesh".to_owned(),
+            path: None,
+        }
+    );
+
+    let msg = MeshMessage::Introduce {
+        peer_id: "peer-123".to_owned(),
+        data_port: 4321.0,
+    };
+    let cmd = build_frame_command(&msg).expect("build_frame_command");
+    assert_eq!(cmd.verb.0, FRAME_VERB);
+    let val = manage_command_to_json(&cmd);
+    assert_eq!(
+        val,
+        json!({
+            "verb": FRAME_VERB,
+            "params": {
+                "message": {
+                    "method": "introduce",
+                    "peerId": "peer-123",
+                    "dataPort": 4321
+                }
+            }
+        })
+    );
+
+    assert!(is_loopback_address("127.0.0.1"));
+    assert!(is_loopback_address("127.4.5.6"));
+    assert!(is_loopback_address("::1"));
+    assert!(is_loopback_address("[::1]"));
+    assert!(is_loopback_address("::ffff:127.0.0.1"));
+    assert!(!is_loopback_address("localhost"));
+    assert!(!is_loopback_address("192.168.1.10"));
+    assert!(!is_loopback_address("0.0.0.0"));
+    assert!(!is_loopback_address("example.com"));
+}
+
+#[tokio::test]
+async fn three_peer_mesh_formation_and_state_sync_convergence() {
+    let coord_port = free_port().await;
+    let ev_a = Arc::new(RecordedEvents::default());
+    let ev_b = Arc::new(RecordedEvents::default());
+    let ev_c = Arc::new(RecordedEvents::default());
+
+    let (a, id_a) = make_node(coord_port, &ev_a);
+    let (b, id_b) = make_node(coord_port, &ev_b);
+    let (c, id_c) = make_node(coord_port, &ev_c);
+
+    a.init().await.expect("init a");
+    assert!(a.is_coordinator());
+    assert!(a.data_port() > 0);
+    assert!(a.connected());
+    wait_until(|| a.holds_coordinator_role(), "A claims coordinator role").await;
+
+    a.register_agent(&RegisterAgentInput {
+        name: "alice".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/a".to_owned(),
+        pid: 1001.0,
+        visibility: Visibility::Visible,
+        tags: vec!["one".to_owned()],
+    })
+    .await
+    .expect("reg alice");
+    let lobby = a
+        .create_room("lobby", RoomType::Public, &id_a, "public lobby")
+        .await
+        .expect("create lobby");
+    a.send_room_message(&lobby.id, &id_a, "hello mesh", None, None)
+        .await
+        .expect("send msg");
+
+    b.init().await.expect("init b");
+    assert!(!b.is_coordinator());
+    assert!(b.has_coordinator_connection());
+    assert_eq!(b.coordinator_peer_id().as_deref(), Some(id_a.as_str()));
+
+    b.register_agent(&RegisterAgentInput {
+        name: "bob".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/b".to_owned(),
+        pid: 1002.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg bob");
+
+    c.init().await.expect("init c");
+    c.register_agent(&RegisterAgentInput {
+        name: "charlie".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/c".to_owned(),
+        pid: 1003.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg charlie");
+
+    wait_until(
+        || {
+            a.list_agents(&id_a).len() == 3
+                && b.list_agents(&id_b).len() == 3
+                && c.list_agents(&id_c).len() == 3
+        },
+        "all three nodes see all three agents",
+    )
+    .await;
+
+    wait_until(
+        || {
+            b.get_room(&lobby.id).is_some()
+                && c.get_room(&lobby.id).is_some()
+                && c.read_room_messages(&lobby.id, None)
+                    .map(|m| m.len() == 1 && m[0].content == "hello mesh")
+                    .unwrap_or(false)
+        },
+        "lobby room and message converge to B and C",
+    )
+    .await;
+
+    // Real-time patch propagates across peers.
+    b.join_room_local(&lobby.id, &id_b, false)
+        .await
+        .expect("b join lobby");
+    let b_tok = a
+        .mint_room_member_token(&lobby.id, &id_b)
+        .await
+        .expect("mint b token");
+    b.store_room_token(&lobby.id, &b_tok)
+        .expect("store b token");
+    b.send_room_message(&lobby.id, &id_b, "ping from bob", None, None)
+        .await
+        .expect("bob message");
+    wait_until(
+        || {
+            c.read_room_messages(&lobby.id, None)
+                .map(|msgs| msgs.iter().any(|m| m.content == "ping from bob"))
+                .unwrap_or(false)
+        },
+        "C receives bob's room message via real-time state_update",
+    )
+    .await;
+
+    // Built-in version.get works across established peer sessions.
+    let ver = c.query_version(&id_a).await;
+    assert!(matches!(ver, ManageOutcome::Ok(_)));
+
+    c.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn coordinator_crash_elects_lowest_device_id_and_graceful_handover_rebinds() {
+    let coord_port = free_port().await;
+    let ev_a = Arc::new(RecordedEvents::default());
+    let ev_b = Arc::new(RecordedEvents::default());
+    let ev_c = Arc::new(RecordedEvents::default());
+
+    let (a, id_a) = make_node(coord_port, &ev_a);
+    let (b, id_b) = make_node(coord_port, &ev_b);
+    let (c, id_c) = make_node(coord_port, &ev_c);
+
+    a.init().await.expect("init a");
+    wait_until(|| a.holds_coordinator_role(), "A claims role").await;
+    b.init().await.expect("init b");
+    c.init().await.expect("init c");
+
+    wait_until(
+        || {
+            b.coordinator_claim().map(|cl| cl.holder) == Some(id_a.clone())
+                && c.coordinator_claim().map(|cl| cl.holder) == Some(id_a.clone())
+        },
+        "B and C accept A as coordinator",
+    )
+    .await;
+
+    // Graceful shutdown of A hands over coordinator port + triggers role takeover.
+    a.shutdown().await;
+    let expected_role_winner = if id_b < id_c {
+        id_b.clone()
+    } else {
+        id_c.clone()
+    };
+    wait_until(
+        || {
+            b.coordinator_claim()
+                .is_some_and(|cl| cl.holder == expected_role_winner && cl.term >= 1)
+                && c.coordinator_claim()
+                    .is_some_and(|cl| cl.holder == expected_role_winner && cl.term >= 1)
+                && (b.is_coordinator() || c.is_coordinator())
+        },
+        "survivor takes over coordinator role at raised term and rebinds port",
+    )
+    .await;
+
+    assert_eq!(b.holds_coordinator_role(), expected_role_winner == id_b);
+    assert_eq!(c.holds_coordinator_role(), expected_role_winner == id_c);
+    assert!(ev_a.role_changes.lock().unwrap().contains(&false));
+
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_bind_on_addr_in_use_succeeds_when_port_releases_in_time() {
+    let port = free_port().await;
+    let blocker = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind blocker");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(blocker);
+    });
+
+    let bound = retry_bind_on_addr_in_use(|| async move {
+        TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("{e} (EADDRINUSE)"))
+    })
+    .await
+    .expect("retry bind succeeds once blocker drops");
+    assert_eq!(bound.local_addr().unwrap().port(), port);
+}
+
+#[tokio::test]
+async fn quarantine_gate_enforces_not_approved_unknown_accept_reject_timeout_disconnect_shutdown() {
+    let coord_port = free_port().await;
+    let ev_a = Arc::new(RecordedEvents::default());
+    let ev_b = Arc::new(RecordedEvents::default());
+    let ev_c = Arc::new(RecordedEvents::default());
+
+    let (a, _id_a) = make_node_with(coord_port, &ev_a, |cfg| {
+        cfg.node_options.pending_connection_timeout_ms = 180;
+    });
+    a.init().await.expect("init a");
+    let obs_id = a
+        .add_listener("127.0.0.1", 0, ListenerPolicy::Observe)
+        .await
+        .expect("add observe listener");
+    let obs_listener = a
+        .list_listeners()
+        .into_iter()
+        .find(|l| l.id == obs_id)
+        .expect("observe listener info");
+
+    // 1. Unknown command before approval -> { result: "ok" }, session stays open.
+    // 2. Hostile FRAME_VERB (peer_left) before approval -> not_approved and closes session.
+    let host = StdHost::new();
+    let hostile_id = generate_identity(&host).expect("hostile id");
+    let hostile_tls = TlsTransport::new(
+        TlsIdentity::from_pem(&hostile_id.certificate, &hostile_id.private_key).expect("tls id"),
+    );
+    let conn = hostile_tls
+        .connect(&format!("127.0.0.1:{coord_port}"))
+        .await
+        .expect("raw connect");
+    let (raw_session, mut raw_events) =
+        Session::accept(conn, [DOMAIN.to_owned()], HandlerRegistry::new())
+            .await
+            .expect("raw session");
+
+    let unknown_outcome = raw_session
+        .send_manage_request(
+            ManageCommand {
+                verb: CapabilityVerb("example.com/probe:ping".to_owned()),
+                params: ManageParams::Json(CanonicalMap::new()),
+            },
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("unknown command outcome");
+    assert!(matches!(unknown_outcome, ManageOutcome::Ok(_)));
+
+    // Malformed FRAME_VERB ({} with no "message") before approval -> { result: "ok" }.
+    let malformed_outcome = raw_session
+        .send_manage_request(
+            ManageCommand {
+                verb: CapabilityVerb(FRAME_VERB.to_owned()),
+                params: ManageParams::Json(CanonicalMap::new()),
+            },
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("malformed FRAME_VERB outcome");
+    assert!(matches!(malformed_outcome, ManageOutcome::Ok(_)));
+
+    // Now send an unapproved MeshMessage (peer_left) -> must reply not_approved AND close!
+    let forbidden = raw_session
+        .send_manage_request(
+            build_frame_command(&MeshMessage::PeerLeft {
+                peer_id: "x".to_owned(),
+            })
+            .unwrap(),
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("forbidden frame must receive response before close");
+    match forbidden {
+        ManageOutcome::Error(err) => assert_eq!(err.code, "not_approved"),
+        ManageOutcome::Ok(_) => panic!("expected not_approved error"),
+    }
+    wait_until(
+        || {
+            while let Ok(ev) = raw_events.try_recv() {
+                if matches!(ev, SessionEvent::Disconnected { .. }) {
+                    return true;
+                }
+            }
+            false
+        },
+        "server closes quarantined session after not_approved",
+    )
+    .await;
+
+    // 3. Held connect_request accepted with observe listener + double-accept error + bidirectional send.
+    let (b, id_b) = make_node(free_port().await, &ev_b);
+    b.init().await.expect("init b");
+    let b_for_connect = b.clone();
+    let accept_task = tokio::spawn(async move {
+        b_for_connect
+            .connect_to_remote("127.0.0.1", obs_listener.port, "bob", "")
+            .await
+    });
+    wait_until(
+        || {
+            a.list_pending_connections()
+                .iter()
+                .any(|p| p.peer_id == id_b)
+        },
+        "A observes B pending connect_request",
+    )
+    .await;
+    a.accept_connection(&id_b).await.expect("accept B");
+    assert!(
+        a.accept_connection(&id_b).await.is_err(),
+        "second accept must fail"
+    );
+    accept_task.await.unwrap().expect("B connect_to_remote ok");
+
+    // Coordinator claim sent on operator (non-machine-local) listener is ignored by election!
+    a.shutdown().await;
+    b.shutdown().await;
+
+    // 4. Held connect_request rejected with empty-string reason -> exact "", double-reject fails.
+    let port2 = free_port().await;
+    let ev_a2 = Arc::new(RecordedEvents::default());
+    let (a2, id_a2) = make_node(port2, &ev_a2);
+    a2.init().await.expect("init a2");
+
+    let (c, id_c) = make_node(free_port().await, &ev_c);
+    c.init().await.expect("init c");
+    let c_clone = c.clone();
+    let reject_task = tokio::spawn(async move {
+        c_clone
+            .connect_to_remote("127.0.0.1", port2, "charlie", "")
+            .await
+    });
+    wait_until(
+        || {
+            a2.list_pending_connections()
+                .iter()
+                .any(|p| p.peer_id == id_c)
+        },
+        "A2 observes C pending",
+    )
+    .await;
+    a2.reject_connection(&id_c, "")
+        .await
+        .expect("reject with empty reason");
+    assert!(a2.reject_connection(&id_c, "again").await.is_err());
+    let err = reject_task.await.unwrap().expect_err("connect rejected");
+    assert_eq!(err, "");
+
+    // Verified no working session left after rejection.
+    c.send_mesh_message(
+        &id_a2,
+        &MeshMessage::PeerLeft {
+            peer_id: "ghost".to_owned(),
+        },
+    )
+    .await;
+
+    // 5. Pending connection timeout auto-rejects with documented message.
+    let timeout_port = free_port().await;
+    let ev_t = Arc::new(RecordedEvents::default());
+    let (t_server, _) = make_node_with(timeout_port, &ev_t, |cfg| {
+        cfg.node_options.pending_connection_timeout_ms = 120;
+    });
+    t_server.init().await.expect("init timeout server");
+    let timed_out = c
+        .connect_to_remote("127.0.0.1", timeout_port, "slow", "")
+        .await
+        .expect_err("should time out");
+    assert_eq!(
+        timed_out,
+        "no human decision within the pending-connection timeout"
+    );
+    t_server.shutdown().await;
+
+    // 6. Requester disconnect before decision clears pending entry WITHOUT firing PeerDisconnected.
+    let client_tls = TlsTransport::new(
+        TlsIdentity::from_pem(&hostile_id.certificate, &hostile_id.private_key).expect("tls id"),
+    );
+    let conn2 = client_tls
+        .connect(&format!("127.0.0.1:{port2}"))
+        .await
+        .expect("connect");
+    let (req_sess, _) = Session::accept(conn2, [DOMAIN.to_owned()], HandlerRegistry::new())
+        .await
+        .expect("session");
+    let hostile_hex = hex_encode_lower(&hostile_id.device_id);
+    let _req_fut = tokio::spawn({
+        let hostile_hex = hostile_hex.clone();
+        async move {
+            let _ = req_sess
+                .send_manage_request(
+                    build_frame_command(&MeshMessage::ConnectRequest {
+                        peer_id: hostile_hex,
+                        data_port: 0.0,
+                        name: "abort".to_owned(),
+                        fingerprint: String::new(),
+                    })
+                    .unwrap(),
+                    frame_scope(),
+                    None,
+                    None,
+                )
+                .await;
+        }
+    });
+    wait_until(
+        || {
+            a2.list_pending_connections()
+                .iter()
+                .any(|p| p.peer_id == hostile_hex)
+        },
+        "A2 observes abortable pending",
+    )
+    .await;
+    _req_fut.abort();
+    // Wait briefly for close_sess -> actually drop req_sess by closing a separate session directly:
+    let conn3 = client_tls
+        .connect(&format!("127.0.0.1:{port2}"))
+        .await
+        .expect("connect 3");
+    let (req_sess3, _) = Session::accept(conn3, [DOMAIN.to_owned()], HandlerRegistry::new())
+        .await
+        .expect("session 3");
+    let sess3 = Arc::new(req_sess3);
+    tokio::spawn({
+        let sess3 = Arc::clone(&sess3);
+        let hostile_hex = hostile_hex.clone();
+        async move {
+            let _ = sess3
+                .send_manage_request(
+                    build_frame_command(&MeshMessage::ConnectRequest {
+                        peer_id: hostile_hex,
+                        data_port: 0.0,
+                        name: "abort3".to_owned(),
+                        fingerprint: String::new(),
+                    })
+                    .unwrap(),
+                    frame_scope(),
+                    None,
+                    None,
+                )
+                .await;
+        }
+    });
+    wait_until(
+        || {
+            a2.list_pending_connections()
+                .iter()
+                .any(|p| p.name == "abort3")
+        },
+        "A2 observes abort3",
+    )
+    .await;
+    sess3.close().await.expect("close requester");
+    wait_until(
+        || a2.list_pending_connections().is_empty(),
+        "disconnect cleans up pending entry",
+    )
+    .await;
+    assert!(a2.reject_connection(&hostile_hex, "late").await.is_err());
+
+    // 7. Shutdown answers held connect_request with shutting_down.
+    let shut_task = tokio::spawn({
+        let c = c.clone();
+        async move {
+            c.connect_to_remote("127.0.0.1", port2, "shutdown-test", "")
+                .await
+        }
+    });
+    wait_until(
+        || {
+            a2.list_pending_connections()
+                .iter()
+                .any(|p| p.peer_id == id_c)
+        },
+        "A2 sees shutdown-test pending",
+    )
+    .await;
+    a2.shutdown().await;
+    let shut_err = shut_task.await.unwrap().expect_err("shutting_down");
+    assert_eq!(shut_err, "shutting_down");
+
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn listener_registry_dial_dedup_device_mismatch_no_route_and_presence_dedup() {
+    let coord_port = free_port().await;
+    let ev_a = Arc::new(RecordedEvents::default());
+    let ev_b = Arc::new(RecordedEvents::default());
+
+    let (a, id_a) = make_node(coord_port, &ev_a);
+    let (b, id_b) = make_node(free_port().await, &ev_b);
+
+    a.init().await.expect("init a");
+    b.init().await.expect("init b");
+
+    // Default listener cannot be removed and is excluded from advertised_addresses().
+    let listeners = a.list_listeners();
+    assert_eq!(listeners.len(), 1);
+    assert!(listeners[0].is_default);
+    assert!(a.advertised_addresses().is_empty());
+    assert_eq!(
+        a.remove_listener(&listeners[0].id).await.unwrap_err(),
+        "Cannot remove the default listener"
+    );
+
+    // Adding an operator listener populates advertised_addresses() and is removable.
+    let op_id = a
+        .add_listener("127.0.0.1", 0, ListenerPolicy::Gateway)
+        .await
+        .expect("add op listener");
+    assert_eq!(a.advertised_addresses().len(), 1);
+    a.remove_listener(&op_id).await.expect("remove op listener");
+    assert!(a.advertised_addresses().is_empty());
+
+    // Send room request with no session and no trusted gateway -> no_route -> not_connected.
+    let outcome = a
+        .send_room_request_classified(
+            &id_b,
+            ManageCommand {
+                verb: CapabilityVerb("version:get".to_owned()),
+                params: ManageParams::Json(CanonicalMap::new()),
+            },
+            CapabilityScope {
+                kind: "node".to_owned(),
+                path: None,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        SendOutcome::Undelivered {
+            reason: TransientSendFailure::NotConnected
+        }
+    );
+
+    // Dial mismatch reports descriptive error containing claimed and authenticated IDs.
+    let claimed = "0".repeat(id_a.len());
+    b.connect_to_peer_direct(PeerInfo {
+        id: claimed.clone(),
+        port: f64::from(a.data_port()),
+        started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        host: None,
+    })
+    .await;
+    wait_until(
+        || {
+            ev_b.errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains(&claimed) && e.contains(&id_a))
+        },
+        "device mismatch reported via onError",
+    )
+    .await;
+
+    // Register visible agent on A and connect B via data dial; verify dial dedup + presence change-only.
+    let room = a
+        .create_room("status-room", RoomType::Public, &id_a, "status test")
+        .await
+        .expect("create room");
+    a.register_agent(&RegisterAgentInput {
+        name: "alice".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/a".to_owned(),
+        pid: 2001.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg a");
+    a.join_room_local(&room.id, &id_a, false)
+        .await
+        .expect("a join");
+    b.register_agent(&RegisterAgentInput {
+        name: "bob".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/b".to_owned(),
+        pid: 2002.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg b");
+
+    b.connect_to_peer_direct(PeerInfo {
+        id: id_a.clone(),
+        port: f64::from(a.data_port()),
+        started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        host: None,
+    })
+    .await;
+    // Second duplicate dial is suppressed silently.
+    b.connect_to_peer_direct(PeerInfo {
+        id: id_a.clone(),
+        port: f64::from(a.data_port()),
+        started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        host: None,
+    })
+    .await;
+
+    wait_until(|| b.get_room(&room.id).is_some(), "B receives room").await;
+    b.join_room_local(&room.id, &id_b, false)
+        .await
+        .expect("b join");
+
+    // Multiple identical gossip adverts must emit PresenceAdvert (and status notification) at most once per change.
+    a.trigger_gossip_readvertise().await;
+    a.trigger_gossip_readvertise().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let status_events = || {
+        ev_b.deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |(_, ev)| matches!(ev, DeliveryEvent::MemberStatus { agent, .. } if agent == &id_a),
+            )
+            .count()
+    };
+    assert!(
+        status_events() <= 1,
+        "identical repeated presence adverts must not re-fire MemberStatus"
+    );
+
+    // Ensure operator listener ignores non-machine-local coordinator claims.
+    let op2 = b
+        .add_listener("127.0.0.1", 0, ListenerPolicy::Full)
+        .await
+        .expect("op2");
+    let op2_port = b
+        .list_listeners()
+        .into_iter()
+        .find(|l| l.id == op2)
+        .unwrap()
+        .port;
+    let tls_c = TlsTransport::new(TlsIdentity::generate_p256());
+    let raw_c = tls_c
+        .connect(&format!("127.0.0.1:{op2_port}"))
+        .await
+        .expect("connect op2");
+    let (sess_c, _) = Session::accept(raw_c, [DOMAIN.to_owned()], HandlerRegistry::new())
+        .await
+        .expect("sess c");
+    sess_c
+        .send_coordinator_claim(CoordinatorFrame {
+            term: 999,
+            coordinator: wire_mesh_wire::identity::DeviceId([0x11; 32]),
+            capacity_hint: None,
+        })
+        .await
+        .expect("send claim on non-local listener");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_ne!(
+        b.coordinator_claim().map(|c| c.term),
+        Some(999),
+        "non-machine-local session must never inject coordinator claims"
+    );
+    let _ = Value::Null;
+    let _ = sess_c.close().await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

@@ -10,7 +10,14 @@ publish = false
 
 [dependencies]
 agent-comms-core.workspace = true
+agent-comms-types.workspace = true
+async-trait.workspace = true
 getrandom.workspace = true
+minicbor.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+wire-mesh-core = { workspace = true, features = ["session", "net", "tls"] }
+wire-mesh-wire.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

@@ -7,7 +7,7 @@ all-features = true
 # A crate listed here is refused unless one of its wrappers depends on it directly. The async runtime and the
 # HTTP stack belong to the native binary alone; the wasm-bindgen family belongs to the binding and web crates.
 deny = [
-    { crate = "tokio", wrappers = ["agent-comms", "hyper", "tokio-rustls"], reason = "The async runtime is the native binary's; library crates are sans-IO and do no I/O." },
+    { crate = "tokio", wrappers = ["agent-comms", "hyper", "tokio-rustls", "wire-mesh-core"], reason = "The async runtime is enabled only for the native agent-comms binary and its wire-mesh-core TLS session runtime; library crates are sans-IO and do no I/O." },
     { crate = "hyper", wrappers = ["agent-comms"], reason = "The HTTP server and client are the native binary's." },
     { crate = "rustix", wrappers = ["agent-comms"], reason = "Unix process liveness and raw-mode terminal input belong to the native binary alone." },
     { crate = "wasm-bindgen", wrappers = ["agent-comms-wasm", "agent-comms-ui", "agent-comms-web", "js-sys", "web-sys", "wasm-bindgen-futures", "getrandom"], reason = "The JavaScript bindings belong to the binding and web crates (and getrandom's wasm32 WebCrypto backend)." },
@@ -17,5 +17,5 @@ deny = [
     { crate = "sha1", wrappers = ["agent-comms-core"], reason = "Legacy SHA-1 only inside agent-comms-core X.509 SubjectKeyIdentifier derivation." },
     { crate = "scrypt", wrappers = ["agent-comms-core"], reason = "Legacy passphrase-bundle key derivation confined strictly to agent-comms-core." },
     { crate = "hmac", wrappers = ["agent-comms-core", "hkdf", "pbkdf2", "rfc6979"], reason = "HMAC-SHA256 writer-log authentication belongs to agent-comms-core among workspace crates." },
-    { crate = "subtle", wrappers = ["agent-comms-core", "aes-gcm", "crypto-bigint", "ctutils", "curve25519-dalek", "ed25519-dalek", "elliptic-curve", "ff", "group", "hybrid-array", "primefield", "sec1", "universal-hash"], reason = "Constant-time comparison belongs to agent-comms-core among workspace crates; other crates use its helper." },
+    { crate = "subtle", wrappers = ["agent-comms-core", "aes-gcm", "crypto-bigint", "ctutils", "curve25519-dalek", "ed25519-dalek", "elliptic-curve", "ff", "group", "hybrid-array", "primefield", "rustls", "sec1", "universal-hash"], reason = "Constant-time comparison belongs to agent-comms-core among workspace crates; other crates use its helper." },
 ]

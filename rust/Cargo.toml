@@ -28,6 +28,7 @@ getrandom = { version = "0.4", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }
 js-sys = { version = "0.3.107", default-features = false }
+minicbor = { version = "2", default-features = false, features = ["alloc"] }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
 rustix = { version = "1", default-features = false, features = ["std", "process", "termios"] }
 scrypt = { version = "0.12", default-features = false }
@@ -37,6 +38,7 @@ serde_json = { version = "1", default-features = false, features = ["std", "floa
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6", default-features = false }
+tokio = { version = "1", default-features = false }
 trilean-json-shape = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
 wasm-bindgen = { version = "0.2.130", default-features = false, features = ["std", "msrv"] }
 wasm-npm = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
