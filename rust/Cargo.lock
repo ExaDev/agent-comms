@@ -43,6 +43,7 @@ dependencies = [
 name = "agent-comms"
 version = "0.0.0"
 dependencies = [
+ "agent-comms-cc-peer",
  "agent-comms-core",
  "agent-comms-types",
  "async-trait",
@@ -65,6 +66,17 @@ dependencies = [
  "webpki-roots",
  "wire-mesh-core",
  "wire-mesh-wire",
+]
+
+[[package]]
+name = "agent-comms-cc-peer"
+version = "0.0.0"
+dependencies = [
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
 ]
 
 [[package]]

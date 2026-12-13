@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "bindings/agent-comms-wasm",
     "crates/agent-comms",
+    "crates/agent-comms-cc-peer",
     "crates/agent-comms-types",
     "crates/agent-comms-core",
     "crates/agent-comms-mcp",
@@ -21,6 +22,7 @@ repository = "https://github.com/ExaDev/agent-comms"
 aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 agent-comms-types = { path = "crates/agent-comms-types" }
+agent-comms-cc-peer = { path = "crates/agent-comms-cc-peer" }
 agent-comms-core = { path = "crates/agent-comms-core" }
 agent-comms-mcp = { path = "crates/agent-comms-mcp" }
 async-trait = { version = "0.1", default-features = false }

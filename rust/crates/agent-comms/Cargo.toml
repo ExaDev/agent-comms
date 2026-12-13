@@ -34,6 +34,7 @@ wire-mesh-wire.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+agent-comms-cc-peer.workspace = true
 p256.workspace = true
 
 [lints]

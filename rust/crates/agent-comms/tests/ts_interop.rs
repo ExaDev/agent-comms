@@ -65,6 +65,7 @@ const { MeshStore } = await import(moduleUrl("src/core/mesh-store.ts"));
 const { FRAME_VERB, FRAME_SCOPE } = await import(moduleUrl("src/core/wire-mesh-transport.ts"));
 const { MdnsDiscoveryBackend } = await import(moduleUrl("src/core/discovery-mdns.ts"));
 const { startWebBeacon } = await import(moduleUrl("src/bridges/user/web/web-beacon.ts"));
+const { CcPeer } = await import(moduleUrl("node_modules/cc-peer/dist/cc-peer.mjs"));
 const { wireTestTransportWithHub } = await import(moduleUrl("src/test/test-transport.ts"));
 const { realHubOverWs } = await import(moduleUrl("src/test/hub-helpers.ts"));
 
@@ -73,16 +74,25 @@ interface StoreEntry {
   transport: Awaited<ReturnType<typeof wireTestTransportWithHub>>["transport"];
 }
 
+interface CcPeerEntry {
+  peer: InstanceType<typeof CcPeer>;
+  messages: unknown[];
+  receipts: unknown[];
+  idles: unknown[];
+}
+
 const stores = new Map<string, StoreEntry>();
 const hubs = new Map<string, Awaited<ReturnType<typeof realHubOverWs>>>();
 const webBeacons = new Map<string, ReturnType<typeof startWebBeacon>>();
 const mdnsBackends = new Map<string, InstanceType<typeof MdnsDiscoveryBackend>>();
 const httpsServers = new Map<string, https.Server>();
+const ccPeers = new Map<string, CcPeerEntry>();
 let nextHandle = 1;
 let nextHubHandle = 1;
 let nextWebBeaconHandle = 1;
 let nextMdnsHandle = 1;
 let nextHttpsHandle = 1;
+let nextCcPeerHandle = 1;
 
 function getEntry(handle: string): StoreEntry {
   const entry = stores.get(handle);
@@ -662,6 +672,61 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       }
       return { ok: true };
     }
+    case "cc_peer_start": {
+      const id = `ccpeer-${nextCcPeerHandle++}`;
+      const messages: unknown[] = [];
+      const receipts: unknown[] = [];
+      const idles: unknown[] = [];
+      const peer = await CcPeer.create({
+        name: params.name,
+        homeDir: params.homeDir,
+        socketDir: params.socketDir,
+        ...(params.kind ? { kind: params.kind } : {}),
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      });
+      peer.on("message", (msg: unknown) => messages.push(msg));
+      peer.on("receipt", (rec: unknown) => receipts.push(rec));
+      peer.on("idle", (idle: unknown) => idles.push(idle));
+      ccPeers.set(id, { peer, messages, receipts, idles });
+      return {
+        id,
+        pid: process.pid,
+        socketPath: path.join(String(params.socketDir), `${process.pid}.sock`),
+      };
+    }
+    case "cc_peer_roster": {
+      const entry = ccPeers.get(String(params.id));
+      if (!entry) throw new Error(`unknown ccPeer handle ${String(params.id)}`);
+      return await entry.peer.roster();
+    }
+    case "cc_peer_send": {
+      const entry = ccPeers.get(String(params.id));
+      if (!entry) throw new Error(`unknown ccPeer handle ${String(params.id)}`);
+      return await entry.peer.send(params.target, String(params.body), params.options ?? {});
+    }
+    case "cc_peer_subscribe_idle": {
+      const entry = ccPeers.get(String(params.id));
+      if (!entry) throw new Error(`unknown ccPeer handle ${String(params.id)}`);
+      return await entry.peer.subscribeIdle(params.target);
+    }
+    case "cc_peer_take_events": {
+      const entry = ccPeers.get(String(params.id));
+      if (!entry) throw new Error(`unknown ccPeer handle ${String(params.id)}`);
+      return {
+        messages: [...entry.messages],
+        receipts: [...entry.receipts],
+        idles: [...entry.idles],
+      };
+    }
+    case "cc_peer_stop": {
+      const id = String(params.id);
+      const entry = ccPeers.get(id);
+      if (entry) {
+        ccPeers.delete(id);
+        await entry.peer.stop().catch(() => undefined);
+      }
+      return { ok: true };
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -669,6 +734,10 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       return { ok: true };
     }
     case "shutdown_all": {
+      for (const [, entry] of [...ccPeers.entries()]) {
+        await entry.peer.stop().catch(() => undefined);
+      }
+      ccPeers.clear();
       for (const [, srv] of [...httpsServers.entries()]) {
         srv.closeAllConnections?.();
         await new Promise<void>((resolve) => srv.close(() => resolve()));
@@ -720,6 +789,9 @@ rl.on("line", (line) => {
 
 rl.on("close", () => {
   void (async () => {
+    for (const [, entry] of [...ccPeers.entries()]) {
+      await entry.peer.stop().catch(() => undefined);
+    }
     for (const [, srv] of [...httpsServers.entries()]) {
       srv.closeAllConnections?.();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
@@ -2760,5 +2832,419 @@ async fn rust_https_client_interops_with_ts_https_server_for_version_check_and_k
     let _ = driver
         .call("https_test_server_stop", json!({ "id": srv_id }))
         .await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rust_cc_peer_protocol_interops_bidirectionally_with_node_cc_peer() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use agent_comms_cc_peer::{
+        CC_PEER_VERSION, CcPeerState, ControlFrame, FromMode, FromModeOption,
+        InboundConnectionState, InboundEvent, LineDecoder, NewRegistryEntryInput,
+        PEER_PROTOCOL_VERSION, PathConfig, PeerIdleNotice, PeerIdleState, PeerKeyFile,
+        PeerMessageStatus, PeerMessageStatusKind, Platform, Priority, SendOptions, SessionKind,
+        WireFrame, build_registry_entry, encode_exchange_lines, format_uuid_v4,
+        format_wire_payload, generate_peer_token_hex, is_valid_peer_token, key_file_path,
+        parse_key_file, parse_registry_entry, registry_file_path, serialize_key_file,
+        serialize_registry_entry, sessions_dir, socket_path_for_pid,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping ts_interop cc-peer test: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let seq = NEXT_SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_dir = PathBuf::from(format!("/tmp/cc-interop-{}-{seq}", std::process::id()));
+    let home_dir = base_dir.join("h");
+    let sock_dir = base_dir.join("s");
+    std::fs::create_dir_all(&home_dir).expect("create cc-peer homeDir");
+    std::fs::create_dir_all(&sock_dir).expect("create cc-peer socketDir");
+    let _guard = TempDirGuard(base_dir);
+
+    let home_str = home_dir.to_string_lossy().into_owned();
+    let sock_str = sock_dir.to_string_lossy().into_owned();
+    let path_cfg = PathConfig {
+        home_dir: Some(home_str.clone()),
+        socket_dir: Some(sock_str.clone()),
+    };
+
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let started = driver
+        .call(
+            "cc_peer_start",
+            json!({
+                "name": "ts-cc-peer",
+                "homeDir": home_str,
+                "socketDir": sock_str,
+                "kind": "interactive",
+            }),
+        )
+        .await
+        .expect("start Node CcPeer");
+
+    let ts_id = started["id"].as_str().expect("cc-peer id").to_owned();
+    let ts_pid = u32::try_from(started["pid"].as_u64().expect("ts pid")).expect("u32 pid");
+    let ts_sock_path = started["socketPath"]
+        .as_str()
+        .expect("ts socketPath")
+        .to_owned();
+    assert_eq!(
+        ts_sock_path,
+        socket_path_for_pid(ts_pid, &path_cfg, Platform::Posix)
+    );
+
+    // 1. Verify Rust parses Node CcPeer's registry entry & keyfile cleanly.
+    let ts_reg_raw = std::fs::read_to_string(registry_file_path(ts_pid, &home_str))
+        .expect("read Node cc-peer registry file");
+    let ts_reg = parse_registry_entry(&ts_reg_raw).expect("parse Node cc-peer registry entry");
+    assert_eq!(ts_reg.name.as_deref(), Some("ts-cc-peer"));
+    assert_eq!(ts_reg.cc_peer_version.as_deref(), Some(CC_PEER_VERSION));
+    assert_eq!(ts_reg.messaging_socket_path, ts_sock_path);
+
+    let ts_key_raw = std::fs::read_to_string(key_file_path(&ts_sock_path, &home_str))
+        .expect("read Node cc-peer key file");
+    let ts_key = parse_key_file(&ts_key_raw).expect("parse Node cc-peer key file");
+    assert!(is_valid_peer_token(&ts_key.peer_token));
+
+    // 2. Stand up Rust's own cc-peer inbox socket, keyfile, and registry entry.
+    let rust_pid = std::process::id();
+    let rust_sock_path = socket_path_for_pid(rust_pid, &path_cfg, Platform::Posix);
+    let _ = std::fs::remove_file(&rust_sock_path);
+    let listener = UnixListener::bind(&rust_sock_path).expect("bind Rust cc-peer Unix socket");
+
+    let ps_out = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &rust_pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .expect("run ps lstart");
+    assert!(ps_out.status.success(), "ps lstart failed");
+    let rust_proc_start = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
+    assert!(!rust_proc_start.is_empty());
+
+    let mut rand_token = [0u8; 16];
+    getrandom::fill(&mut rand_token).expect("getrandom token");
+    let pid_domain = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    }
+    .to_owned();
+    let rust_key = PeerKeyFile {
+        peer_token: generate_peer_token_hex(&rand_token),
+        proc_start: rust_proc_start.clone(),
+        pid_domain: pid_domain.clone(),
+    };
+    let sessions_path = sessions_dir(&home_str);
+    std::fs::create_dir_all(&sessions_path).expect("create sessions dir");
+    std::fs::write(
+        key_file_path(&rust_sock_path, &home_str),
+        serialize_key_file(&rust_key).unwrap(),
+    )
+    .expect("write Rust key file");
+
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+            .as_millis(),
+    )
+    .expect("ms");
+    let rust_reg = build_registry_entry(NewRegistryEntryInput {
+        pid: rust_pid,
+        session_id: "rust-cc-sess-1".to_owned(),
+        cwd: sock_str.clone(),
+        proc_start: rust_proc_start,
+        pid_domain,
+        messaging_socket_path: rust_sock_path.clone(),
+        kind: SessionKind::Interactive,
+        name: Some("rust-cc-peer".to_owned()),
+        now_ms,
+    });
+    std::fs::write(
+        registry_file_path(rust_pid, &home_str),
+        serialize_registry_entry(&rust_reg).unwrap(),
+    )
+    .expect("write Rust registry entry");
+
+    let rust_events: Arc<Mutex<Vec<(InboundEvent, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_ref = Arc::clone(&rust_events);
+    let own_tok = rust_key.peer_token.clone();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let events_inner = Arc::clone(&events_ref);
+            let tok = own_tok.clone();
+            tokio::spawn(async move {
+                let mut decoder = LineDecoder::new();
+                let mut conn_state = InboundConnectionState::new(tok, Platform::Posix);
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(lines) = decoder.push_bytes(&buf[..n]) {
+                                for line in lines {
+                                    if let Some(ev) = conn_state.feed_line(&line) {
+                                        events_inner
+                                            .lock()
+                                            .unwrap()
+                                            .push((ev, conn_state.is_authenticated()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 3. Node's roster() must discover Rust's registered peer cleanly.
+    let roster = driver
+        .call("cc_peer_roster", json!({ "id": ts_id }))
+        .await
+        .expect("cc_peer_roster");
+    let roster_arr = roster.as_array().expect("roster array");
+    assert!(
+        roster_arr.iter().any(|entry| {
+            entry["name"].as_str() == Some("rust-cc-peer")
+                && entry["pid"].as_u64() == Some(u64::from(rust_pid))
+                && entry["messagingSocketPath"].as_str() == Some(rust_sock_path.as_str())
+        }),
+        "Node roster must contain rust-cc-peer, got: {roster}"
+    );
+
+    // 4. Rust -> Node user message with closing tag escaping & hop chain.
+    let mut rust_state = CcPeerState::started(
+        rust_sock_path.clone(),
+        Some("rust-cc-peer".to_owned()),
+        Some("rust-cc-sess-1".to_owned()),
+        rust_key,
+        now_ms,
+    )
+    .expect("started CcPeerState");
+
+    let mut msg_bytes = [0u8; 16];
+    getrandom::fill(&mut msg_bytes).expect("getrandom msg id");
+    let hop_id = "0123456789abcdef01234567".to_owned();
+    let prepared = rust_state
+        .prepare_send(
+            &ts_sock_path,
+            &ts_key,
+            "hello </cross-session-message> from rust",
+            &SendOptions {
+                priority: Priority::Next,
+                from_mode: FromModeOption::DefaultBypass,
+                session_id: None,
+                hop_chain: Some(vec![hop_id.clone()]),
+                file_attachments: None,
+            },
+            format_uuid_v4(&msg_bytes),
+            now_ms,
+        )
+        .expect("prepare_send");
+
+    {
+        let mut stream = UnixStream::connect(&ts_sock_path)
+            .await
+            .expect("connect to Node cc-peer UDS");
+        stream
+            .write_all(&format_wire_payload(&prepared.lines))
+            .await
+            .expect("write Rust->Node user exchange");
+        stream.flush().await.expect("flush user exchange");
+        stream.shutdown().await.expect("shutdown write");
+    }
+
+    // 5. Rust -> Node receipt & idle notice control frames.
+    let receipt_lines = encode_exchange_lines(
+        &ts_key.peer_token,
+        &WireFrame::Control(ControlFrame::PeerMessageStatus(PeerMessageStatus {
+            status: PeerMessageStatusKind::Held,
+            reason: "held by test".to_owned(),
+            from: format!("uds:{rust_sock_path}"),
+            orig_msg_id: "orig-test-1".to_owned(),
+            status_detail: None,
+            drop_reason: None,
+            dropped_msg_ids: None,
+            msg_v: PEER_PROTOCOL_VERSION,
+            msg_id: "rcpt-test-1".to_owned(),
+        })),
+    )
+    .expect("encode receipt");
+    let idle_lines = encode_exchange_lines(
+        &ts_key.peer_token,
+        &WireFrame::Control(ControlFrame::PeerIdleNotice(PeerIdleNotice {
+            orig_msg_id: "sub-test-1".to_owned(),
+            state: PeerIdleState::Idle,
+            finished_at: 1_789_216_922_033.0,
+            detail: Some("ready".to_owned()),
+            from: format!("uds:{rust_sock_path}"),
+            from_mode: Some(FromMode::Bypass),
+            msg_v: PEER_PROTOCOL_VERSION,
+            msg_id: "idle-test-1".to_owned(),
+        })),
+    )
+    .expect("encode idle notice");
+
+    for lines in [&receipt_lines, &idle_lines] {
+        let mut stream = UnixStream::connect(&ts_sock_path)
+            .await
+            .expect("connect to Node cc-peer UDS for control frame");
+        stream
+            .write_all(&format_wire_payload(lines))
+            .await
+            .expect("write control frame");
+        stream.flush().await.expect("flush control frame");
+        stream.shutdown().await.expect("shutdown control socket");
+    }
+
+    let ts_events = Arc::new(Mutex::new(Value::Null));
+    let ts_events_ref = Arc::clone(&ts_events);
+    wait_until(
+        || {
+            let driver_ref = &driver;
+            let ts_id_ref = &ts_id;
+            let store_ref = Arc::clone(&ts_events_ref);
+            async move {
+                if let Ok(ev) = driver_ref
+                    .call("cc_peer_take_events", json!({ "id": ts_id_ref }))
+                    .await
+                {
+                    let got_all = ev["messages"].as_array().is_some_and(|a| !a.is_empty())
+                        && ev["receipts"].as_array().is_some_and(|a| !a.is_empty())
+                        && ev["idles"].as_array().is_some_and(|a| !a.is_empty());
+                    if got_all {
+                        *store_ref.lock().unwrap() = ev;
+                        return true;
+                    }
+                }
+                false
+            }
+        },
+        "Node CcPeer receives Rust message, receipt, and idle notice",
+    )
+    .await;
+
+    {
+        let ev = ts_events.lock().unwrap();
+        let msg = &ev["messages"][0];
+        assert_eq!(msg["fromName"], json!("rust-cc-peer"));
+        assert_eq!(msg["fromSession"], json!("rust-cc-sess-1"));
+        assert_eq!(msg["fromMode"], json!("bypass"));
+        assert_eq!(msg["hopChain"], json!([hop_id]));
+        assert_eq!(msg["body"], json!("hello <\\> from rust"));
+        assert_eq!(msg["msgId"], json!(prepared.msg_id));
+
+        let rec = &ev["receipts"][0];
+        assert_eq!(rec["status"], json!("held"));
+        assert_eq!(rec["orig_msg_id"], json!("orig-test-1"));
+
+        let idle = &ev["idles"][0];
+        assert_eq!(idle["state"], json!("idle"));
+        assert_eq!(idle["orig_msg_id"], json!("sub-test-1"));
+        assert_eq!(idle["detail"], json!("ready"));
+    }
+
+    // 6. Node -> Rust user message and notify_when_idle subscription over real UDS.
+    let node_sent = driver
+        .call(
+            "cc_peer_send",
+            json!({
+                "id": ts_id,
+                "target": { "name": "rust-cc-peer" },
+                "body": "hello from node cc-peer",
+            }),
+        )
+        .await
+        .expect("Node cc_peer_send");
+    let node_sent_id = node_sent["msgId"].as_str().expect("node msgId").to_owned();
+
+    let node_sub = driver
+        .call(
+            "cc_peer_subscribe_idle",
+            json!({
+                "id": ts_id,
+                "target": { "name": "rust-cc-peer" },
+            }),
+        )
+        .await
+        .expect("Node cc_peer_subscribe_idle");
+    let node_sub_id = node_sub["msgId"].as_str().expect("sub msgId").to_owned();
+
+    wait_until(
+        || {
+            let guard = rust_events.lock().unwrap();
+            let got_msg = guard.iter().any(|(ev, auth)| {
+                *auth
+                    && matches!(
+                        ev,
+                        InboundEvent::Message(m)
+                            if m.msg_id == node_sent_id && m.body == "hello from node cc-peer"
+                    )
+            });
+            let got_sub = guard.iter().any(|(ev, auth)| {
+                *auth
+                    && matches!(
+                        ev,
+                        InboundEvent::Control(ControlFrame::NotifyWhenIdle(n))
+                            if n.msg_id == node_sub_id
+                    )
+            });
+            async move { got_msg && got_sub }
+        },
+        "Rust receives authenticated Node cc-peer message and notify_when_idle",
+    )
+    .await;
+
+    {
+        let guard = rust_events.lock().unwrap();
+        let (msg_ev, _) = guard
+            .iter()
+            .find(|(ev, _)| matches!(ev, InboundEvent::Message(m) if m.msg_id == node_sent_id))
+            .expect("node message recorded");
+        let InboundEvent::Message(m) = msg_ev else {
+            unreachable!();
+        };
+        assert_eq!(m.from_name.as_deref(), Some("ts-cc-peer"));
+        assert_eq!(
+            m.from.as_deref(),
+            Some(format!("uds:{ts_sock_path}").as_str())
+        );
+        assert_eq!(m.from_mode, Some(FromMode::Bypass));
+
+        let (sub_ev, _) = guard
+            .iter()
+            .find(|(ev, _)| {
+                matches!(
+                    ev,
+                    InboundEvent::Control(ControlFrame::NotifyWhenIdle(n)) if n.msg_id == node_sub_id
+                )
+            })
+            .expect("notify_when_idle recorded");
+        let InboundEvent::Control(ControlFrame::NotifyWhenIdle(n)) = sub_ev else {
+            unreachable!();
+        };
+        assert_eq!(n.from, format!("uds:{ts_sock_path}"));
+    }
+
+    accept_task.abort();
+    let _ = std::fs::remove_file(&rust_sock_path);
+    let _ = driver.call("cc_peer_stop", json!({ "id": ts_id })).await;
     let _ = driver.call("shutdown_all", json!({})).await;
 }

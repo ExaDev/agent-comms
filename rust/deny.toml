@@ -39,6 +39,7 @@ allow = [
     { crate = "aes", reason = "AES block cipher used by wire-mesh-core's aes-gcm with round-key zeroization." },
     { crate = "aes-gcm", reason = "AES-GCM authenticated encryption used by wire-mesh-core." },
     { crate = "agent-comms", reason = "Native CLI workspace binary crate." },
+    { crate = "agent-comms-cc-peer", reason = "Sans-IO Claude Code cross-session peer protocol client (envelopes, framing, registry, roster, dedup, pacing, hop chain, key file, alias pool) (#521)." },
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
     { crate = "agent-comms-core", reason = "Sans-IO core protocol logic and pure helpers for agent-comms." },
     { crate = "agent-comms-mcp", reason = "Transport-agnostic newline-delimited JSON-RPC handler for MCP stdio servers shared with agent-permissions." },
