@@ -1,8 +1,8 @@
 /**
  * Network exposure policy for the bridge web server (agent-comms#346).
  * Pure address/URL/header classification and request authorisation delegate to
- * the Rust/Wasm core module (`generated/`); OS interface reading and ticket
- * consumption stay at the Node boundary.
+ * the Rust/Wasm core module (`generated/`); OS interface reading, ticket
+ * consumption and the hosted dashboard's session lookup stay at the Node boundary.
  */
 
 import * as crypto from "node:crypto";
@@ -11,8 +11,8 @@ import * as os from "node:os";
 import * as generatedCore from "../../../../generated/core.js";
 import type { NetworkInterface } from "../../../../generated/schemas.js";
 import { HOSTED_DASHBOARD_ORIGIN } from "./hosted-dashboard.js";
-import { MESH_PATH } from "./pairing-protocol.js";
-import { presentedTicket } from "./web-pairing.js";
+import { EVENTS_PATH } from "./event-stream.js";
+import { presentedSession, presentedTicket } from "./web-pairing.js";
 
 export const ACCESS_QUERY_PARAM = generatedCore.ACCESS_QUERY_PARAM;
 export const accessCookieName = generatedCore.accessCookieName;
@@ -94,9 +94,13 @@ export interface AccessPolicy {
   readonly bindHost: string;
   port: number;
   readonly localClientAddresses: () => ReadonlySet<string>;
+  /** The tickets the pairing exchange issued; one admits one hosted event stream. */
   readonly tickets?:
     | Readonly<{ consume: (presented: string | undefined) => boolean }>
     | undefined;
+  /** The sessions of the open hosted event streams; one admits the hosted dashboard's actions and reads. */
+  readonly sessions?:
+    Readonly<{ check: (presented: string | undefined) => boolean }> | undefined;
 }
 
 export interface AccessRequest {
@@ -250,17 +254,27 @@ export function authorise(
 
   const ownClient = isOwnClient(policy, request.remoteAddress);
   let acceptedTicket: string | undefined;
+  let acceptedSession: string | undefined;
   const originHeader = headers.origin;
   if (
     originHeader !== undefined &&
     isHostedDashboardOrigin(originHeader) &&
     ownClient &&
-    headers.upgrade?.toLowerCase() === "websocket" &&
-    request.url === MESH_PATH
+    hostHeaderAllowed(policy, headers) &&
+    headers.upgrade === undefined
   ) {
-    const candidate = presentedTicket(request.headers);
-    if (policy.tickets?.consume(candidate) === true) {
-      acceptedTicket = candidate;
+    // A ticket is spent only by the one request it admits: a hosted event stream.
+    const method = request.method.toUpperCase();
+    if (method === "GET" && pathOf(request.url) === EVENTS_PATH) {
+      const candidate = presentedTicket(request.headers);
+      if (policy.tickets?.consume(candidate) === true) {
+        acceptedTicket = candidate;
+      }
+    } else if (method !== "OPTIONS") {
+      const candidate = presentedSession(request.headers);
+      if (policy.sessions?.check(candidate) === true) {
+        acceptedSession = candidate;
+      }
     }
   }
 
@@ -275,6 +289,7 @@ export function authorise(
       port: policy.port,
       token: policy.token,
       acceptedTicket,
+      acceptedSession,
       localClientAddresses: Array.from(policy.localClientAddresses()),
     },
     {
@@ -295,6 +310,12 @@ export function authorise(
     };
   }
   return decision;
+}
+
+/** The path of a request target, without its query. */
+function pathOf(url: string): string {
+  const query = url.indexOf("?");
+  return query === -1 ? url : url.slice(0, query);
 }
 
 /** Builds clickable LAN URLs (with `?token=...`), backed by `generated/core.js`. */

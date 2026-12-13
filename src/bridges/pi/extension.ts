@@ -171,8 +171,7 @@ export default function (pi: ExtensionAPI) {
     // Shut down the web server before the bridge store so the web
     // controller's coordinator connection can close cleanly.
     if (webHandle) {
-      webHandle.wss.close();
-      webHandle.server.close();
+      await webHandle.close();
       webHandle = undefined;
     }
     if (agentId !== undefined) {

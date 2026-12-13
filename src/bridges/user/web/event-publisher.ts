@@ -1,12 +1,11 @@
 /**
- * In-memory, resumable event publisher for the web UI's subscribeEvents stream.
+ * In-memory, resumable event publisher for the web UI's event stream: the bridge's `GET /api/events` server-sent event stream, and the shared worker's own stream to its tabs.
  *
- * oRPC v2 beta (`\@orpc/server`, `\@orpc/client`, `\@orpc/contract` at 2.0.0-beta.35 -- confirmed against the actual published tarballs, not just docs) ships no MemoryPublisher/EventPublisher class. This is a hand-written equivalent built on the primitives that do exist: a plain async generator (satisfies AsyncIteratorObject on its own) and withEventMeta (from `\@standard-server/core`, re-exported by `\@orpc/server`) to tag each published event with an id oRPC's own RetryLinkPlugin already knows how to read back as lastEventId on reconnect. An id is `<instance>.<seq>`: the instance is drawn at random when the publisher starts, so an id from before a restart, or from another publisher, can never be mistaken for one of this publisher's events.
+ * Every published event is stored with an id `<instance>.<seq>`: the instance is drawn at random when the publisher starts, so an id from before a restart, or from another publisher, can never be mistaken for one of this publisher's events. A subscriber gets each event paired with its id, and the transport carries the id however it carries events (an SSE `id:` field, say); the snapshot a subscriber starts from carries none, so a client's last event id never moves past an event it was not sent.
  *
  * One instance per WebServerHandle -- not a module-level singleton -- so multiple concurrent web server instances (multiple bridges each starting their own web UI) never share replay buffers.
  */
 
-import { withEventMeta } from "@orpc/server";
 import type { MeshEvent } from "./contract.js";
 import {
   ID_SEPARATOR,
@@ -36,8 +35,15 @@ const HEX_RADIX = 16;
 
 interface BufferedEvent {
   seq: number;
+  id: string;
   event: MeshEvent;
   publishedAt: number;
+}
+
+/** One event as a subscriber receives it: with the id it was published under, or with none for the snapshot a subscriber starts from. */
+export interface PublishedEvent {
+  id?: string | undefined;
+  event: MeshEvent;
 }
 
 export interface MeshEventSubscribeOptions {
@@ -58,7 +64,7 @@ export class MeshEventPublisher {
   private seq = 0;
   private readonly instance = drawInstance();
   private readonly buffer: BufferedEvent[] = [];
-  private readonly listeners = new Set<(event: MeshEvent) => void>();
+  private readonly listeners = new Set<(event: PublishedEvent) => void>();
   private readonly retentionMs: number;
   private readonly maxBufferedEvents: number;
 
@@ -68,16 +74,17 @@ export class MeshEventPublisher {
       options.maxBufferedEvents ?? DEFAULT_MAX_BUFFERED_EVENTS;
   }
 
-  publish(event: MeshEvent): void {
+  /** Publishes `event` to every subscriber and keeps it for replay. Returns the id it was published under. */
+  publish(event: MeshEvent): string {
     this.prune();
     const seq = ++this.seq;
-    const tagged = withEventMeta(event, {
-      id: `${this.instance}${ID_SEPARATOR}${String(seq)}`,
-    });
-    this.buffer.push({ seq, event: tagged, publishedAt: Date.now() });
+    const id = `${this.instance}${ID_SEPARATOR}${String(seq)}`;
+    this.buffer.push({ seq, id, event, publishedAt: Date.now() });
     // Sequence numbers stay contiguous, so dropping from the head leaves "older than the oldest retained" exact.
     while (this.buffer.length > this.maxBufferedEvents) this.buffer.shift();
-    for (const listener of this.listeners) listener(tagged);
+    const published: PublishedEvent = { id, event };
+    for (const listener of this.listeners) listener(published);
+    return id;
   }
 
   private prune(): void {
@@ -115,13 +122,13 @@ export class MeshEventPublisher {
    */
   async *subscribe(
     options: Readonly<MeshEventSubscribeOptions>,
-  ): AsyncGenerator<MeshEvent, void, void> {
+  ): AsyncGenerator<PublishedEvent, void, void> {
     const { signal, lastEventId, snapshot } = options;
     this.prune();
 
-    const queue: MeshEvent[] = [];
+    const queue: PublishedEvent[] = [];
     let wake: (() => void) | undefined;
-    const listener = (event: MeshEvent): void => {
+    const listener = (event: PublishedEvent): void => {
       queue.push(event);
       wake?.();
     };
@@ -131,11 +138,11 @@ export class MeshEventPublisher {
       const missed =
         lastEventId === undefined ? undefined : this.missedSince(lastEventId);
       if (missed === undefined) {
-        yield snapshot();
+        yield { event: snapshot() };
       } else {
         for (const buffered of missed) {
           if (isAborted(signal)) return;
-          yield buffered.event;
+          yield { id: buffered.id, event: buffered.event };
         }
       }
       for (;;) {

@@ -1,13 +1,13 @@
 /**
- * Plain read functions -- one per structured one-shot read (agent-comms#206), extracted so both the REST handlers in server.ts and the new oRPC procedures in router.ts call the same implementation instead of two copies drifting apart, the same de-duplication actions.ts already established for mutations.
+ * Plain read functions -- one per structured one-shot read (agent-comms#206), extracted so the HTTP route handlers in server.ts share a clean controller boundary, the same de-duplication actions.ts already established for mutations.
  *
- * Deliberately excludes agents/rooms: those are already fully covered by subscribeEvents' state_sync/state_patch stream (router.ts), so there is no REST-vs-oRPC pair to de-duplicate for them.
+ * Deliberately excludes agents/rooms: those are already fully covered by GET /api/events' state_sync/state_patch stream, though GET /api/agents and GET /api/rooms remain available on the REST API.
  */
 
 import type { RoomMessage } from "../../../core/types.js";
 import type { ChatController } from "../controller.js";
 import type { DisplayNameParts } from "../../../core/display-name.js";
-import type { MeshGraph, MeshTraceResult } from "./contract.js";
+import type { MeshGraph, MeshTraceResult } from "../../../core/transport.js";
 
 export async function getRoomMessagesRead(
   controller: ChatController,

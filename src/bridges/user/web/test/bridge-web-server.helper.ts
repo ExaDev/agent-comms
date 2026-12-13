@@ -9,20 +9,9 @@ import {
 import { wireTestTransport } from "../../../../test/test-transport.js";
 import { tryStartBridgeWebServer, type WebServerHandle } from "../server.js";
 
-/** Closes the web socket server and the HTTP server of a handle, whether or not it is still listening. */
+/** Closes the web server and every active stream or pairing socket on it, whether or not it is still listening. */
 export async function stopWebServer(handle: WebServerHandle): Promise<void> {
-  await new Promise<void>((resolve) => {
-    handle.wss.close(() => {
-      resolve();
-    });
-  });
-  if (!handle.server.listening) return;
-  await new Promise<void>((resolve) => {
-    handle.server.close(() => {
-      resolve();
-    });
-    handle.server.closeAllConnections();
-  });
+  await handle.close();
 }
 
 /** A mesh store with an isolated coordinator and first-contact port, shut down by `cleanups`. */

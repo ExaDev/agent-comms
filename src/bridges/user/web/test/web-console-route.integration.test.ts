@@ -72,13 +72,7 @@ async function startAndGetPort(coordinatorPort: number): Promise<number> {
 
 afterEach(async () => {
   if (handle) {
-    // wss.close()/server.close() are asynchronous -- neither actually releases its port until its optional callback fires. Awaiting that here keeps a later test's findFreePort() from being handed a port this handle hasn't genuinely released yet.
-    await new Promise<void>((resolve) => {
-      handle?.wss.close(() => resolve());
-    });
-    await new Promise<void>((resolve) => {
-      handle?.server.close(() => resolve());
-    });
+    await handle.close();
     await handle.controller.shutdown();
     handle = undefined;
   }

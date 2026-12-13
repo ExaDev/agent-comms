@@ -14,7 +14,6 @@ import {
   it,
   vi,
 } from "vitest";
-import WS from "ws";
 import {
   freeLocalPort,
   unreachableHubUrl,
@@ -28,12 +27,8 @@ const HTTP_OK = 200;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_PAYLOAD_TOO_LARGE = 413;
 const HTTP_INTERNAL_SERVER_ERROR = 500;
-/** WebSocket close code for a message that is too big. */
-const WS_MESSAGE_TOO_BIG = 1009;
 const SETTLE_MS = 100;
 const HEX_RADIX = 16;
-const PAD_BYTE = 97;
-const CLOSE_WAIT_MS = 5000;
 
 let handle: WebServerHandle;
 let port: number;
@@ -61,16 +56,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => {
-    handle.wss.close(() => {
-      resolve();
-    });
-  });
-  await new Promise<void>((resolve) => {
-    handle.server.close(() => {
-      resolve();
-    });
-  });
+  await handle.close();
   await handle.controller.shutdown();
 });
 
@@ -338,44 +324,6 @@ describe("the maximum request size", () => {
     });
 
     expect(answer.status).toBe(HTTP_OK);
-  });
-
-  it("closes a WebSocket that sends a message over it, with the status for a message that is too big, and keeps serving", async () => {
-    const closeCode = await new Promise<number>((resolve, reject) => {
-      const ws = new WS(`ws://127.0.0.1:${String(port)}/ws/mesh`);
-      ws.on("open", () => {
-        ws.send(Buffer.alloc(MAX_MESSAGE_BYTES + 1, PAD_BYTE));
-      });
-      ws.on("close", (code) => {
-        resolve(code);
-      });
-      ws.on("error", () => undefined);
-      setTimeout(() => {
-        reject(new Error("the socket was not closed"));
-      }, CLOSE_WAIT_MS).unref();
-    });
-
-    expect(closeCode).toBe(WS_MESSAGE_TOO_BIG);
-    await stillServing();
-  });
-
-  it("answers a WebSocket message that is not a valid call without closing the socket or ending the bridge", async () => {
-    const outcome = await new Promise<string>((resolve) => {
-      const ws = new WS(`ws://127.0.0.1:${String(port)}/ws/mesh`);
-      ws.on("open", () => {
-        ws.send("{ not json");
-        setTimeout(() => {
-          const open = ws.readyState === WS.OPEN;
-          ws.close();
-          resolve(open ? "open" : "closed");
-        }, SETTLE_MS);
-      });
-      ws.on("error", () => undefined);
-    });
-
-    // A call the router cannot read is that call's failure, never the connection's.
-    expect(outcome).toBe("open");
-    await stillServing();
   });
 });
 

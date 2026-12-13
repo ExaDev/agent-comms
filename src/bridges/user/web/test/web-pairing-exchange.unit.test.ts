@@ -14,7 +14,7 @@ import {
   ROTATION_SWEEP_MS,
   TICKET_LIFETIME_MS,
   computeProof,
-  createHostedSocketGuard,
+  createHostedSessionBook,
   createTicketBook,
   proofMatches,
   serveHello,
@@ -523,71 +523,71 @@ describe("one hello socket", () => {
   });
 });
 
-describe("the sockets admitted to the hosted dashboard", () => {
-  function fakeAdmitted(): EventEmitter & {
-    closed: number[];
-    close: (code?: number) => void;
-  } {
-    const socket = new EventEmitter() as EventEmitter & {
-      closed: number[];
-      close: (code?: number) => void;
-    };
-    socket.closed = [];
-    socket.close = (code) => {
-      socket.closed.push(code ?? 0);
-      socket.emit("close");
-    };
-    return socket;
-  }
-
-  it("keeps a socket while its secret is in force, and closes it when the secret is replaced", () => {
+describe("the hosted session book", () => {
+  it("keeps a session while its secret is in force, and revokes it once replaced", () => {
     const dir = freshDir();
-    const guard = createHostedSocketGuard(openPairingSecret({ dir }));
-    const socket = fakeAdmitted();
-    guard.track(socket);
+    const book = createHostedSessionBook(openPairingSecret({ dir }));
+    const revoked = vi.fn<() => void>();
+    const session = book.open(revoked);
 
-    expect(guard.check(socket)).toBe(true);
-    guard.sweep();
-    expect(socket.closed).toEqual([]);
+    expect(session.token).toMatch(HEX_32_PATTERN);
+    expect(book.size()).toBe(1);
+    expect(book.check(session.token)).toBe(true);
+    expect(book.check(undefined)).toBe(false);
+    expect(book.check("not-a-hex-token")).toBe(false);
+    expect(book.check("0".repeat(HEX_LENGTH))).toBe(false);
+    book.sweep();
+    expect(revoked).not.toHaveBeenCalled();
 
     rotatePairingSecret(dir);
 
-    expect(guard.check(socket)).toBe(false);
-    expect(socket.closed).toEqual([CLOSE_POLICY_VIOLATION]);
+    expect(book.check(session.token)).toBe(false);
+    expect(book.check(session.token)).toBe(false);
+    expect(book.size()).toBe(0);
+    expect(revoked).toHaveBeenCalledTimes(1);
   });
 
-  it("closes an idle socket on the sweep, every socket that was admitted under the old secret, and none admitted after", () => {
+  it("sweeps idle sessions opened under an old secret while keeping those opened after rotation", () => {
     const dir = freshDir();
-    const guard = createHostedSocketGuard(openPairingSecret({ dir }));
-    const before = [fakeAdmitted(), fakeAdmitted()];
-    for (const socket of before) guard.track(socket);
+    const book = createHostedSessionBook(openPairingSecret({ dir }));
+    const oldA = vi.fn<() => void>();
+    const oldB = vi.fn<() => void>();
+    const sessA = book.open(oldA);
+    const sessB = book.open(oldB);
 
     rotatePairingSecret(dir);
-    const after = fakeAdmitted();
-    guard.track(after);
-    guard.sweep();
+    const freshCb = vi.fn<() => void>();
+    const fresh = book.open(freshCb);
+    book.sweep();
 
-    expect(before.map((socket) => socket.closed)).toEqual([
-      [CLOSE_POLICY_VIOLATION],
-      [CLOSE_POLICY_VIOLATION],
-    ]);
-    expect(after.closed).toEqual([]);
+    expect(oldA).toHaveBeenCalledTimes(1);
+    expect(oldB).toHaveBeenCalledTimes(1);
+    expect(freshCb).not.toHaveBeenCalled();
+    expect(book.check(sessA.token)).toBe(false);
+    expect(book.check(sessB.token)).toBe(false);
+    expect(book.check(fresh.token)).toBe(true);
+    expect(book.size()).toBe(1);
   });
 
-  it("does not hold a socket that closed itself", () => {
+  it("drops a session when closed before rotation without firing its revocation callback", () => {
     const dir = freshDir();
-    const guard = createHostedSocketGuard(openPairingSecret({ dir }));
-    const socket = fakeAdmitted();
-    guard.track(socket);
-    socket.close();
+    const book = createHostedSessionBook(openPairingSecret({ dir }));
+    const revoked = vi.fn<() => void>();
+    const session = book.open(revoked);
+    expect(book.size()).toBe(1);
+
+    session.close();
+    session.close();
+    expect(book.size()).toBe(0);
+    expect(book.check(session.token)).toBe(false);
 
     rotatePairingSecret(dir);
-    guard.sweep();
+    book.sweep();
 
-    expect(socket.closed).toEqual([0]);
+    expect(revoked).not.toHaveBeenCalled();
   });
 
-  it("sweeps often enough that a revoked socket does not outlive a rotation by long", () => {
+  it("sweeps often enough that a revoked stream does not outlive a rotation by long", () => {
     expect(ROTATION_SWEEP_MS).toBeLessThanOrEqual(MS_PER_SECOND);
   });
 });

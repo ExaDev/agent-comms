@@ -257,5 +257,5 @@ test.describe("Web UI", () => {
     });
   });
 
-  // A prior version of this test drove the legacy chat socket's raw JSON action/result frames directly against the root path to prove "sending a message returns a confirmation". That wire protocol no longer exists -- state, patches, actions, and delivery all go through the oRPC endpoint on /ws/mesh now, exercised end-to-end by orpc-router.integration.test.ts. The same user-facing behaviour this test verified is already covered above by "can send a message to a room", which drives the real browser UI rather than a raw socket.
+  // A prior version of this test drove the legacy chat socket's raw JSON action/result frames directly against the root path to prove "sending a message returns a confirmation". That wire protocol no longer exists -- state, patches, actions, and delivery all go through HTTP JSON routes and GET /api/events now, exercised end-to-end by event-stream.integration.test.ts. The same user-facing behaviour this test verified is already covered above by "can send a message to a room", which drives the real browser UI rather than a raw socket.
 });

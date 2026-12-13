@@ -634,6 +634,115 @@
     {
       "args": [
         {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "content-type": "application/json",
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-on-action-route-with-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/display-names"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-on-display-names-read-with-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-on-event-stream-with-ticket",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events?lastEventId=0123456789abcdef.4"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-on-event-stream-with-ticket-and-query",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
           "bindHost": "127.0.0.1",
           "localClientAddresses": [],
           "port": 41234
@@ -660,7 +769,32 @@
     {
       "args": [
         {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/probe"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-on-probe-without-ticket",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           "bindHost": "127.0.0.1",
           "localClientAddresses": [],
           "port": 41234
@@ -669,20 +803,72 @@
           "headers": {
             "host": "127.0.0.1:41234",
             "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "upgrade": "websocket"
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           },
           "method": "GET",
           "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
+          "url": "/api/rooms/general/messages?since=m1"
         }
       ],
       "expect": {
         "kind": "allow"
       },
-      "from": "web-access.unit.test.ts: authorise > allows the hosted dashboard's Origin from a loopback client only",
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
       "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-allowed-on-mesh-socket-with-ticket",
+      "id": "hosted-dashboard-origin-allowed-on-room-messages-read-with-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "access-control-request-headers": "content-type, x-agent-comms-session",
+            "access-control-request-method": "POST",
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "OPTIONS",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-preflight-on-action-route",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "access-control-request-method": "GET",
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "OPTIONS",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expect": {
+        "kind": "allow"
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-allowed-preflight-on-event-stream",
       "kind": "function"
     },
     {
@@ -717,6 +903,36 @@
     {
       "args": [
         {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "192.168.1.10",
+          "localClientAddresses": [],
+          "port": 41234,
+          "token": "tok-secret"
+        },
+        {
+          "headers": {
+            "cookie": "agent_comms_web_token_41234=tok-secret",
+            "host": "192.168.1.10:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "192.168.1.50",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-from-remote-on-event-stream-with-ticket",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
           "bindHost": "192.168.1.10",
           "localClientAddresses": [],
           "port": 41234,
@@ -746,7 +962,6 @@
     {
       "args": [
         {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "bindHost": "192.168.1.10",
           "localClientAddresses": [],
           "port": 41234,
@@ -756,22 +971,354 @@
           "headers": {
             "cookie": "agent_comms_web_token_41234=tok-secret",
             "host": "192.168.1.10:41234",
-            "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "upgrade": "websocket"
+            "origin": "https://exadev.github.io"
           },
           "method": "GET",
           "remoteAddress": "192.168.1.50",
-          "url": "/ws/mesh"
+          "url": "/api/probe"
         }
       ],
       "expectSubset": {
         "kind": "deny",
         "status": 403
       },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
       "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-from-remote-on-mesh-socket-with-ticket",
+      "id": "hosted-dashboard-origin-refused-from-remote-on-probe",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "192.168.1.10",
+          "localClientAddresses": [],
+          "port": 41234,
+          "token": "tok-secret"
+        },
+        {
+          "headers": {
+            "access-control-request-method": "POST",
+            "cookie": "agent_comms_web_token_41234=tok-secret",
+            "host": "192.168.1.10:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "OPTIONS",
+          "remoteAddress": "192.168.1.50",
+          "url": "/api/action"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-from-remote-preflight-on-action-route",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-action-route-when-no-session-is-live",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-action-route-with-ticket-only",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-action-route-with-wrong-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/action"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-action-route-without-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-post-with-ticket",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-when-no-ticket-is-issued",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-with-session-only",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "upgrade": "websocket",
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-with-ticket-as-websocket-upgrade",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-with-ticket-in-session-header",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-ticket": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-with-wrong-ticket",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/events"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-event-stream-without-ticket",
       "kind": "function"
     },
     {
@@ -859,6 +1406,114 @@
     {
       "args": [
         {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/rooms/a/b/messages"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-nested-room-path-with-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io",
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/pair"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-pairing-page-with-session",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/probe"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-probe-post",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
+          "bindHost": "127.0.0.1",
+          "localClientAddresses": [],
+          "port": 41234
+        },
+        {
+          "headers": {
+            "host": "127.0.0.1:41234",
+            "origin": "https://exadev.github.io"
+          },
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "url": "/api/probe?x=1"
+        }
+      ],
+      "expectSubset": {
+        "kind": "deny",
+        "status": 403
+      },
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
+      "function": "web-access.authorise",
+      "id": "hosted-dashboard-origin-refused-on-probe-with-query",
+      "kind": "function"
+    },
+    {
+      "args": [
+        {
           "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "bindHost": "127.0.0.1",
           "localClientAddresses": [],
@@ -873,22 +1528,22 @@
           },
           "method": "GET",
           "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh?x=1"
+          "url": "/ws/mesh"
         }
       ],
       "expectSubset": {
         "kind": "deny",
         "status": 403
       },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
       "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-path-with-query-even-with-ticket",
+      "id": "hosted-dashboard-origin-refused-on-removed-mesh-socket-with-ticket",
       "kind": "function"
     },
     {
       "args": [
         {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "acceptedSession": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           "bindHost": "127.0.0.1",
           "localClientAddresses": [],
           "port": 41234
@@ -897,20 +1552,20 @@
           "headers": {
             "host": "127.0.0.1:41234",
             "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "x-agent-comms-session": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
           },
           "method": "GET",
           "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
+          "url": "/index.html"
         }
       ],
       "expectSubset": {
         "kind": "deny",
         "status": 403
       },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
       "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-path-without-upgrade-even-with-ticket",
+      "id": "hosted-dashboard-origin-refused-on-unlisted-route-with-session",
       "kind": "function"
     },
     {
@@ -922,109 +1577,22 @@
         },
         {
           "headers": {
+            "access-control-request-method": "GET",
             "host": "127.0.0.1:41234",
-            "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "upgrade": "websocket"
+            "origin": "https://exadev.github.io"
           },
-          "method": "GET",
+          "method": "OPTIONS",
           "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
+          "url": "/"
         }
       ],
       "expectSubset": {
         "kind": "deny",
         "status": 403
       },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
+      "from": "web-access.unit.test.ts: authorise > hosted dashboard event stream, probe and API routes (#518)",
       "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-socket-when-no-ticket-is-issued",
-      "kind": "function"
-    },
-    {
-      "args": [
-        {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "bindHost": "127.0.0.1",
-          "localClientAddresses": [],
-          "port": 41234
-        },
-        {
-          "headers": {
-            "host": "127.0.0.1:41234",
-            "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-pairing.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "upgrade": "websocket"
-          },
-          "method": "GET",
-          "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
-        }
-      ],
-      "expectSubset": {
-        "kind": "deny",
-        "status": 403
-      },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
-      "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-socket-with-ticket-under-other-protocol-name",
-      "kind": "function"
-    },
-    {
-      "args": [
-        {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "bindHost": "127.0.0.1",
-          "localClientAddresses": [],
-          "port": 41234
-        },
-        {
-          "headers": {
-            "host": "127.0.0.1:41234",
-            "origin": "https://exadev.github.io",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "upgrade": "websocket"
-          },
-          "method": "GET",
-          "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
-        }
-      ],
-      "expectSubset": {
-        "kind": "deny",
-        "status": 403
-      },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
-      "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-socket-with-wrong-ticket",
-      "kind": "function"
-    },
-    {
-      "args": [
-        {
-          "acceptedTicket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "bindHost": "127.0.0.1",
-          "localClientAddresses": [],
-          "port": 41234
-        },
-        {
-          "headers": {
-            "host": "127.0.0.1:41234",
-            "origin": "https://exadev.github.io",
-            "upgrade": "websocket"
-          },
-          "method": "GET",
-          "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
-        }
-      ],
-      "expectSubset": {
-        "kind": "deny",
-        "status": 403
-      },
-      "from": "recorded: src/bridges/user/web/web-access.ts (the hosted dashboard's origin is admitted only on the sockets of the pairing exchange)",
-      "function": "web-access.authorise",
-      "id": "hosted-dashboard-origin-refused-on-mesh-socket-without-ticket",
+      "id": "hosted-dashboard-origin-refused-preflight-on-unlisted-route",
       "kind": "function"
     },
     {
@@ -1462,12 +2030,11 @@
           "headers": {
             "host": "127.0.0.1:41234",
             "origin": "https://example.org",
-            "sec-websocket-protocol": "agent-comms, agent-comms-ticket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "upgrade": "websocket"
+            "x-agent-comms-ticket": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "method": "GET",
           "remoteAddress": "127.0.0.1",
-          "url": "/ws/mesh"
+          "url": "/api/events"
         }
       ],
       "expectSubset": {

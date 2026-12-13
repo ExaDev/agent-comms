@@ -16,7 +16,7 @@ import {
 import {
   BRIDGE_PORT_BASE,
   BRIDGE_PORT_COUNT,
-  bridgeMeshUrl,
+  bridgeBaseUrl,
   bridgePortRange,
   findBridgePort,
   HIGHEST_PORT,
@@ -50,6 +50,8 @@ const UNASSIGNED_ADDRESS = "192.0.2.1";
 
 /** How long a probe in these tests waits on a listener that never answers: short, because the answer is known to be silence. */
 const SILENT_PROBE_TIMEOUT_MS = 150;
+const HTTP_OK = 200;
+const FOURTH_PORT_OFFSET = 3;
 
 const cleanups = new TeardownStack();
 
@@ -91,9 +93,18 @@ async function holdPort(
 }
 
 /** An HTTP server that is not a bridge, on `port`, stopped by `cleanups`. */
-async function holdForeignHttpServer(port: number): Promise<void> {
+async function holdForeignHttpServer(
+  port: number,
+  options?: Readonly<{ body?: string; contentType?: string }>,
+): Promise<void> {
+  const body = options?.body ?? "not a bridge";
+  const contentType = options?.contentType ?? "text/plain";
   const server = http.createServer((_request, response) => {
-    response.end("not a bridge");
+    response.writeHead(HTTP_OK, {
+      "Content-Type": contentType,
+      "Access-Control-Allow-Origin": "*",
+    });
+    response.end(body);
   });
   await new Promise<void>((resolve) => {
     server.listen(port, "127.0.0.1", () => {
@@ -342,13 +353,17 @@ describe("the dashboard's probe", () => {
     ).toBeUndefined();
   });
 
-  it("does not take a port that accepts and never answers, or another kind of server, for a bridge", async () => {
+  it("does not take a port that accepts and never answers, a foreign server, or another JSON server for a bridge", async () => {
     const base = testBridgePortBase();
     const accepted: net.Socket[] = [];
     await holdPort(base, (socket) => {
       accepted.push(socket);
     });
     await holdForeignHttpServer(base + 1);
+    await holdForeignHttpServer(base + 2, {
+      body: JSON.stringify({ service: "other", api: "wrong" }),
+      contentType: "application/json",
+    });
 
     expect(await isBridgeAt(base, { timeoutMs: SILENT_PROBE_TIMEOUT_MS })).toBe(
       false,
@@ -357,32 +372,39 @@ describe("the dashboard's probe", () => {
     expect(
       await isBridgeAt(base + 1, { timeoutMs: SILENT_PROBE_TIMEOUT_MS }),
     ).toBe(false);
+    expect(
+      await isBridgeAt(base + 2, { timeoutMs: SILENT_PROBE_TIMEOUT_MS }),
+    ).toBe(false);
   });
 
-  it("walks past a silent listener and a foreign server to the bridge behind them", async () => {
+  it("walks past a silent listener and foreign HTTP servers to the bridge behind them", async () => {
     const base = testBridgePortBase();
     await holdPort(base);
     await holdForeignHttpServer(base + 1);
-    const bridge = await startTestBridge(cleanups, base + 2);
+    await holdForeignHttpServer(base + 2, {
+      body: JSON.stringify({ service: "other", api: "wrong" }),
+      contentType: "application/json",
+    });
+    const bridge = await startTestBridge(cleanups, base + FOURTH_PORT_OFFSET);
     const found: string[] = [];
 
     await probeForBridge(
-      (meshUrl) => {
-        found.push(meshUrl);
+      (baseUrl) => {
+        found.push(baseUrl);
       },
       { base, timeoutMs: SILENT_PROBE_TIMEOUT_MS },
     );
 
-    expect(heldPort(bridge)).toBe(base + 2);
-    expect(found).toEqual([bridgeMeshUrl(base + 2)]);
+    expect(heldPort(bridge)).toBe(base + FOURTH_PORT_OFFSET);
+    expect(found).toEqual([bridgeBaseUrl(base + FOURTH_PORT_OFFSET)]);
   });
 
   it("calls nothing back when no bridge answers", async () => {
     const found: string[] = [];
 
     await probeForBridge(
-      (meshUrl) => {
-        found.push(meshUrl);
+      (baseUrl) => {
+        found.push(baseUrl);
       },
       { base: testBridgePortBase(), timeoutMs: SILENT_PROBE_TIMEOUT_MS },
     );
@@ -481,13 +503,13 @@ describe("the dashboard's probe of a paired browser", () => {
     const found: string[] = [];
 
     await probeForBridge(
-      (meshUrl) => {
-        found.push(meshUrl);
+      (baseUrl) => {
+        found.push(baseUrl);
       },
       { base, timeoutMs: PAIRED_PROBE_TIMEOUT_MS, pairingSecret: secret },
     );
 
-    expect(found).toEqual([bridgeMeshUrl(heldPort(handle))]);
+    expect(found).toEqual([bridgeBaseUrl(heldPort(handle))]);
     expect(foreign.protocols).toEqual([]);
     expect(foreign.frames).toHaveLength(1);
     expect(isHelloRequest(parseHelloMessage(foreign.frames[0] ?? ""))).toBe(

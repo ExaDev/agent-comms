@@ -1,9 +1,11 @@
 /**
- * Web UI server — HTTP + oRPC WebSocket for browser-based chat.
+ * Web UI server — plain JSON over HTTP plus server-sent events for the browser dashboard.
  *
- * Serves a single-page frontend and exposes a JSON API over HTTP, plus a real-time oRPC endpoint (meshRouter, implementing contract.ts's meshContract) on /ws/mesh -- state sync, state patches, delivery events, and every mutating action all go through this one endpoint now; there is no longer a separate hand-rolled chat socket or a second, differently-shaped mesh socket.
+ * Serves a single-page frontend and a JSON API. State sync, state patches and delivery events reach the dashboard on one resumable server-sent event stream, `GET /api/events`; every action goes through `POST /api/action`.
  *
- * REST endpoints: GET  /           → frontend HTML GET  /api/agents → list agents GET  /api/rooms  → list rooms GET  /api/rooms/:id/messages → read room messages POST /api/action → execute any CommsAction (test scaffolding only -- the real frontend drives everything through /ws/mesh) GET  /api/mesh/graph → the mesh's connection graph (agent-comms#199/#201) GET  /api/mesh/trace?target=<deviceHex>&timeoutMs=<n> → live path trace to a device
+ * Routes: GET  /           → frontend HTML GET  /api/probe → a fixed identity, so the hosted dashboard can tell a bridge from another server GET  /api/events → the event stream: ids are `<instance>.<seq>`, events are kept 60 s, a stream opened without a usable `Last-Event-ID` starts with a `state_sync` GET  /api/agents → list agents GET  /api/rooms  → list rooms GET  /api/rooms/:id/messages → read room messages GET  /api/display-names → every id the viewer has a name for POST /api/action → execute a dashboard action GET  /api/mesh/graph → the mesh's connection graph (agent-comms#199/#201) GET  /api/mesh/trace?target=<deviceHex>&timeoutMs=<n> → live path trace to a device. The only WebSocket is the pairing exchange's `/ws/hello`.
+ *
+ * The hosted dashboard's origin is answered with CORS headers, and only on the routes it may use (web-access.ts): the probe with no credential, the event stream with a pairing ticket, and the other API routes with the session that stream hands back.
  *
  * When AGENT_COMMS_WEB_CONSOLE_DIST points at a built wire-mesh web-console (see web-console-static.ts), GET /web-console/* also serves that as an alternate, generic reference-client UI alongside the frontend above.
  */
@@ -11,35 +13,28 @@
 import * as http from "node:http";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { RPCHandler } from "@orpc/server/websocket";
 import { ChatController } from "../controller.js";
 import type { MeshStore } from "../../../core/mesh-store.js";
 import { CommsError } from "../../../core/store.js";
 import type { MeshStatePatch } from "../../../core/wire-protocol.js";
 import type { WebUrlStatus } from "../../../core/tool.js";
-import { MAX_MESSAGE_BYTES } from "../../../core/message-limits.js";
+import { executeAction } from "./actions.js";
 import {
-  createRoomAction,
-  declineInviteAction,
-  destroyRoomAction,
-  dmAction,
-  inviteAction,
-  joinRoomAction,
-  kickAction,
-  leaveRoomAction,
-  listAgentsAction,
-  listRoomsAction,
-  readRoomAction,
-  renameAgentAction,
-  sendAction,
-} from "./actions.js";
-import {
+  getDisplayNamesRead,
   getMeshGraphRead,
   getMeshTraceRead,
   getRoomMessagesRead,
 } from "./reads.js";
 import { MeshEventPublisher } from "./event-publisher.js";
-import { meshRouter } from "./router.js";
+import {
+  EVENTS_PATH,
+  LAST_EVENT_ID_HEADER,
+  PROBE_IDENTITY,
+  PROBE_PATH,
+  SESSION_HEADER,
+  TICKET_HEADER,
+} from "./event-stream.js";
+import { serveEventStream } from "./event-stream-server.js";
 import type { DeliveryEvent } from "../../../core/types.js";
 import {
   resolveWebConsoleDist,
@@ -76,18 +71,18 @@ import {
   openPairingSecret,
   watchPairingSecret,
   pairingPageHtml,
-  selectMeshSubprotocol,
   type PairingSecretStore,
 } from "./web-pairing.js";
 import {
   MAX_HELLO_MESSAGE_BYTES,
   MAX_HELLO_SOCKETS,
   ROTATION_SWEEP_MS,
-  createHostedSocketGuard,
+  createHostedSessionBook,
   createTicketBook,
   serveHello,
+  type HostedSessionBook,
 } from "./web-pairing-exchange.js";
-import { HELLO_PATH, MESH_PATH } from "./pairing-protocol.js";
+import { HELLO_PATH } from "./pairing-protocol.js";
 import {
   createFrontendAssetLoader,
   FrontendNotBuiltError,
@@ -95,6 +90,7 @@ import {
 } from "./web-assets.js";
 
 const HTTP_OK = 200;
+const HTTP_NO_CONTENT = 204;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_FORBIDDEN = 403;
@@ -102,6 +98,12 @@ const HTTP_NOT_FOUND = 404;
 const HTTP_INTERNAL_SERVER_ERROR = 500;
 const HTTP_NOT_IMPLEMENTED = 501;
 const HTTP_SERVICE_UNAVAILABLE = 503;
+
+const ROOM_MESSAGES_SEGMENT_COUNT = 5;
+const SEGMENT_API = 1;
+const SEGMENT_ROOMS = 2;
+const SEGMENT_ROOM_ID = 3;
+const SEGMENT_MESSAGES = 4;
 
 // ---------------------------------------------------------------------------
 // Static assets — read from the frontend build on first request
@@ -141,8 +143,13 @@ function frontendOrUnavailable(
 export interface WebServerHandle {
   server: http.Server;
   controller: ChatController;
-  wss: WebSocketServer;
   publisher: MeshEventPublisher;
+  /** How many event streams are open. */
+  openEventStreams: () => number;
+  /** Ends every currently open event stream without stopping the server. */
+  dropEventStreams: () => void;
+  /** Ends every event stream and pairing socket, then closes the server. Resolves once its port is released. Leaves the controller to its owner. */
+  close: () => Promise<void>;
   /** The address the server is bound to: loopback unless the operator opted into LAN reachability (AGENT_COMMS_WEB_HOST). */
   host: string;
   /** The per-process secret every non-loopback request must present. Present only when the bind is beyond loopback; never advertised. */
@@ -272,7 +279,10 @@ export async function createWebServer(options?: {
     },
   });
   const tickets = createTicketBook(pairing);
-  const hostedSockets = createHostedSocketGuard(pairing);
+  const sessions = createHostedSessionBook(pairing);
+  // The publisher exists before the server listens, so no request can reach a route that needs it first; it is fed only once the server is bound.
+  const publisher = new MeshEventPublisher();
+  const streams = new Set<() => void>();
   const accessPolicy: AccessPolicy = {
     token: accessToken,
     bindHost: host,
@@ -280,6 +290,8 @@ export async function createWebServer(options?: {
     localClientAddresses,
     // Tickets are only accepted under the secret in force, so `agent-comms pairing rotate` refuses every ticket issued before it without a restart.
     tickets,
+    // A session is checked against the secret in force on every use, so a rotation refuses it at once.
+    sessions,
   };
 
   const server = http.createServer(
@@ -295,10 +307,25 @@ export async function createWebServer(options?: {
       res.setHeader("X-Content-Type-Options", "nosniff");
       try {
         if (!admitRequest(accessPolicy, req, res)) return;
+        const hosted = isHostedDashboardOrigin(req.headers.origin);
+        if (hosted) {
+          // Admitted with the hosted Origin: only the hosted API routes get here (web-access.ts), and each answer is readable by that origin alone.
+          res.setHeader("Access-Control-Allow-Origin", HOSTED_DASHBOARD_ORIGIN);
+          res.setHeader("Vary", "Origin");
+          res.setHeader("Access-Control-Expose-Headers", SESSION_HEADER);
+          if (req.method?.toUpperCase() === "OPTIONS") {
+            answerPreflight(res);
+            return;
+          }
+        }
         handleRequest(req, res, controller, {
           pairing,
           isOwnClient: isOwnClient(accessPolicy, req.socket.remoteAddress),
           webConsoleDist,
+          hosted,
+          publisher,
+          sessions,
+          streams,
         });
       } catch (err) {
         // A request the synchronous routing cannot handle is answered, not thrown: an exception out of this listener would end the process.
@@ -329,27 +356,19 @@ export async function createWebServer(options?: {
   }
   accessPolicy.port = boundPort;
 
-  const publisher = new MeshEventPublisher();
   ensurePatchListener(controller.meshStore, publisher);
   controller.on("message", (event: DeliveryEvent) => {
     publisher.publish({ kind: "delivery", event });
   });
 
-  const wss = new WebSocketServer({
-    noServer: true,
-    maxPayload: MAX_MESSAGE_BYTES,
-    // The dashboard offers the mesh subprotocol beside its ticket; selecting only the fixed name keeps the ticket from being echoed.
-    handleProtocols: selectMeshSubprotocol,
-  });
   // The proof exchange's own socket: tiny messages only, and a handful at a time.
   const helloWss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_HELLO_MESSAGE_BYTES,
   });
-  const rpcHandler = new RPCHandler(meshRouter);
-  // A socket admitted under a secret that has since been replaced is ended, also when it is idle.
+  // A stream admitted under a secret that has since been replaced is ended, also when it is idle.
   const rotationSweep = setInterval(() => {
-    hostedSockets.sweep();
+    sessions.sweep();
   }, pairingSweepMs);
   rotationSweep.unref();
   // The sweep is the backstop. A rotation is acted on the moment the secret file changes, so a revoked socket does not stay open for the length of a poll.
@@ -360,11 +379,11 @@ export async function createWebServer(options?: {
   )({
     dir: pairingDir,
     onChange: () => {
-      hostedSockets.sweep();
+      sessions.sweep();
     },
     onError: (error) => {
       process.stderr.write(
-        `agent-comms: cannot watch the pairing secret, so a rotation ends hosted sockets at the next sweep: ${error.message}\n`,
+        `agent-comms: cannot watch the pairing secret, so a rotation ends hosted event streams at the next sweep: ${error.message}\n`,
       );
     },
   });
@@ -386,14 +405,7 @@ export async function createWebServer(options?: {
       socket.destroy();
       return;
     }
-    if (req.url === MESH_PATH) {
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        wss.emit("connection", ws, req);
-      });
-    } else if (
-      req.url === HELLO_PATH &&
-      helloWss.clients.size < MAX_HELLO_SOCKETS
-    ) {
+    if (req.url === HELLO_PATH && helloWss.clients.size < MAX_HELLO_SOCKETS) {
       helloWss.handleUpgrade(req, socket, head, (ws) => {
         serveHello(ws, {
           secret: pairing,
@@ -405,26 +417,6 @@ export async function createWebServer(options?: {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
       socket.destroy();
     }
-  });
-
-  wss.on("connection", (ws, req) => {
-    // A socket error (a message over the size limit closes the socket with code 1009 and raises one) is handled here: an error event with no listener would end the process.
-    ws.on("error", reportSocketError);
-    if (isHostedDashboardOrigin(req.headers.origin)) hostedSockets.track(ws);
-    // RPCHandler.upgrade() wants a DOM-shaped WebSocket (addEventListener's overload set), which "ws"'s own type declarations don't structurally satisfy (its addEventListener options param is narrower than DOM's) -- .message()/.close() accept the looser { send } shape "ws" does satisfy, and are the documented manual equivalent to .upgrade().
-    const context = { controller, publisher };
-    ws.on("message", (data, isBinary) => {
-      if (!hostedSockets.check(ws)) return;
-      // "ws" types incoming data as Buffer | ArrayBuffer | Buffer[] regardless of frame type; normalise to a real Buffer first so both branches below have a type they can trust rather than calling .toString()/Uint8Array.from() on a union that could be an ArrayBuffer.
-      const raw = Array.isArray(data) ? Buffer.concat(data) : data;
-      const bytes = raw instanceof ArrayBuffer ? Buffer.from(raw) : raw;
-      // Buffer's .buffer is typed ArrayBufferLike (Buffer can wrap a SharedArrayBuffer); RPCHandler.message() wants the narrower Uint8Array<ArrayBuffer> -- a fresh Uint8Array.from() copy is always backed by a plain ArrayBuffer, satisfying that exactly.
-      const payload = isBinary ? Uint8Array.from(bytes) : bytes.toString();
-      rpcHandler.message(ws, payload, { context }).catch(reportSocketError);
-    });
-    ws.on("close", () => {
-      rpcHandler.close(ws).catch(reportSocketError);
-    });
   });
 
   // stderr, not stdout: a stdio MCP bridge owns stdout for JSON-RPC, so any other line there is protocol noise to a strictly framed client.
@@ -441,7 +433,50 @@ export async function createWebServer(options?: {
     );
   }
 
-  return { server, controller, wss, publisher, host, accessToken };
+  const dropEventStreams = (): void => {
+    for (const end of [...streams]) end();
+  };
+
+  const close = async (): Promise<void> => {
+    // An open event stream is an active request, which server.close() would wait on for ever.
+    dropEventStreams();
+    for (const client of helloWss.clients) client.terminate();
+    helloWss.close();
+    if (!server.listening) return;
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+      server.closeAllConnections();
+    });
+  };
+
+  return {
+    server,
+    controller,
+    publisher,
+    openEventStreams: () => streams.size,
+    dropEventStreams,
+    close,
+    host,
+    accessToken,
+  };
+}
+
+/** The answer to a preflight from the hosted dashboard's origin: the methods and request headers its requests use, with no body. Chrome's private network access preflight is answered too, since the dashboard is a public page reaching a loopback server. */
+function answerPreflight(res: http.ServerResponse): void {
+  res.writeHead(HTTP_NO_CONTENT, {
+    "Access-Control-Allow-Methods": "GET, POST",
+    "Access-Control-Allow-Headers": [
+      "content-type",
+      LAST_EVENT_ID_HEADER,
+      TICKET_HEADER,
+      SESSION_HEADER,
+    ].join(", "),
+    "Access-Control-Allow-Private-Network": "true",
+    "Access-Control-Max-Age": "600",
+  });
+  res.end();
 }
 
 /** Reports a failure of one WebSocket connection to stderr: it only ever affects that connection. */
@@ -537,8 +572,7 @@ export async function runWeb(userName: string, port?: number): Promise<void> {
 
   // Graceful shutdown
   const cleanup = async (): Promise<void> => {
-    handle.wss.close();
-    handle.server.close();
+    await handle.close();
     await handle.controller.shutdown();
     process.exit(0);
   };
@@ -564,6 +598,12 @@ interface RequestContext {
   pairing: PairingSecretStore;
   isOwnClient: boolean;
   webConsoleDist: string | undefined;
+  /** Whether the request carries the hosted dashboard's Origin, so it was admitted with a ticket or a session. */
+  hosted: boolean;
+  publisher: MeshEventPublisher;
+  sessions: HostedSessionBook;
+  /** Ends each open event stream; a stream removes itself when it ends. */
+  streams: Set<() => void>;
 }
 
 /** The `Sec-Fetch-Site` values of a request a person started from the address bar or a bookmark (`none`), or that this server's own page made. A link or a script on another site sends `cross-site` or `same-site`. */
@@ -720,6 +760,36 @@ function handleRequest(
   }
 
   // API routes
+  if (url.pathname === PROBE_PATH && req.method === "GET") {
+    res.writeHead(HTTP_OK, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(PROBE_IDENTITY));
+    return;
+  }
+
+  if (url.pathname === EVENTS_PATH && req.method === "GET") {
+    serveEventStream({
+      req,
+      res,
+      url,
+      controller,
+      hosted: context.hosted,
+      publisher: context.publisher,
+      sessions: context.sessions,
+      streams: context.streams,
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/display-names" && req.method === "GET") {
+    serveRoute(req, res, async () => {
+      json(res, await getDisplayNamesRead(controller));
+    });
+    return;
+  }
+
   if (url.pathname === "/api/agents" && req.method === "GET") {
     serveRoute(req, res, async () => {
       json(res, await controller.getAgents());
@@ -734,15 +804,25 @@ function handleRequest(
     return;
   }
 
+  const pathSegments = url.pathname.split("/");
   if (
-    url.pathname.startsWith("/api/rooms/") &&
-    url.pathname.endsWith("/messages") &&
-    req.method === "GET"
+    req.method === "GET" &&
+    pathSegments.length === ROOM_MESSAGES_SEGMENT_COUNT &&
+    pathSegments[SEGMENT_API] === "api" &&
+    pathSegments[SEGMENT_ROOMS] === "rooms" &&
+    pathSegments[SEGMENT_MESSAGES] === "messages"
   ) {
     serveRoute(req, res, async () => {
-      const roomId = url.pathname.split("/")[3];
-      if (roomId === undefined || roomId === "") {
+      const rawRoomId = pathSegments[SEGMENT_ROOM_ID];
+      if (rawRoomId === undefined || rawRoomId === "") {
         jsonError(res, "Room ID required", HTTP_BAD_REQUEST);
+        return;
+      }
+      let roomId: string;
+      try {
+        roomId = decodeURIComponent(rawRoomId);
+      } catch {
+        jsonError(res, "Invalid room ID", HTTP_BAD_REQUEST);
         return;
       }
       const since = url.searchParams.get("since") ?? undefined;
@@ -833,7 +913,7 @@ function handleRequest(
 const patchListenerWiredStores = new WeakSet<MeshStore>();
 
 /**
- * Publishes every state patch the given store produces as a state_patch MeshEvent on the oRPC event stream. Called once per WebServerHandle at server-start time (createWebServer). Idempotent per store, not per process.
+ * Publishes every state patch the given store produces as a state_patch MeshEvent on the event stream. Called once per WebServerHandle at server-start time (createWebServer). Idempotent per store, not per process.
  */
 function ensurePatchListener(
   store: MeshStore,
@@ -844,97 +924,6 @@ function ensurePatchListener(
   store.addPatchListener((patch: MeshStatePatch): void => {
     publisher.publish({ kind: "state_patch", patch });
   });
-}
-
-// ---------------------------------------------------------------------------
-// Action dispatcher
-// ---------------------------------------------------------------------------
-
-async function executeAction(
-  controller: ChatController,
-  params: Record<string, unknown>,
-): Promise<{ content: string; isError: boolean }> {
-  const action = params.action;
-
-  switch (action) {
-    case "send":
-      return sendAction(controller, {
-        target: getString(params, "target") ?? "",
-        content: getString(params, "content") ?? "",
-      });
-    case "dm":
-      return dmAction(controller, {
-        target: getString(params, "target") ?? "",
-        content: getString(params, "content") ?? "",
-      });
-    case "join_room":
-      return joinRoomAction(controller, {
-        room: getString(params, "room") ?? "",
-      });
-    case "leave_room":
-      return leaveRoomAction(controller, { room: getString(params, "room") });
-    case "create_room":
-      return createRoomAction(controller, {
-        name: getString(params, "name") ?? "",
-        type: getRoomType(params, "type") ?? "public",
-        description: getString(params, "description"),
-      });
-    case "list_rooms":
-      return listRoomsAction(controller);
-    case "list_agents":
-      return listAgentsAction(controller);
-    case "read_room":
-      return readRoomAction(controller, { room: getString(params, "room") });
-    case "destroy_room":
-      return destroyRoomAction(controller, {
-        room: getString(params, "room") ?? "",
-      });
-    case "invite":
-      return inviteAction(controller, {
-        room: getString(params, "room") ?? "",
-        agent: getString(params, "agent") ?? "",
-      });
-    case "decline_invite":
-      return declineInviteAction(controller, {
-        room: getString(params, "room") ?? "",
-        reason: getString(params, "reason") ?? "",
-      });
-    case "kick":
-      return kickAction(controller, {
-        room: getString(params, "room") ?? "",
-        agent: getString(params, "agent") ?? "",
-      });
-    case "rename_agent":
-      return renameAgentAction(controller, {
-        agent: getString(params, "agent") ?? "",
-        name: getString(params, "name") ?? "",
-      });
-    default:
-      return { content: `Unknown action: ${String(action)}`, isError: true };
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Param extraction (no type assertions)
-// ---------------------------------------------------------------------------
-
-function getString(
-  params: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const value = params[key];
-  return typeof value === "string" ? value : undefined;
-}
-
-function getRoomType(
-  params: Record<string, unknown>,
-  key: string,
-): "public" | "private" | "secret" | undefined {
-  const value = params[key];
-  if (value === "public" || value === "private" || value === "secret") {
-    return value;
-  }
-  return undefined;
 }
 
 // ---------------------------------------------------------------------------

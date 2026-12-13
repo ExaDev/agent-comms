@@ -181,8 +181,7 @@ export class MeshClient {
 
     // Discover the web server: look through the bridge port range, the one a bridge binds from. If served by a bridge's own server (loopback, or plain http over the LAN), use that origin directly. Otherwise probe localhost.
     if (isServedByBridge(location)) {
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const url = `${proto}//${location.host}/ws/mesh`;
+      const url = `${location.protocol}//${location.host}`;
       this.postLegacyInit(url);
     } else if (!this.pairingNeeded()) {
       // Standalone PWA (e.g. GitHub Pages): probe the localhost bridge port range, offering the pairing secret.
@@ -343,7 +342,7 @@ export class MeshClient {
   }
 
   /**
-   * Probe the bridge port range on localhost, in the order a bridge binds it, and send an init message to the worker with the first bridge's mesh socket address. Sends nothing when no bridge answers.
+   * Probe the bridge port range on localhost, in the order a bridge binds it, and send an init message to the worker with the first bridge's base URL. Sends nothing when no bridge answers.
    */
   private probeLocalMesh(): void {
     void probeForBridge(

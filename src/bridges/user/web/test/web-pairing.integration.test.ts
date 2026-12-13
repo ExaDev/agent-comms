@@ -1,10 +1,10 @@
 /**
- * Pairing through the real server: a page of the hosted dashboard's origin reaches nothing but the proof exchange's own socket until the exchange has issued it a ticket; the exchange needs the secret this bridge issued and never carries it; a ticket opens one mesh socket; replacing the secret refuses every later proof and ticket and ends the sockets already open; and a client on this machine without that origin is unchanged.
+ * Pairing through the real server: a page of the hosted dashboard's origin reaches only the probe (`/api/probe`) and the proof exchange socket (`/ws/hello`) until the exchange issues it a ticket; the exchange needs the secret this bridge issued and never carries it; a ticket opens one event stream (`GET /api/events`) and receives a session (`x-agent-comms-session`) for actions and reads; replacing the secret refuses every later proof, ticket and session and ends open event streams; and a client on this machine without that origin is unchanged.
  */
 
 import * as http from "node:http";
 import * as path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import WS from "ws";
 import {
   freeLocalPort,
@@ -12,10 +12,14 @@ import {
 } from "../../../../test/hub-helpers.js";
 import { scratchDirectory } from "../../../../test/scratch-directory.helper.js";
 import {
+  EVENTS_PATH,
+  PROBE_IDENTITY,
+  PROBE_PATH,
+  SESSION_HEADER,
+  TICKET_HEADER,
+} from "../event-stream.js";
+import {
   HELLO_PATH,
-  MESH_PATH,
-  MESH_SUBPROTOCOL,
-  meshSocketProtocols,
   isHelloReply,
   isHelloTicket,
   parseHelloMessage,
@@ -72,16 +76,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => {
-    handle.wss.close(() => {
-      resolve();
-    });
-  });
-  await new Promise<void>((resolve) => {
-    handle.server.close(() => {
-      resolve();
-    });
-  });
+  await handle.close();
   await handle.controller.shutdown();
 });
 
@@ -91,6 +86,7 @@ interface GetOptions {
   headers?: http.OutgoingHttpHeaders | undefined;
   method?: string | undefined;
   body?: string | undefined;
+  targetPort?: number | undefined;
 }
 
 async function get(
@@ -101,10 +97,16 @@ async function get(
   body: string;
   headers: http.IncomingHttpHeaders;
 }> {
-  const { headers = {}, method = "GET", body } = options;
+  const { headers = {}, method = "GET", body, targetPort = port } = options;
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: "127.0.0.1", port, path: pathname, method, headers },
+      {
+        hostname: "127.0.0.1",
+        port: targetPort,
+        path: pathname,
+        method,
+        headers,
+      },
       (res) => {
         let data = "";
         res.on("data", (chunk: Buffer) => {
@@ -121,6 +123,67 @@ async function get(
     );
     req.on("error", reject);
     req.end(body);
+  });
+}
+
+interface SseStreamOutcome {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  session: string | undefined;
+  closed: Promise<void>;
+  close: () => Promise<void>;
+}
+
+function headerString(
+  value: string | readonly string[] | undefined,
+): string | undefined {
+  return typeof value === "string" ? value : value?.[0];
+}
+
+async function openEventStreamHttp(
+  origin: string | undefined,
+  ticket: string | undefined,
+  targetPort: number = port,
+): Promise<SseStreamOutcome> {
+  return new Promise((resolve, reject) => {
+    const headers: http.OutgoingHttpHeaders = {
+      accept: "text/event-stream",
+      ...(origin !== undefined && { origin }),
+      ...(ticket !== undefined && { [TICKET_HEADER]: ticket }),
+    };
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: targetPort,
+        path: EVENTS_PATH,
+        method: "GET",
+        headers,
+      },
+      (res) => {
+        let resolveClosed: () => void = () => undefined;
+        const closed = new Promise<void>((r) => {
+          resolveClosed = r;
+        });
+        res.on("data", () => undefined);
+        res.on("end", resolveClosed);
+        res.on("close", resolveClosed);
+        if ((res.statusCode ?? 0) !== HTTP_OK) {
+          res.resume();
+        }
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          session: headerString(res.headers[SESSION_HEADER]),
+          closed,
+          close: async () => {
+            req.destroy();
+            await closed;
+          },
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -227,13 +290,6 @@ async function exchange(
   });
 }
 
-async function mesh(
-  origin: string | undefined,
-  ticket: string | undefined,
-): Promise<SocketOutcome> {
-  return openSocket(MESH_PATH, origin, meshSocketProtocols(ticket));
-}
-
 const HOSTED = { origin: HOSTED_DASHBOARD_ORIGIN };
 
 describe("a page of the hosted dashboard's origin", () => {
@@ -245,33 +301,67 @@ describe("a page of the hosted dashboard's origin", () => {
     ["GET", "/api/agents", undefined],
     ["GET", "/api/rooms", undefined],
     ["GET", "/api/rooms/x/messages", undefined],
+    ["GET", "/api/display-names", undefined],
     ["GET", "/api/mesh/graph", undefined],
     ["GET", "/api/mesh/trace?target=x", undefined],
+    ["GET", "/api/events", undefined],
     ["POST", "/api/action", '{"action":"list_agents"}'],
     ["GET", "/pair", undefined],
     ["GET", "/ws/hello", undefined],
     ["GET", "/nothing-here", undefined],
   ];
 
-  it.each(ROUTES)("gets nothing from %s %s", async (method, route, body) => {
-    const answer = await get(route, { headers: { ...HOSTED }, method, body });
+  it.each(ROUTES)(
+    "gets nothing from %s %s without credentials",
+    async (method, route, body) => {
+      const answer = await get(route, { headers: { ...HOSTED }, method, body });
 
-    expect(answer.status).toBe(HTTP_FORBIDDEN);
-    expect(answer.body).toBe("Forbidden origin");
+      expect(answer.status).toBe(HTTP_FORBIDDEN);
+      expect(answer.body).toBe("Forbidden origin");
+    },
+  );
+
+  it("reads the probe identity without a secret, with CORS restricted to the hosted origin", async () => {
+    const answer = await get(PROBE_PATH, { headers: { ...HOSTED } });
+
+    expect(answer.status).toBe(HTTP_OK);
+    expect(answer.headers["access-control-allow-origin"]).toBe(
+      HOSTED_DASHBOARD_ORIGIN,
+    );
+    expect(JSON.parse(answer.body)).toEqual(PROBE_IDENTITY);
   });
 
-  it("gets nothing from a route even when it offers a valid ticket in the only place a ticket can go", async () => {
+  it("gets nothing from API routes when offering a ticket directly without opening an event stream", async () => {
     const result = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
     expect(result.ticket).toBeDefined();
 
-    const answer = await get("/api/agents", {
+    const read = await get("/api/agents", {
       headers: {
         ...HOSTED,
-        "sec-websocket-protocol": meshSocketProtocols(result.ticket).join(", "),
+        [TICKET_HEADER]: result.ticket,
+        [SESSION_HEADER]: result.ticket,
+      },
+    });
+    const action = await get("/api/action", {
+      method: "POST",
+      body: '{"action":"list_agents"}',
+      headers: {
+        ...HOSTED,
+        "content-type": "application/json",
+        [TICKET_HEADER]: result.ticket,
       },
     });
 
-    expect(answer.status).toBe(HTTP_FORBIDDEN);
+    expect(read.status).toBe(HTTP_FORBIDDEN);
+    expect(action.status).toBe(HTTP_FORBIDDEN);
+
+    // Neither refused attempt consumed the ticket, so it still opens the stream once.
+    const stream = await openEventStreamHttp(
+      HOSTED_DASHBOARD_ORIGIN,
+      result.ticket,
+    );
+    expect(stream.status).toBe(HTTP_OK);
+    await stream.close();
   });
 
   it("is never served the pairing page", async () => {
@@ -281,21 +371,22 @@ describe("a page of the hosted dashboard's origin", () => {
     expect(answer.body).not.toContain(secret());
   });
 
-  it("is refused the mesh socket without a ticket, with a ticket nobody issued, and with the secret itself in the ticket's place", async () => {
-    for (const protocols of [
-      [MESH_SUBPROTOCOL],
-      meshSocketProtocols(WRONG_SECRET),
-      meshSocketProtocols(secret()),
-    ]) {
-      const outcome = await openSocket(
-        MESH_PATH,
+  it("is refused the event stream without a ticket, with an unknown ticket, and with the secret itself, as well as the removed /ws/mesh socket", async () => {
+    for (const candidate of [undefined, WRONG_SECRET, secret()]) {
+      const stream = await openEventStreamHttp(
         HOSTED_DASHBOARD_ORIGIN,
-        protocols,
+        candidate,
       );
-
-      expect(outcome.opened).toBe(false);
-      expect(outcome.status).toBe(HTTP_FORBIDDEN);
+      expect(stream.status).toBe(HTTP_FORBIDDEN);
     }
+
+    const removedWs = await openSocket(
+      "/ws/mesh",
+      HOSTED_DASHBOARD_ORIGIN,
+      undefined,
+    );
+    expect(removedWs.opened).toBe(false);
+    expect(removedWs.status).toBe(HTTP_FORBIDDEN);
   });
 
   it("is given a ticket by an exchange under the secret, and the exchange never carries the secret", async () => {
@@ -305,17 +396,44 @@ describe("a page of the hosted dashboard's origin", () => {
     expect(result.sent.join("")).not.toContain(secret());
   });
 
-  it("is admitted to the mesh socket with that ticket, once, and the ticket is not selected or echoed", async () => {
+  it("is admitted to GET /api/events with a ticket once, receives a session for actions and reads, and loses the session when the stream ends", async () => {
     const { ticket } = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
 
-    const first = await mesh(HOSTED_DASHBOARD_ORIGIN, ticket);
-    first.socket?.close();
-    const second = await mesh(HOSTED_DASHBOARD_ORIGIN, ticket);
+    const first = await openEventStreamHttp(HOSTED_DASHBOARD_ORIGIN, ticket);
+    expect(first.status).toBe(HTTP_OK);
+    expect(first.headers["content-type"]).toContain("text/event-stream");
+    expect(first.headers["access-control-allow-origin"]).toBe(
+      HOSTED_DASHBOARD_ORIGIN,
+    );
+    expect(first.session).toMatch(/^[0-9a-f]{64}$/);
 
-    expect(first.opened).toBe(true);
-    expect(first.protocol).toBe(MESH_SUBPROTOCOL);
-    expect(second.opened).toBe(false);
+    const second = await openEventStreamHttp(HOSTED_DASHBOARD_ORIGIN, ticket);
     expect(second.status).toBe(HTTP_FORBIDDEN);
+
+    const read = await get("/api/agents", {
+      headers: { ...HOSTED, [SESSION_HEADER]: first.session },
+    });
+    const action = await get("/api/action", {
+      method: "POST",
+      body: '{"action":"list_agents"}',
+      headers: {
+        ...HOSTED,
+        "content-type": "application/json",
+        [SESSION_HEADER]: first.session,
+      },
+    });
+    expect(read.status).toBe(HTTP_OK);
+    expect(action.status).toBe(HTTP_OK);
+
+    // The session works only while its event stream stays open.
+    await first.close();
+    await vi.waitFor(() => {
+      expect(handle.openEventStreams()).toBe(0);
+    });
+    const afterClose = await get("/api/agents", {
+      headers: { ...HOSTED, [SESSION_HEADER]: first.session },
+    });
+    expect(afterClose.status).toBe(HTTP_FORBIDDEN);
   });
 
   it("is refused a ticket by an exchange under a wrong secret, with the same close as for any other failure", async () => {
@@ -398,55 +516,56 @@ describe("a page of the hosted dashboard's origin", () => {
 
     rotatePairingSecret(pairingDir);
 
-    const stale = await mesh(HOSTED_DASHBOARD_ORIGIN, ticket);
-    expect(stale.opened).toBe(false);
+    const stale = await openEventStreamHttp(HOSTED_DASHBOARD_ORIGIN, ticket);
     expect(stale.status).toBe(HTTP_FORBIDDEN);
     expect(
       (await exchange(HOSTED_DASHBOARD_ORIGIN, before)).ticket,
     ).toBeUndefined();
     expect(secret()).not.toBe(before);
     const renewed = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
-    const opened = await mesh(HOSTED_DASHBOARD_ORIGIN, renewed.ticket);
-    expect(opened.opened).toBe(true);
-    opened.socket?.close();
+    const opened = await openEventStreamHttp(
+      HOSTED_DASHBOARD_ORIGIN,
+      renewed.ticket,
+    );
+    expect(opened.status).toBe(HTTP_OK);
+    await opened.close();
   });
 
-  it("has a mesh socket it holds open closed within the sweep after a rotation, and one admitted after the rotation kept", async () => {
+  it("has a hosted event stream it holds open ended within the sweep after a rotation, and one admitted after the rotation kept", async () => {
     const { ticket } = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
-    const open = await mesh(HOSTED_DASHBOARD_ORIGIN, ticket);
-    const ws = open.socket;
-    if (ws === undefined) throw new Error("the mesh socket did not open");
-    const closed = new Promise<number>((resolve) => {
-      ws.on("close", (code) => {
-        resolve(code);
-      });
-    });
+    const stream = await openEventStreamHttp(HOSTED_DASHBOARD_ORIGIN, ticket);
+    expect(stream.status).toBe(HTTP_OK);
 
     rotatePairingSecret(pairingDir);
     const afterwards = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
-    const kept = await mesh(HOSTED_DASHBOARD_ORIGIN, afterwards.ticket);
+    const kept = await openEventStreamHttp(
+      HOSTED_DASHBOARD_ORIGIN,
+      afterwards.ticket,
+    );
 
-    expect(
-      await Promise.race([
-        closed,
-        new Promise<string>((resolve) => {
-          setTimeout(() => {
-            resolve("still open");
-          }, CLOSE_WAIT_MS);
-        }),
-      ]),
-    ).toBe(CLOSE_POLICY_VIOLATION);
-    expect(kept.opened).toBe(true);
-    expect(kept.socket?.readyState).toBe(WS.OPEN);
-    kept.socket?.close();
+    const outcome = await Promise.race([
+      stream.closed.then(() => "ended"),
+      new Promise<string>((resolve) => {
+        setTimeout(() => {
+          resolve("still open");
+        }, CLOSE_WAIT_MS);
+      }),
+    ]);
+    expect(outcome).toBe("ended");
+    expect(kept.status).toBe(HTTP_OK);
+    const stillValid = await get("/api/agents", {
+      headers: { ...HOSTED, [SESSION_HEADER]: kept.session },
+    });
+    expect(stillValid.status).toBe(HTTP_OK);
+    await kept.close();
   });
 });
 
-describe("rotation ends a hosted socket at once", () => {
+describe("rotation ends a hosted event stream at once", () => {
   const NEVER_SWEEP_MS = 3_600_000;
   const AT_ONCE_MS = 500;
 
-  it("closes an idle socket the moment the secret file changes, with the sweep and every message out of the way", async () => {
+  it("ends an idle stream the moment the secret file changes, with the sweep and every message out of the way", async () => {
     const dir = path.join(scratchDirectory("agent-comms-pairing-watch-"), "s");
     const own = await createWebServer({
       pairingDir: dir,
@@ -469,55 +588,37 @@ describe("rotation ends a hosted socket at once", () => {
         ownPort,
         openPairingSecret({ dir }).current(),
       );
-      const ws = new WS(
-        `ws://127.0.0.1:${String(ownPort)}${MESH_PATH}`,
-        [...meshSocketProtocols(ticket)],
-        { origin: HOSTED_DASHBOARD_ORIGIN },
+      const stream = await openEventStreamHttp(
+        HOSTED_DASHBOARD_ORIGIN,
+        ticket,
+        ownPort,
       );
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", () => {
-          resolve();
-        });
-        ws.once("error", reject);
-      });
-      const closed = new Promise<number>((resolve) => {
-        ws.on("close", (code) => {
-          resolve(code);
-        });
-      });
+      expect(stream.status).toBe(HTTP_OK);
 
       rotatePairingSecret(dir);
 
       expect(
         await Promise.race([
-          closed,
+          stream.closed.then(() => "ended"),
           new Promise<string>((resolve) => {
             setTimeout(() => {
               resolve("still open");
             }, AT_ONCE_MS);
           }),
         ]),
-      ).toBe(CLOSE_POLICY_VIOLATION);
+      ).toBe("ended");
     } finally {
-      await new Promise<void>((resolve) => {
-        own.wss.close(() => {
-          resolve();
-        });
-      });
-      await new Promise<void>((resolve) => {
-        own.server.close(() => {
-          resolve();
-        });
-      });
+      await own.close();
       await own.controller.shutdown();
     }
   });
 });
 
-describe("a socket admitted under a secret that has been replaced", () => {
+describe("a session admitted under a secret that has been replaced", () => {
   const NEVER_SWEEP_MS = 3_600_000;
+  const END_WAIT_MS = 1000;
 
-  it("is closed by the next message it sends, whatever the sweep does", async () => {
+  it("is refused on the next API request and ends its event stream, whatever the sweep does", async () => {
     const dir = path.join(
       scratchDirectory("agent-comms-pairing-message-"),
       "s",
@@ -544,38 +645,38 @@ describe("a socket admitted under a secret that has been replaced", () => {
         ownPort,
         openPairingSecret({ dir }).current(),
       );
-      const ws = new WS(
-        `ws://127.0.0.1:${String(ownPort)}${MESH_PATH}`,
-        [...meshSocketProtocols(ticket)],
-        { origin: HOSTED_DASHBOARD_ORIGIN },
+      const stream = await openEventStreamHttp(
+        HOSTED_DASHBOARD_ORIGIN,
+        ticket,
+        ownPort,
       );
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", () => {
-          resolve();
-        });
-        ws.once("error", reject);
-      });
-      const closed = new Promise<number>((resolve) => {
-        ws.on("close", (code) => {
-          resolve(code);
-        });
-      });
+      expect(stream.status).toBe(HTTP_OK);
 
       rotatePairingSecret(dir);
-      ws.send("{}");
 
-      expect(await closed).toBe(CLOSE_POLICY_VIOLATION);
+      const refused = await get("/api/action", {
+        targetPort: ownPort,
+        method: "POST",
+        body: '{"action":"list_agents"}',
+        headers: {
+          ...HOSTED,
+          "content-type": "application/json",
+          [SESSION_HEADER]: stream.session,
+        },
+      });
+      expect(refused.status).toBe(HTTP_FORBIDDEN);
+      expect(
+        await Promise.race([
+          stream.closed.then(() => "ended"),
+          new Promise<string>((resolve) => {
+            setTimeout(() => {
+              resolve("still open");
+            }, END_WAIT_MS);
+          }),
+        ]),
+      ).toBe("ended");
     } finally {
-      await new Promise<void>((resolve) => {
-        own.wss.close(() => {
-          resolve();
-        });
-      });
-      await new Promise<void>((resolve) => {
-        own.server.close(() => {
-          resolve();
-        });
-      });
+      await own.close();
       await own.controller.shutdown();
     }
   });
@@ -589,25 +690,30 @@ describe("the dashboard's own half of the exchange, run against the real server"
 });
 
 describe("a page of another site", () => {
-  it("is refused the exchange's socket and the mesh socket, whatever it holds", async () => {
-    const answer = await get("/api/agents", {
+  it("is refused API routes, the probe, the exchange socket, and the event stream, whatever it holds", async () => {
+    const agents = await get("/api/agents", {
+      headers: { origin: OTHER_SITE },
+    });
+    const probe = await get(PROBE_PATH, {
       headers: { origin: OTHER_SITE },
     });
     const hello = await openSocket(HELLO_PATH, OTHER_SITE, undefined);
     const { ticket } = await exchange(HOSTED_DASHBOARD_ORIGIN, secret());
-    const socket = await mesh(OTHER_SITE, ticket);
+    const stream = await openEventStreamHttp(OTHER_SITE, ticket);
 
-    expect(answer.status).toBe(HTTP_FORBIDDEN);
+    expect(agents.status).toBe(HTTP_FORBIDDEN);
+    expect(probe.status).toBe(HTTP_FORBIDDEN);
     expect(hello.opened).toBe(false);
     expect(hello.status).toBe(HTTP_FORBIDDEN);
-    expect(socket.opened).toBe(false);
+    expect(stream.status).toBe(HTTP_FORBIDDEN);
   });
 });
 
 describe("a client on this machine that is not the hosted dashboard", () => {
-  it("is unchanged: no origin needs no secret on any route or on the socket", async () => {
+  it("is unchanged: no origin needs no secret on any route or on the event stream, and /ws/mesh is gone", async () => {
     expect((await get("/api/agents")).status).toBe(HTTP_OK);
     expect((await get("/api/rooms")).status).toBe(HTTP_OK);
+    expect((await get(PROBE_PATH)).status).toBe(HTTP_OK);
     expect(
       (
         await get("/api/action", {
@@ -617,9 +723,13 @@ describe("a client on this machine that is not the hosted dashboard", () => {
         })
       ).status,
     ).toBe(HTTP_OK);
-    const socket = await openSocket(MESH_PATH, undefined, undefined);
-    expect(socket.opened).toBe(true);
-    socket.socket?.close();
+    const stream = await openEventStreamHttp(undefined, undefined);
+    expect(stream.status).toBe(HTTP_OK);
+    await stream.close();
+
+    const removedWs = await openSocket("/ws/mesh", undefined, undefined);
+    expect(removedWs.opened).toBe(false);
+    expect(removedWs.status).toBe(HTTP_NOT_FOUND);
   });
 
   it("is unchanged: this server's own origin needs no secret", async () => {
@@ -628,9 +738,9 @@ describe("a client on this machine that is not the hosted dashboard", () => {
     expect(
       (await get("/api/agents", { headers: { origin: own } })).status,
     ).toBe(HTTP_OK);
-    const socket = await openSocket(MESH_PATH, own, undefined);
-    expect(socket.opened).toBe(true);
-    socket.socket?.close();
+    const stream = await openEventStreamHttp(own, undefined);
+    expect(stream.status).toBe(HTTP_OK);
+    await stream.close();
   });
 });
 

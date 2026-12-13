@@ -66,15 +66,9 @@ afterEach(async () => {
   ports.clear();
   agents.clear();
   rooms.clear();
-  // disconnect() first, before closing the server's own wss/http listeners -- ws's WebSocketServer.close() callback only fires once every client connection it's still tracking has actually closed, and nothing closed connect()'s own upstream socket on the worker side until disconnect() was added specifically for this. Without it, wss.close() below waited forever for a client (this exact worker's own still-open connection) that was never going to disconnect on its own.
   disconnect();
   if (handle) {
-    await new Promise<void>((resolve) => {
-      handle?.wss.close(() => resolve());
-    });
-    await new Promise<void>((resolve) => {
-      handle?.server.close(() => resolve());
-    });
+    await handle.close();
     await handle.controller.shutdown();
     handle = undefined;
   }
@@ -91,7 +85,7 @@ describe("the worker's connection under a pairing secret", () => {
     );
     const port = await startServer(pairingDir);
     connect(
-      `ws://127.0.0.1:${String(port)}/ws/mesh`,
+      `http://127.0.0.1:${String(port)}`,
       openPairingSecret({ dir: pairingDir }).current(),
     );
 
@@ -100,26 +94,26 @@ describe("the worker's connection under a pairing secret", () => {
     expect(Array.isArray(graph.nodes)).toBe(true);
   });
 
-  it("opens no mesh socket to a bridge that does not hold the secret it was paired with", async () => {
+  it("opens no event stream to a bridge that does not hold the secret it was paired with", async () => {
     const pairingDir = path.join(
       scratchDirectory("agent-comms-worker-pairing-"),
       "state",
     );
     const port = await startServer(pairingDir);
 
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`, WRONG_SECRET);
+    connect(`http://127.0.0.1:${String(port)}`, WRONG_SECRET);
     await new Promise<void>((resolve) => {
       setTimeout(resolve, NO_CONNECTION_WAIT_MS);
     });
 
-    expect(handle?.wss.clients.size).toBe(0);
+    expect(handle?.openEventStreams()).toBe(0);
   });
 });
 
 describe("structured reads across the full tab -> worker -> server chain", () => {
   it("getRoomMessages reaches a real sent message through both legs", async () => {
     const port = await startServer();
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`);
+    connect(`http://127.0.0.1:${String(port)}`);
 
     const tab = connectTab();
     const created = await tab.createRoom({
@@ -140,7 +134,7 @@ describe("structured reads across the full tab -> worker -> server chain", () =>
 
   it("getMeshGraph reaches the real server's topology through both legs", async () => {
     const port = await startServer();
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`);
+    connect(`http://127.0.0.1:${String(port)}`);
 
     const tab = connectTab();
     const graph = await tab.getMeshGraph({});
@@ -150,7 +144,7 @@ describe("structured reads across the full tab -> worker -> server chain", () =>
 
   it("getDisplayNames reaches the real server's names through both legs, including its own agent's self-asserted name", async () => {
     const port = await startServer();
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`);
+    connect(`http://127.0.0.1:${String(port)}`);
 
     const tab = connectTab();
     const names = await tab.getDisplayNames({});
@@ -159,7 +153,7 @@ describe("structured reads across the full tab -> worker -> server chain", () =>
 
   it("getMeshTrace reaches the real server's trace result through both legs", async () => {
     const port = await startServer();
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`);
+    connect(`http://127.0.0.1:${String(port)}`);
 
     const tab = connectTab();
     const result = await tab.getMeshTrace({

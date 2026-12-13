@@ -6,6 +6,7 @@
  * Shared by the Node server and the browser frontend, so it imports nothing from either.
  */
 
+import { PROBE_PATH, isProbeIdentity } from "./event-stream.js";
 import { acquireTicket } from "./pairing-handshake.js";
 
 /** First port of the range a bridge's web server binds and the dashboard probes. */
@@ -19,7 +20,7 @@ export function bridgePairingPageUrl(port: number): string {
 /** How many consecutive ports, from the base, belong to the range. */
 export const BRIDGE_PORT_COUNT = 10;
 
-/** How long the probe waits for one port to accept the mesh socket before it counts as not a bridge: a listener that accepts and never answers must not stall the walk over the rest of the range. A bridge answers on loopback well inside this. */
+/** How long the probe waits for one port to answer before it counts as not a bridge: a listener that accepts and never answers must not stall the walk over the rest of the range. A bridge answers on loopback well inside this. */
 export const BRIDGE_PROBE_TIMEOUT_MS = 1000;
 
 /** The lowest port of the range an unprivileged process may bind. */
@@ -57,15 +58,20 @@ export function bridgePortRange(base: number = BRIDGE_PORT_BASE): number[] {
   return Array.from({ length: BRIDGE_PORT_COUNT }, (_, index) => base + index);
 }
 
-/** The address of a bridge's mesh socket on `port`. */
-export function bridgeMeshUrl(port: number): string {
-  return `ws://127.0.0.1:${String(port)}/ws/mesh`;
+/** The base HTTP address of a bridge's web server on `port`. */
+export function bridgeBaseUrl(port: number): string {
+  return `http://127.0.0.1:${String(port)}`;
+}
+
+/** The address of a bridge's probe route on `port`. */
+export function bridgeProbeUrl(port: number): string {
+  return `${bridgeBaseUrl(port)}${PROBE_PATH}`;
 }
 
 /**
- * Whether a bridge's mesh socket (the dashboard's own endpoint, `/ws/mesh`) accepts a connection on the port within the timeout. Another kind of server, a refused port and a listener that never answers all give false: a WebSocket handshake needs a bridge to complete, and unlike a plain fetch it is readable from a hosted page without CORS headers.
+ * Whether a bridge answers on `port` within the timeout. Another kind of server, a refused port and a listener that never answers all give false.
  * @param port - The loopback port to try.
- * @param options - `timeoutMs` is how long to wait for the handshake (default {@link BRIDGE_PROBE_TIMEOUT_MS}); `pairingSecret` is the secret this browser was paired with. With one, the listener must first prove it holds it (frontend/pairing-handshake.ts), and a listener that cannot, a bridge that was paired with another secret and a port nothing answers on are all not a bridge; the secret is never sent, and a listener that is not the bridge is sent one random nonce and nothing else. Without one the port is a bridge when its mesh socket accepts a connection.
+ * @param options - `timeoutMs` is how long to wait for the answer (default {@link BRIDGE_PROBE_TIMEOUT_MS}); `pairingSecret` is the secret this browser was paired with. With one, the listener must first prove it holds it (pairing-handshake.ts), and a listener that cannot, a bridge that was paired with another secret and a port nothing answers on are all not a bridge; the secret is never sent, and a listener that is not the bridge is sent one random nonce and nothing else. Without one the port is probed at `/api/probe`, which answers only with the bridge's CORS-admitted fixed identity.
  */
 export async function isBridgeAt(
   port: number,
@@ -79,34 +85,19 @@ export async function isBridgeAt(
   if (pairingSecret !== undefined) {
     return (await acquireTicket(port, pairingSecret, timeoutMs)) !== undefined;
   }
-  return new Promise((resolve) => {
-    const socket = new WebSocket(bridgeMeshUrl(port));
-    const settle = (isBridge: boolean): void => {
-      socket.close();
-      resolve(isBridge);
-    };
-    AbortSignal.timeout(timeoutMs).addEventListener(
-      "abort",
-      () => {
-        settle(false);
-      },
-      { once: true },
-    );
-    socket.addEventListener(
-      "open",
-      () => {
-        settle(true);
-      },
-      { once: true },
-    );
-    socket.addEventListener(
-      "error",
-      () => {
-        settle(false);
-      },
-      { once: true },
-    );
-  });
+  try {
+    const response = await fetch(bridgeProbeUrl(port), {
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return false;
+    }
+    return isProbeIdentity(await response.json());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -125,12 +116,12 @@ export async function findBridgePort(
 }
 
 /**
- * Looks for a bridge in the range and, when one answers, passes its mesh socket address to `onFound`; calls nothing when none does. Resolves once the walk is over.
- * @param onFound - Receives the mesh socket address of the first bridge found.
+ * Looks for a bridge in the range and, when one answers, passes its HTTP base address to `onFound`; calls nothing when none does. Resolves once the walk is over.
+ * @param onFound - Receives the base address of the first bridge found.
  * @param options - `base` is the first port of the range (default {@link BRIDGE_PORT_BASE}); `timeoutMs` is the wait for each port (default {@link BRIDGE_PROBE_TIMEOUT_MS}); `pairingSecret` is offered to every port tried.
  */
 export async function probeForBridge(
-  onFound: (meshUrl: string) => void,
+  onFound: (baseUrl: string) => void,
   options?: Readonly<{
     base?: number | undefined;
     timeoutMs?: number | undefined;
@@ -146,5 +137,5 @@ export async function probeForBridge(
       }),
     options?.base,
   );
-  if (port !== undefined) onFound(bridgeMeshUrl(port));
+  if (port !== undefined) onFound(bridgeBaseUrl(port));
 }

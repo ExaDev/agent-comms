@@ -310,6 +310,7 @@ function accessPolicy(value: unknown): Parameters<typeof authorise>[0] {
     strings(parts.localClientAddresses ?? []),
   );
   const acceptedTicket = optStr(parts, "acceptedTicket");
+  const acceptedSession = optStr(parts, "acceptedSession");
 
   return {
     token: optStr(parts, "token"),
@@ -320,6 +321,10 @@ function accessPolicy(value: unknown): Parameters<typeof authorise>[0] {
       acceptedTicket === undefined
         ? undefined
         : { consume: (presented) => presented === acceptedTicket },
+    sessions:
+      acceptedSession === undefined
+        ? undefined
+        : { check: (presented) => presented === acceptedSession },
   };
 }
 

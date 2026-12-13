@@ -1,14 +1,14 @@
 /**
- * The request timeout, through the real server with the timeout injected small: a request whose headers or body stop arriving is answered 408 and its connection closed, and a WebSocket that has been upgraded is not subject to it however long it stays open.
+ * The request timeout, through the real server with the timeout injected small: a request whose headers or body stop arriving is answered 408 and its connection closed, and an open SSE stream stays open longer than the timeout and keeps delivering live events.
  */
 
 import * as net from "node:net";
 import { afterEach, expect, it } from "vitest";
-import WS from "ws";
 import {
   freeLocalPort,
   unreachableHubUrl,
 } from "../../../../test/hub-helpers.js";
+import { EVENTS_PATH, openEventStream } from "../event-stream.js";
 import { createWebServer, type WebServerHandle } from "../server.js";
 
 const REQUEST_TIMEOUT_MS = 300;
@@ -21,13 +21,7 @@ const handles: WebServerHandle[] = [];
 
 afterEach(async () => {
   for (const handle of handles.splice(0)) {
-    handle.wss.close();
-    handle.server.closeAllConnections();
-    await new Promise<void>((resolve) => {
-      handle.server.close(() => {
-        resolve();
-      });
-    });
+    await handle.close();
     await handle.controller.shutdown();
   }
 });
@@ -92,20 +86,35 @@ it("answers 408 and closes when the body stops arriving", async () => {
   expect(result.received.startsWith("HTTP/1.1 408")).toBe(true);
 });
 
-it("does not close an upgraded WebSocket for being open longer than the timeout", async () => {
+it("does not close an open event stream for staying open longer than the request timeout", async () => {
   const port = await startServer();
-  const socket = new WS(`ws://${LOOPBACK}:${String(port)}/ws/mesh`);
-  socket.on("error", () => undefined);
-  await new Promise<void>((resolve) => {
-    socket.once("open", () => {
-      resolve();
-    });
+  const abort = new AbortController();
+  const opened = await openEventStream({
+    url: `http://${LOOPBACK}:${String(port)}${EVENTS_PATH}`,
+    signal: abort.signal,
   });
+  const iter = opened.events[Symbol.asyncIterator]();
+
+  const first = await iter.next();
+  expect(first.done).toBe(false);
+  expect(first.value?.event.kind).toBe("state_sync");
 
   await new Promise<void>((resolve) => {
     setTimeout(resolve, LONGER_THAN_TIMEOUT_MS);
   });
 
-  expect(socket.readyState).toBe(WS.OPEN);
-  socket.close();
+  // Publish an event after the request timeout has elapsed and confirm the same SSE stream still delivers it.
+  handles[0]?.publisher.publish({
+    kind: "state_patch",
+    patch: { type: "agent_offline", agentId: "after-timeout-check" },
+  });
+  const next = await iter.next();
+  expect(next.done).toBe(false);
+  expect(next.value?.event).toEqual({
+    kind: "state_patch",
+    patch: { type: "agent_offline", agentId: "after-timeout-check" },
+  });
+
+  abort.abort();
+  await iter.return?.(undefined);
 });

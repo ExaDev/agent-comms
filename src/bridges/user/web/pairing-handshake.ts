@@ -86,7 +86,7 @@ function newNonce(): string {
 }
 
 /**
- * Runs the exchange with whatever listens on `port` and resolves with the single-use ticket for one mesh socket, or undefined when the listener is not a bridge that holds `secret`, or does not answer in time. What the listener is sent before it has proved itself is one nonce.
+ * Runs the exchange with whatever listens on `port` and resolves with the single-use ticket for one event stream, or undefined when the listener is not a bridge that holds `secret`, or does not answer in time. What the listener is sent before it has proved itself is one nonce.
  */
 export async function acquireTicket(
   port: number,

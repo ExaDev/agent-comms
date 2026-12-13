@@ -1,7 +1,6 @@
 /**
  * The event pump never retries without waiting: counted in timer ticks of a faked clock, so the result does not depend on how fast the machine runs. A mock that fails at once bounds its own spin, so a pump that stops waiting fails an assertion on the attempt count instead of hanging the process.
  */
-import { withEventMeta } from "@orpc/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   PUMP_HANDLER_RECOVERY_EVENTS,
@@ -9,6 +8,7 @@ import {
   PUMP_RETRY_INITIAL_MS,
   PUMP_RETRY_MAX_MS,
   pumpEvents,
+  type StreamedEvent,
 } from "../event-pump.js";
 
 /** Attempts made by the time the second and third waits have run. */
@@ -24,6 +24,8 @@ const SPIN_LIMIT = 200;
 interface TestEvent {
   readonly n: number;
 }
+
+type StreamItem = StreamedEvent<TestEvent>;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -41,18 +43,22 @@ async function settle(): Promise<void> {
 }
 
 async function* stream(
-  events: readonly TestEvent[],
+  events: readonly StreamItem[],
   failAfter: boolean,
-): AsyncGenerator<TestEvent> {
-  for (const event of events) yield event;
+): AsyncGenerator<StreamItem> {
+  for (const entry of events) yield entry;
   if (failAfter) throw new Error("transport dropped");
+}
+
+function item(n: number, id?: string): StreamItem {
+  return id === undefined ? { event: { n } } : { event: { n }, id };
 }
 
 /** A subscription that always fails at once and ends the pump after SPIN_LIMIT attempts, so a pump that does not wait is stopped rather than left spinning. */
 function failingSubscription(
   controller: AbortController,
-): ReturnType<typeof vi.fn<() => Promise<AsyncIterable<TestEvent>>>> {
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> => {
+): ReturnType<typeof vi.fn<() => Promise<AsyncIterable<StreamItem>>>> {
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> => {
     if (subscribe.mock.calls.length >= SPIN_LIMIT) controller.abort();
     throw new Error("port closed");
   });
@@ -118,20 +124,14 @@ it("retries after a drop mid-stream, resumes from the last event id and starts t
   const subscribe = vi.fn(
     async (
       lastEventId: string | undefined,
-    ): Promise<AsyncIterable<TestEvent>> => {
+    ): Promise<AsyncIterable<StreamItem>> => {
       resumedFrom.push(lastEventId);
       attempt++;
       if (attempt === 1) throw new Error("not up yet");
       if (attempt === SECOND_ATTEMPT) {
-        return stream(
-          [
-            withEventMeta({ n: 1 }, { id: "a" }),
-            withEventMeta({ n: SECOND_ATTEMPT }, { id: "b" }),
-          ],
-          true,
-        );
+        return stream([item(1, "a"), item(SECOND_ATTEMPT, "b")], true);
       }
-      return stream([withEventMeta({ n: THIRD_ATTEMPT }, { id: "c" })], false);
+      return stream([item(THIRD_ATTEMPT, "c")], false);
     },
   );
 
@@ -165,20 +165,16 @@ it("resynchronises from a snapshot after the handler threw: reports it, forgets 
   const subscribe = vi.fn(
     async (
       lastEventId: string | undefined,
-    ): Promise<AsyncIterable<TestEvent>> => {
+    ): Promise<AsyncIterable<StreamItem>> => {
       resumedFrom.push(lastEventId);
       attempt++;
       if (attempt === 1) {
         return stream(
-          [
-            withEventMeta({ n: 1 }, { id: "a" }),
-            withEventMeta({ n: SECOND_ATTEMPT }, { id: "b" }),
-            withEventMeta({ n: THIRD_ATTEMPT }, { id: "c" }),
-          ],
+          [item(1, "a"), item(SECOND_ATTEMPT, "b"), item(THIRD_ATTEMPT, "c")],
           false,
         );
       }
-      return stream([withEventMeta({ n: SECOND_ATTEMPT }, { id: "x" })], false);
+      return stream([item(SECOND_ATTEMPT, "x")], false);
     },
   );
 
@@ -205,8 +201,8 @@ it("resynchronises from a snapshot after the handler threw: reports it, forgets 
 });
 
 it("backs off between resynchronisations when the handler keeps failing", async () => {
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> =>
-    stream([{ n: 1 }], false),
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> =>
+    stream([item(1)], false),
   );
   const controller = new AbortController();
 
@@ -232,9 +228,9 @@ it("backs off between resynchronisations when the handler keeps failing", async 
 
 it("keeps backing off when the handler applies each snapshot and fails on a recurring later event", async () => {
   const controller = new AbortController();
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> => {
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> => {
     if (subscribe.mock.calls.length >= SPIN_LIMIT) controller.abort();
-    return stream([{ n: 1 }, { n: SECOND_ATTEMPT }], false);
+    return stream([item(1), item(SECOND_ATTEMPT)], false);
   });
 
   const pumped = pumpEvents(
@@ -271,17 +267,17 @@ it("keeps backing off when the handler applies each snapshot and fails on a recu
 it("starts the handler's backoff over after a run of events applied without a failure", async () => {
   const controller = new AbortController();
   let subscription = 0;
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> => {
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> => {
     subscription++;
     if (subscription >= SPIN_LIMIT) controller.abort();
-    if (subscription === 1) return stream([{ n: 0 }], false);
+    if (subscription === 1) return stream([item(0)], false);
     // A run long enough to count as recovered, then an event the handler cannot apply.
     return stream(
       [
-        ...Array.from({ length: PUMP_HANDLER_RECOVERY_EVENTS }, (_, index) => ({
-          n: index + 1,
-        })),
-        { n: -1 },
+        ...Array.from({ length: PUMP_HANDLER_RECOVERY_EVENTS }, (_, index) =>
+          item(index + 1),
+        ),
+        item(-1),
       ],
       false,
     );
@@ -313,16 +309,10 @@ it("forgets the id before reporting a handler failure, so a callback that throws
   const subscribe = vi.fn(
     async (
       lastEventId: string | undefined,
-    ): Promise<AsyncIterable<TestEvent>> => {
+    ): Promise<AsyncIterable<StreamItem>> => {
       resumedFrom.push(lastEventId);
       if (resumedFrom.length >= SECOND_ATTEMPT) controller.abort();
-      return stream(
-        [
-          withEventMeta({ n: 1 }, { id: "a" }),
-          withEventMeta({ n: SECOND_ATTEMPT }, { id: "b" }),
-        ],
-        false,
-      );
+      return stream([item(1, "a"), item(SECOND_ATTEMPT, "b")], false);
     },
   );
 
@@ -348,11 +338,11 @@ it("does not record the id of an event the handler failed on", async () => {
   const subscribe = vi.fn(
     async (
       lastEventId: string | undefined,
-    ): Promise<AsyncIterable<TestEvent>> => {
+    ): Promise<AsyncIterable<StreamItem>> => {
       resumedFrom.push(lastEventId);
       attempt++;
       if (attempt === 1) {
-        return stream([withEventMeta({ n: 1 }, { id: "a" })], true);
+        return stream([item(1, "a")], true);
       }
       return stream([], false);
     },
@@ -374,8 +364,8 @@ it("does not record the id of an event the handler failed on", async () => {
 it("stops applying events once its owner aborts mid-stream", async () => {
   const controller = new AbortController();
   const applied: number[] = [];
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> =>
-    stream([{ n: 1 }, { n: SECOND_ATTEMPT }, { n: THIRD_ATTEMPT }], false),
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> =>
+    stream([item(1), item(SECOND_ATTEMPT), item(THIRD_ATTEMPT)], false),
   );
 
   await pumpEvents(
@@ -392,8 +382,8 @@ it("stops applying events once its owner aborts mid-stream", async () => {
 });
 
 it("returns when the server ends the stream normally", async () => {
-  const subscribe = vi.fn(async (): Promise<AsyncIterable<TestEvent>> =>
-    stream([{ n: 1 }], false),
+  const subscribe = vi.fn(async (): Promise<AsyncIterable<StreamItem>> =>
+    stream([item(1)], false),
   );
 
   await pumpEvents(subscribe, ignore, ignore, new AbortController().signal);

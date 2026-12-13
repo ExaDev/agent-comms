@@ -16,8 +16,40 @@ pub const LOOPBACK_HOST: &str = "127.0.0.1";
 pub const ACCESS_COOKIE_PREFIX: &str = "agent_comms_web_token_";
 /// Query parameter carrying the one-shot access token for cookie exchange.
 pub const ACCESS_QUERY_PARAM: &str = "token";
-/// Hosted GitHub Pages dashboard origin allowed to pair via ticketed `/ws/hello` and `/ws/mesh`.
+/// Hosted GitHub Pages dashboard origin: admitted from a client on this machine to the probe, the
+/// `/ws/hello` pairing exchange, the event stream (with a ticket) and the API routes (with a
+/// session issued by a ticketed stream).
 pub const HOSTED_DASHBOARD_ORIGIN: &str = "https://exadev.github.io";
+/// Path of the probe the hosted dashboard walks the bridge port range with.
+pub const PROBE_PATH: &str = "/api/probe";
+/// Path of the server-sent event stream.
+pub const EVENTS_PATH: &str = "/api/events";
+/// Path of the pairing exchange's WebSocket.
+pub const HELLO_PATH: &str = "/ws/hello";
+/// Request header carrying the single-use ticket that admits a hosted event stream.
+pub const TICKET_HEADER: &str = "x-agent-comms-ticket";
+/// Request and response header carrying the session a ticketed hosted event stream issues.
+pub const SESSION_HEADER: &str = "x-agent-comms-session";
+
+/// Whether `path` (without its query) is a route the hosted dashboard may read cross-origin: the
+/// probe, the event stream, the action route and the structured reads.
+#[must_use]
+pub fn is_hosted_api_path(path: &str) -> bool {
+    matches!(
+        path,
+        PROBE_PATH
+            | EVENTS_PATH
+            | "/api/action"
+            | "/api/agents"
+            | "/api/rooms"
+            | "/api/mesh/graph"
+            | "/api/mesh/trace"
+            | "/api/display-names"
+    ) || path
+        .strip_prefix("/api/rooms/")
+        .and_then(|rest| rest.strip_suffix("/messages"))
+        .is_some_and(|room| !room.is_empty() && !room.contains('/'))
+}
 
 /// Classification of resolved bind address with respect to wildcard & token policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -37,6 +69,9 @@ pub struct AuthoriseConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub accepted_ticket: Option<String>,
+    /// A live session the caller has matched to this request's session header.
+    #[serde(default)]
+    pub accepted_session: Option<String>,
     #[serde(default)]
     pub local_client_addresses: Vec<String>,
 }
@@ -342,15 +377,47 @@ fn extract_cookie_token<'a>(cookie_header: &'a str, cookie_name: &str) -> Option
     None
 }
 
-fn extract_ws_ticket(protocol_header: &str) -> Option<&str> {
-    const PREFIX: &str = "agent-comms-ticket.";
-    for proto in protocol_header.split(',') {
-        let trimmed = proto.trim();
-        if let Some(ticket) = trimmed.strip_prefix(PREFIX) {
-            return Some(ticket);
-        }
+/// The rules for a request carrying the hosted dashboard's Origin from a client on this machine.
+fn authorise_hosted(cfg: &AuthoriseConfig, req: &AuthoriseRequest) -> AuthoriseDecision {
+    let is_ws =
+        header(&req.headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+    if is_ws {
+        return if req.url == HELLO_PATH {
+            AuthoriseDecision::Allow
+        } else {
+            deny(403, "Forbidden")
+        };
     }
-    None
+    let path = req.url.split_once('?').map_or(req.url.as_str(), |(p, _)| p);
+    if !is_hosted_api_path(path) {
+        return deny(403, "Forbidden");
+    }
+    // A preflight carries no credentials and is answered with the CORS headers alone.
+    if req.method.eq_ignore_ascii_case("OPTIONS") {
+        return AuthoriseDecision::Allow;
+    }
+    // The probe answers a fixed identity with no mesh data, so it needs no paired secret.
+    if path == PROBE_PATH && req.url == PROBE_PATH && req.method.eq_ignore_ascii_case("GET") {
+        return AuthoriseDecision::Allow;
+    }
+    if path == EVENTS_PATH {
+        if req.method.eq_ignore_ascii_case("GET")
+            && let Some(expected) = cfg.accepted_ticket.as_deref()
+            && let Some(presented) = header(&req.headers, TICKET_HEADER)
+            && tokens_match(presented.trim(), expected)
+        {
+            return AuthoriseDecision::Allow;
+        }
+        return deny(403, "Forbidden");
+    }
+    if path != PROBE_PATH
+        && let Some(expected) = cfg.accepted_session.as_deref()
+        && let Some(presented) = header(&req.headers, SESSION_HEADER)
+        && tokens_match(presented.trim(), expected)
+    {
+        return AuthoriseDecision::Allow;
+    }
+    deny(403, "Forbidden")
 }
 
 fn split_query_token(url: &str) -> Option<(String, String)> {
@@ -418,23 +485,7 @@ pub fn authorise(cfg: &AuthoriseConfig, req: &AuthoriseRequest) -> AuthoriseDeci
             if !own_client {
                 return deny(403, "Forbidden");
             }
-            let is_ws = header(&req.headers, "upgrade")
-                .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
-            if !is_ws {
-                return deny(403, "Forbidden");
-            }
-            if req.url == "/ws/hello" {
-                return AuthoriseDecision::Allow;
-            }
-            if req.url == "/ws/mesh"
-                && let Some(expected_ticket) = cfg.accepted_ticket.as_deref()
-                && let Some(proto) = header(&req.headers, "sec-websocket-protocol")
-                && let Some(provided_ticket) = extract_ws_ticket(proto)
-                && tokens_match(provided_ticket, expected_ticket)
-            {
-                return AuthoriseDecision::Allow;
-            }
-            return deny(403, "Forbidden");
+            return authorise_hosted(cfg, req);
         }
 
         let Some((scheme, orig_host, orig_port)) = parse_origin_url(origin) else {

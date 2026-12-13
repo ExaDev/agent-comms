@@ -381,6 +381,7 @@ export function authorise(cfg, req) {{
       port: cfg.port,
       token: cfg.token,
       acceptedTicket: cfg.acceptedTicket,
+      acceptedSession: cfg.acceptedSession,
       localClientAddresses: cfg.localClientAddresses ?? [],
     }},
     {{
@@ -3076,6 +3077,7 @@ export declare function authorise(
     readonly port: number;
     readonly token?: string | undefined;
     readonly acceptedTicket?: string | undefined;
+    readonly acceptedSession?: string | undefined;
     readonly localClientAddresses?: ReadonlyArray<string> | undefined;
   },
   req: {
