@@ -4,9 +4,11 @@
 pub mod account;
 pub mod args;
 pub mod chat_controller;
+pub mod https_client;
 pub mod mesh;
 pub mod setup;
 pub mod std_host;
+pub mod version_check;
 pub mod web;
 
 use std::io::{IsTerminal as _, Write};

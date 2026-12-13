@@ -92,6 +92,7 @@ pub mod token_text;
 pub mod tool;
 pub mod tool_format;
 pub mod user_identity;
+pub mod version_check;
 pub mod version_report;
 pub mod web_access;
 pub mod web_events;

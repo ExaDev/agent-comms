@@ -32,11 +32,13 @@ hmac = { version = "0.13", default-features = false }
 http = { version = "1", default-features = false, features = ["std"] }
 http-body = { version = "1", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
-hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
 js-sys = { version = "0.3.107", default-features = false }
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
 rustix = { version = "1", default-features = false, features = ["std", "process", "termios"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
 scrypt = { version = "0.12", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # Default features are off in every dependency, so a crate takes only the features it names. float_roundtrip makes a decimal literal parse to the double JSON.parse gives it: without it serde_json can be one unit in the last place away, so the Rust side would disagree with the TypeScript side at numeric boundaries, and tests/conformance/main.rs fails when the feature is off. raw_value lets trilean_json_shape::Value serialize every finite float as ECMAScript writes it.
@@ -46,9 +48,11 @@ sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 socket2 = { version = "0.6", default-features = false }
 subtle = { version = "2.6", default-features = false }
 tokio = { version = "1", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 trilean-json-shape = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
 wasm-bindgen = { version = "0.2.130", default-features = false, features = ["std", "msrv"] }
 wasm-npm = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
+webpki-roots = { version = "1", default-features = false }
 wire-mesh-core = { path = "../../wire-mesh/rust/crates/wire-mesh-core", default-features = false }
 wire-mesh-wire = { path = "../../wire-mesh/rust/crates/wire-mesh-wire", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

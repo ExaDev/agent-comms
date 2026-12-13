@@ -39,6 +39,7 @@ use agent_comms_core::naming::{
     DisplayNameParts, ResolvedNamer, collect_name_parts, merge_self_names,
 };
 use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::pgp_keyserver::KEYSERVER_BASE_URL;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
 use agent_comms_core::room_lifecycle::{LeaveRoomPlan, mint_room_member_grant, plan_create_room};
 use agent_comms_core::room_router::{LegacyRouteAction, RoomRouterDecision, plan_incoming_request};
@@ -81,7 +82,9 @@ use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::CanonicalMap;
 
+use crate::https_client::{HttpsClient, fetch_pgp_public_key_by_fingerprint_from};
 use crate::std_host::StdHost;
+use crate::version_check::VersionDriftChecker;
 
 use super::DOMAIN;
 use super::cbor_json::{
@@ -167,6 +170,9 @@ pub struct NativeMeshConfig {
     pub relay_request_timeout_ms: u64,
     pub relay_admission_timeout_ms: u64,
     pub discovery: Option<Arc<DiscoveryManager>>,
+    pub https_client: Option<Arc<HttpsClient>>,
+    pub pgp_keyserver_base_url: Option<String>,
+    pub version_checker: Option<Arc<VersionDriftChecker>>,
 }
 
 impl NativeMeshConfig {
@@ -188,6 +194,9 @@ impl NativeMeshConfig {
             relay_request_timeout_ms: RELAY_REQUEST_TIMEOUT_MS,
             relay_admission_timeout_ms: RELAY_ADMISSION_TIMEOUT_MS,
             discovery: None,
+            https_client: None,
+            pgp_keyserver_base_url: None,
+            version_checker: None,
         }
     }
 }
@@ -1700,6 +1709,29 @@ impl NativeMeshNode {
         collect_name_parts(&petnames, &self_names)
     }
 
+    /// Fetches an armored OpenPGP public key by fingerprint from the configured VKS server
+    /// (defaults to `keys.openpgp.org`), using [`HttpsClient`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if HTTPS client initialisation, TLS verification, HTTP status, or transport fails.
+    pub async fn fetch_pgp_public_key_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<String, String> {
+        let client = match self.inner.config.https_client {
+            Some(ref c) => Arc::clone(c),
+            None => Arc::new(HttpsClient::new().map_err(|e| e.to_string())?),
+        };
+        let base_url = self
+            .inner
+            .config
+            .pgp_keyserver_base_url
+            .as_deref()
+            .unwrap_or(KEYSERVER_BASE_URL);
+        fetch_pgp_public_key_by_fingerprint_from(&client, base_url, fingerprint).await
+    }
+
     /// Dispatches one strongly-typed [`CommsAction`] through [`CommsTool`], bridging its `?Send`
     /// async traits cleanly from both `current_thread` and `multi_thread` Tokio runtimes.
     pub async fn execute_comms_action(
@@ -1724,13 +1756,22 @@ impl NativeMeshNode {
                     node: node.clone(),
                     handle: handle.clone(),
                 };
-                let host = NativeToolHost;
+                let host = NativeToolHost {
+                    node: node.clone(),
+                    handle: handle.clone(),
+                };
+                let version_checker = node.inner.config.version_checker.clone();
+                let get_newer_version_if_any =
+                    version_checker.map(|checker| -> Box<dyn Fn() -> Option<String> + '_> {
+                        Box::new(move || checker.get_newer_version_if_any())
+                    });
                 let tool = CommsTool::new(
                     &store,
                     &features,
                     &host,
                     CommsToolOptions {
                         naming: Some(&naming),
+                        get_newer_version_if_any,
                         ..CommsToolOptions::default()
                     },
                 );
@@ -4697,12 +4738,15 @@ impl MeshOnlyFeatures for NativeMeshFeaturesAdapter {
     }
 }
 
-struct NativeToolHost;
+struct NativeToolHost {
+    node: NativeMeshNode,
+    handle: tokio::runtime::Handle,
+}
 
 #[async_trait::async_trait(?Send)]
 impl ToolHost for NativeToolHost {
     fn own_package_version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_owned()
+        self.node.inner.config.agent_comms_version.clone()
     }
 
     fn wire_mesh_core_version(&self) -> String {
@@ -4715,8 +4759,17 @@ impl ToolHost for NativeToolHost {
 
     async fn fetch_pgp_public_key_by_fingerprint(
         &self,
-        _fingerprint: &str,
+        fingerprint: &str,
     ) -> Result<String, String> {
-        Err("PGP keyserver lookup is unavailable in the native runtime".to_owned())
+        let node = self.node.clone();
+        let fp = fingerprint.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.fetch_pgp_public_key_by_fingerprint(&fp).await
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => Err(err.to_string()),
+        }
     }
 }

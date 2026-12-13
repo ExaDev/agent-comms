@@ -20,14 +20,21 @@ http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 minicbor.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 wire-mesh-core = { workspace = true, features = ["session", "net", "tls", "websocket"] }
 wire-mesh-wire.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
 
 [lints]
 workspace = true

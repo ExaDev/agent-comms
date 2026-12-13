@@ -41,12 +41,19 @@ pub fn to_keyserver_path_segment(fingerprint: &str) -> String {
         .collect()
 }
 
-/// Builds the exact VKS lookup URL and normalised fingerprint segment.
+/// Builds the exact VKS lookup URL against an explicit `base_url` and normalised fingerprint segment.
+#[must_use]
+pub fn prepare_keyserver_request_with_base(base_url: &str, fingerprint: &str) -> KeyserverRequest {
+    let segment = to_keyserver_path_segment(fingerprint);
+    let trimmed = base_url.trim_end_matches('/');
+    let url = format!("{trimmed}/{segment}");
+    KeyserverRequest { segment, url }
+}
+
+/// Builds the exact VKS lookup URL against [`KEYSERVER_BASE_URL`] and normalised fingerprint segment.
 #[must_use]
 pub fn prepare_keyserver_request(fingerprint: &str) -> KeyserverRequest {
-    let segment = to_keyserver_path_segment(fingerprint);
-    let url = format!("{KEYSERVER_BASE_URL}/{segment}");
-    KeyserverRequest { segment, url }
+    prepare_keyserver_request_with_base(KEYSERVER_BASE_URL, fingerprint)
 }
 
 /// Validates a VKS HTTP response status, formatting the standard failure error on non-2xx.
@@ -109,6 +116,25 @@ mod tests {
         assert_eq!(
             req.url,
             "https://keys.openpgp.org/vks/v1/by-fingerprint/AABBCCDDEEFF0011"
+        );
+
+        let with_slash =
+            prepare_keyserver_request_with_base("https://127.0.0.1:8443/vks/", "aa:bb ");
+        assert_eq!(
+            with_slash,
+            KeyserverRequest {
+                segment: "AABB".to_owned(),
+                url: "https://127.0.0.1:8443/vks/AABB".to_owned(),
+            }
+        );
+        let without_slash =
+            prepare_keyserver_request_with_base("https://127.0.0.1:8443/vks", "cc dd");
+        assert_eq!(
+            without_slash,
+            KeyserverRequest {
+                segment: "CCDD".to_owned(),
+                url: "https://127.0.0.1:8443/vks/CCDD".to_owned(),
+            }
         );
 
         let fetcher = FakeFetcher {

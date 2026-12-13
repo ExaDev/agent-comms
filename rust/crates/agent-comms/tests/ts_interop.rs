@@ -5,27 +5,36 @@
 //! in `std::env::temp_dir()` when Node/tsx dependencies are present; skips cleanly
 //! in pure-Rust checkouts without `node_modules`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::UdpSocket as StdUdpSocket;
+use std::net::{Ipv4Addr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_comms::https_client::{
+    HttpsClient, HttpsClientError, HttpsRequestOptions, fetch_pgp_public_key_by_fingerprint_from,
+};
 use agent_comms::mesh::{
     AdvertiseOptions, AdvertisePolicy, BROADCAST_ADDRESS, DiscoveryBackend, MdnsDiscoveryBackend,
     MdnsDiscoveryBackendOptions, NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, WebBeacon,
     WebBeaconOptions, frame_scope,
 };
 use agent_comms::std_host::StdHost;
+use agent_comms::version_check::{
+    VersionDriftChecker, VersionDriftCheckerOptions, fetch_latest_published_version,
+};
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::generate_identity;
 use agent_comms_core::mesh_node::{ListenerPolicy, MeshNodeOptions};
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_router::FRAME_VERB;
 use agent_comms_types::{RoomType, Visibility};
+use common::GeneratedCa;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -37,6 +46,7 @@ static NEXT_SCRIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const TS_HELPER_SOURCE: &str = r#"
 import * as fs from "node:fs";
+import * as https from "node:https";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -67,10 +77,12 @@ const stores = new Map<string, StoreEntry>();
 const hubs = new Map<string, Awaited<ReturnType<typeof realHubOverWs>>>();
 const webBeacons = new Map<string, ReturnType<typeof startWebBeacon>>();
 const mdnsBackends = new Map<string, InstanceType<typeof MdnsDiscoveryBackend>>();
+const httpsServers = new Map<string, https.Server>();
 let nextHandle = 1;
 let nextHubHandle = 1;
 let nextWebBeaconHandle = 1;
 let nextMdnsHandle = 1;
+let nextHttpsHandle = 1;
 
 function getEntry(handle: string): StoreEntry {
   const entry = stores.get(handle);
@@ -589,6 +601,67 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
         sawAwayRoomReplay,
       };
     }
+    case "https_test_server_start": {
+      const keyPem = String(params.keyPem);
+      const certPem = String(params.certPem);
+      const latestVersion = String(params.latestVersion);
+      const vksKeys = (params.vksKeys ?? {}) as Record<string, string>;
+      const id = `https-${nextHttpsHandle++}`;
+      const server = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+        const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+        const addr = server.address();
+        const srvPort = typeof addr === "object" && addr ? addr.port : 0;
+        if (reqPath === "/agent-comms/latest") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ name: "agent-comms", version: latestVersion }));
+          return;
+        }
+        if (reqPath === "/redirect") {
+          res.writeHead(302, { Location: "/agent-comms/latest" });
+          res.end();
+          return;
+        }
+        if (reqPath === "/downgrade") {
+          res.writeHead(302, { Location: `http://127.0.0.1:${srvPort}/agent-comms/latest` });
+          res.end();
+          return;
+        }
+        if (reqPath.startsWith("/vks/v1/by-fingerprint/")) {
+          const fp = reqPath.slice("/vks/v1/by-fingerprint/".length);
+          const armored = vksKeys[fp];
+          if (armored !== undefined) {
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end(armored);
+          } else {
+            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("not found");
+          }
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("not found");
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        throw new Error("https server missing bound TCP port");
+      }
+      httpsServers.set(id, server);
+      return { id, port: addr.port };
+    }
+    case "https_test_server_stop": {
+      const id = String(params.id);
+      const srv = httpsServers.get(id);
+      if (srv) {
+        httpsServers.delete(id);
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+      return { ok: true };
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -596,6 +669,11 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       return { ok: true };
     }
     case "shutdown_all": {
+      for (const [, srv] of [...httpsServers.entries()]) {
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+      httpsServers.clear();
       for (const [, wb] of [...webBeacons.entries()]) {
         wb.stop();
       }
@@ -642,6 +720,10 @@ rl.on("line", (line) => {
 
 rl.on("close", () => {
   void (async () => {
+    for (const [, srv] of [...httpsServers.entries()]) {
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
     for (const [, wb] of [...webBeacons.entries()]) {
       wb.stop();
     }
@@ -2558,4 +2640,125 @@ async fn rust_web_api_and_sse_interops_with_ts_event_stream_and_actions() {
 
     let _ = driver.call("shutdown_all", json!({})).await;
     handle.close().await;
+}
+
+#[tokio::test]
+async fn rust_https_client_interops_with_ts_https_server_for_version_check_and_keyserver() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping ts_interop HTTPS test: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let ca = GeneratedCa::generate("agent-comms-node-interop-ca");
+    let leaf = ca.sign_leaf(
+        "agent-comms-node-interop-leaf",
+        &["localhost"],
+        &[Ipv4Addr::LOCALHOST],
+    );
+    let armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEtsInterop\n-----END PGP PUBLIC KEY BLOCK-----\n";
+
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let started = driver
+        .call(
+            "https_test_server_start",
+            json!({
+                "keyPem": leaf.key_pem(),
+                "certPem": leaf.cert_pem(),
+                "latestVersion": "12.3.4",
+                "vksKeys": {
+                    "DEADBEEF": armored,
+                },
+            }),
+        )
+        .await
+        .expect("start node:https server");
+
+    let srv_id = started["id"].as_str().expect("server id").to_owned();
+    let srv_port = u16::try_from(started["port"].as_u64().expect("server port")).expect("u16 port");
+
+    // 1. Default Mozilla WebPKI roots reject the private test CA presented by Node node:https.
+    let default_client = HttpsClient::new().expect("default client");
+    let untrusted_err = default_client
+        .get(
+            &format!("https://127.0.0.1:{srv_port}/agent-comms/latest"),
+            &HttpsRequestOptions::default(),
+        )
+        .await
+        .expect_err("default webpki roots must reject local CA");
+    assert!(
+        matches!(untrusted_err, HttpsClientError::Tls(_)),
+        "expected Tls error, got {untrusted_err:?}"
+    );
+
+    let trusted = Arc::new(HttpsClient::with_root_certs(ca.root_store()).expect("trusted client"));
+
+    // 2. Relative HTTPS redirect against live Node server resolves cleanly.
+    let redirected = trusted
+        .get(
+            &format!("https://127.0.0.1:{srv_port}/redirect"),
+            &HttpsRequestOptions::default(),
+        )
+        .await
+        .expect("HTTPS redirect against Node succeeds");
+    assert_eq!(redirected.status, 200);
+    let redirected_json: Value = serde_json::from_slice(&redirected.body).expect("parse Node JSON");
+    assert_eq!(redirected_json["version"], json!("12.3.4"));
+
+    // 3. Downgrade redirect to http:// is rejected cleanly.
+    let downgrade_err = trusted
+        .get(
+            &format!("https://127.0.0.1:{srv_port}/downgrade"),
+            &HttpsRequestOptions::default(),
+        )
+        .await
+        .expect_err("downgrade redirect must be refused");
+    assert!(
+        matches!(downgrade_err, HttpsClientError::InsecureRedirect(_)),
+        "expected InsecureRedirect, got {downgrade_err:?}"
+    );
+
+    // 4. Version check helper reads live Node npm-shaped endpoint.
+    let latest_url = format!("https://127.0.0.1:{srv_port}/agent-comms/latest");
+    assert_eq!(
+        fetch_latest_published_version(&trusted, Some(&latest_url), None).await,
+        Some("12.3.4".to_owned())
+    );
+
+    // 5. VersionDriftChecker observes live Node endpoint on start().
+    let checker = VersionDriftChecker::new(VersionDriftCheckerOptions {
+        current_version: "10.0.0".to_owned(),
+        interval_ms: 60_000,
+        fetcher: None,
+        https_client: Some(Arc::clone(&trusted)),
+        registry_url: Some(latest_url),
+    })
+    .expect("VersionDriftChecker");
+    checker.start();
+    wait_until(
+        || {
+            let v = checker.get_newer_version_if_any();
+            async move { v.as_deref() == Some("12.3.4") }
+        },
+        "VersionDriftChecker observes 12.3.4 from Node node:https",
+    )
+    .await;
+    checker.stop();
+
+    // 6. VKS keyserver lookup against live Node server handles found & 404 cases.
+    let vks_base = format!("https://127.0.0.1:{srv_port}/vks/v1/by-fingerprint");
+    let fetched = fetch_pgp_public_key_by_fingerprint_from(&trusted, &vks_base, "de:ad be ef")
+        .await
+        .expect("VKS lookup against Node succeeds");
+    assert_eq!(fetched, armored);
+
+    let missing_err = fetch_pgp_public_key_by_fingerprint_from(&trusted, &vks_base, "ca:fe ba be")
+        .await
+        .expect_err("missing VKS fingerprint returns formatted 404");
+    assert!(missing_err.contains("CAFEBABE"), "{missing_err}");
+    assert!(missing_err.contains("HTTP 404"), "{missing_err}");
+
+    let _ = driver
+        .call("https_test_server_stop", json!({ "id": srv_id }))
+        .await;
+    let _ = driver.call("shutdown_all", json!({})).await;
 }

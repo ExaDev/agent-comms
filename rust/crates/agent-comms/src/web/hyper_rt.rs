@@ -191,3 +191,58 @@ impl Timer for TokioTimer {
         ))))
     }
 }
+
+/// Safe adapter turning any `tokio::io::{AsyncRead, AsyncWrite}` stream (such as
+/// `tokio_rustls::client::TlsStream<TcpStream>`) into a `hyper::rt::{Read, Write}` stream
+/// without `unsafe`.
+#[derive(Debug)]
+pub struct TokioHyperIo<T> {
+    inner: T,
+}
+
+impl<T> TokioHyperIo<T> {
+    /// Wraps an async Tokio stream for use with `hyper::client`.
+    #[must_use]
+    pub const fn new(inner: T) -> Self {
+        Self { inner }
+    }
+}
+
+impl<T: AsyncRead + Unpin> Read for TokioHyperIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut scratch = [0u8; 8192];
+        let max = buf.remaining().min(scratch.len());
+        if max == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut rbuf = TokioReadBuf::new(&mut scratch[..max]);
+        ready!(Pin::new(&mut self.inner).poll_read(cx, &mut rbuf))?;
+        let filled = rbuf.filled();
+        if !filled.is_empty() {
+            buf.put_slice(filled);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> Write for TokioHyperIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
