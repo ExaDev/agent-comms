@@ -1,8 +1,11 @@
 //! Native peer mesh runtime wrapping `agent_comms_core::mesh_node::MeshNode`
 //! with Tokio timers, `wire-mesh-core` mutual-TLS sessions, listener registry,
-//! quarantine gating, coordinator election, WebSocket hub links, and coordinator relay serving.
+//! quarantine gating, coordinator election, WebSocket hub links, coordinator relay serving,
+//! UDP first contact, LAN discovery, and web UI beacons.
 
 pub mod cbor_json;
+pub mod discovery;
+pub mod first_contact;
 pub mod hub_link;
 pub mod hub_session;
 pub mod listener_registry;
@@ -11,6 +14,8 @@ pub mod relay_role;
 pub mod relay_server;
 pub mod relay_uplink;
 pub mod runtime;
+pub mod udp_shared;
+pub mod web_beacon;
 pub mod ws_dial;
 
 use wire_mesh_wire::tokens::CapabilityScope;
@@ -31,6 +36,15 @@ pub fn frame_scope() -> CapabilityScope {
     }
 }
 
+pub use discovery::{
+    AdvertiseOptions, AdvertisePolicy, DiscoveredMesh, DiscoveryBackend, DiscoveryManager,
+    MdnsDiscoveryBackend, MdnsDiscoveryBackendOptions, TailscaleDiscoveryBackend,
+    TailscaleDiscoveryOptions, create_default_discovery, parse_mdns_beacon,
+};
+pub use first_contact::{
+    BROADCAST_ADDRESS, DiscoveredPeer, FIRST_CONTACT_GROUP, FIRST_CONTACT_INTERVAL_MS,
+    FIRST_CONTACT_PORT, FirstContact, FirstContactOptions, ReceivedWebBeacon, beacon_name_for_peer,
+};
 pub use hub_link::{
     HUB_LINK_POLL_INTERVAL_MS, HUB_RECONNECT_INITIAL_DELAY_MS, HUB_RECONNECT_MAX_DELAY_MS,
 };
@@ -42,5 +56,9 @@ pub use relay_server::{
 pub use runtime::{
     NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, NativeRoomVerbHandler,
     RoomRequestOrigin, SessionRequestContext,
+};
+pub use web_beacon::{
+    WEB_BEACON_TYPE, WebBeacon, WebBeaconOptions, WebBeaconPayload, encode_web_beacon_payload,
+    parse_web_beacon_payload,
 };
 pub use ws_dial::WS_CONNECT_TIMEOUT_MS;

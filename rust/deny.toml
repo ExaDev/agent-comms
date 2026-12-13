@@ -129,7 +129,7 @@ allow = [
     { crate = "shlex", reason = "Shell word escaping helper used by cc build script." },
     { crate = "signature", reason = "Signing and verifying traits used by ecdsa and ed25519." },
     { crate = "slab", reason = "Pre-allocated slab storage used by futures-util." },
-    { crate = "socket2", reason = "OS socket configuration helper used by tokio." },
+    { crate = "socket2", reason = "Shared-port UDP SO_REUSEADDR/SO_REUSEPORT socket configuration for agent-comms first contact and discovery, and OS socket helper used by tokio." },
     { crate = "spki", reason = "SubjectPublicKeyInfo DER codec used by ecdsa and p256." },
     { crate = "subtle", reason = "Constant-time comparison helper in agent-comms-core (writer-log tags and token matching) and RustCrypto crates." },
     { crate = "syn", reason = "Rust syntax parser used by derive and wasm-bindgen proc-macros." },

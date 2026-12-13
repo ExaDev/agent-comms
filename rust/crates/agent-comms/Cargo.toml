@@ -16,6 +16,7 @@ futures-core.workspace = true
 getrandom.workspace = true
 minicbor.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 wire-mesh-core = { workspace = true, features = ["session", "net", "tls", "websocket"] }
 wire-mesh-wire.workspace = true

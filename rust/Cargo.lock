@@ -51,6 +51,7 @@ dependencies = [
  "minicbor",
  "rustix",
  "serde_json",
+ "socket2",
  "tokio",
  "wire-mesh-core",
  "wire-mesh-wire",

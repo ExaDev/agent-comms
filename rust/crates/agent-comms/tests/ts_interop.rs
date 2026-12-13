@@ -7,13 +7,18 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::UdpSocket as StdUdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_comms::mesh::{NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, frame_scope};
+use agent_comms::mesh::{
+    AdvertiseOptions, AdvertisePolicy, BROADCAST_ADDRESS, DiscoveryBackend, MdnsDiscoveryBackend,
+    MdnsDiscoveryBackendOptions, NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, WebBeacon,
+    WebBeaconOptions, frame_scope,
+};
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::generate_identity;
@@ -48,6 +53,8 @@ const moduleUrl = (rel: string): string =>
 await import(moduleUrl("generated/init.node.js"));
 const { MeshStore } = await import(moduleUrl("src/core/mesh-store.ts"));
 const { FRAME_VERB, FRAME_SCOPE } = await import(moduleUrl("src/core/wire-mesh-transport.ts"));
+const { MdnsDiscoveryBackend } = await import(moduleUrl("src/core/discovery-mdns.ts"));
+const { startWebBeacon } = await import(moduleUrl("src/bridges/user/web/web-beacon.ts"));
 const { wireTestTransportWithHub } = await import(moduleUrl("src/test/test-transport.ts"));
 const { realHubOverWs } = await import(moduleUrl("src/test/hub-helpers.ts"));
 
@@ -58,8 +65,12 @@ interface StoreEntry {
 
 const stores = new Map<string, StoreEntry>();
 const hubs = new Map<string, Awaited<ReturnType<typeof realHubOverWs>>>();
+const webBeacons = new Map<string, ReturnType<typeof startWebBeacon>>();
+const mdnsBackends = new Map<string, InstanceType<typeof MdnsDiscoveryBackend>>();
 let nextHandle = 1;
 let nextHubHandle = 1;
+let nextWebBeaconHandle = 1;
+let nextMdnsHandle = 1;
 
 function getEntry(handle: string): StoreEntry {
   const entry = stores.get(handle);
@@ -87,6 +98,7 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
         coordinatorPort: params.coordinatorPort,
         coordinatorClaimWaitMs: 150,
         ...(params.hubUrl ? { hubUrl: params.hubUrl } : {}),
+        ...(params.firstContactPort !== undefined ? { firstContactPort: params.firstContactPort } : {}),
       });
       const { transport } = await wireTestTransportWithHub(store, {
         pendingConnectionTimeoutMs: 1_000,
@@ -249,6 +261,57 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
         FRAME_SCOPE,
       );
     }
+    case "list_lan_web_uis": {
+      return getStore(params.handle).lanWebUis.list();
+    }
+    case "start_web_beacon": {
+      const handle = `wb${nextWebBeaconHandle++}`;
+      const wb = startWebBeacon({
+        peerId: params.peerId,
+        webPort: params.webPort,
+        port: params.port,
+        ...(params.address ? { address: params.address } : {}),
+      });
+      webBeacons.set(handle, wb);
+      return { handle };
+    }
+    case "stop_web_beacon": {
+      const wb = webBeacons.get(params.handle);
+      if (wb) {
+        webBeacons.delete(params.handle);
+        wb.stop();
+      }
+      return { ok: true };
+    }
+    case "mdns_create": {
+      const handle = `m${nextMdnsHandle++}`;
+      const backend = new MdnsDiscoveryBackend({ port: params.port });
+      mdnsBackends.set(handle, backend);
+      return { handle };
+    }
+    case "mdns_advertise": {
+      const backend = mdnsBackends.get(params.handle);
+      if (!backend) throw new Error(`unknown mdns handle ${params.handle}`);
+      const id = await backend.startAdvertising({
+        name: params.name,
+        port: params.port,
+        ...(params.policy ? { policy: params.policy } : {}),
+      });
+      return { id };
+    }
+    case "mdns_discover": {
+      const backend = mdnsBackends.get(params.handle);
+      if (!backend) throw new Error(`unknown mdns handle ${params.handle}`);
+      return await backend.discover(params.timeout);
+    }
+    case "mdns_stop": {
+      const backend = mdnsBackends.get(params.handle);
+      if (backend) {
+        mdnsBackends.delete(params.handle);
+        await backend.stop();
+      }
+      return { ok: true };
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -256,6 +319,14 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       return { ok: true };
     }
     case "shutdown_all": {
+      for (const [, wb] of [...webBeacons.entries()]) {
+        wb.stop();
+      }
+      webBeacons.clear();
+      for (const [, backend] of [...mdnsBackends.entries()]) {
+        await backend.stop().catch(() => undefined);
+      }
+      mdnsBackends.clear();
       for (const [, entry] of [...stores.entries()]) {
         await entry.store.shutdown().catch(() => undefined);
       }
@@ -294,6 +365,12 @@ rl.on("line", (line) => {
 
 rl.on("close", () => {
   void (async () => {
+    for (const [, wb] of [...webBeacons.entries()]) {
+      wb.stop();
+    }
+    for (const [, backend] of [...mdnsBackends.entries()]) {
+      await backend.stop().catch(() => undefined);
+    }
     for (const [, entry] of stores.entries()) {
       await entry.store.shutdown().catch(() => undefined);
     }
@@ -1699,5 +1776,252 @@ async fn ts_coordinator_relay_fronts_rust_store_to_ts_public_hub() {
     );
 
     r_joiner.shutdown().await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+fn free_udp_port() -> u16 {
+    let sock = StdUdpSocket::bind("0.0.0.0:0").expect("bind udp");
+    sock.local_addr().expect("udp addr").port()
+}
+
+#[tokio::test]
+async fn rust_and_ts_first_contact_mesh_formation_and_web_beacons() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping Wave 9 FirstContact ts_interop: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let fc_port = free_udp_port();
+    let rust_coord_port = free_port().await;
+    let ts_coord_port = free_port().await;
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let host = StdHost::new();
+    let rust_identity = generate_identity(&host).expect("generate_identity");
+    let rust_id = hex_encode_lower(&rust_identity.device_id);
+    let mut cfg = NativeMeshConfig::new(rust_identity);
+    cfg.enable_gossip_interval = false;
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port: rust_coord_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        first_contact_port: Some(fc_port),
+        ..MeshNodeOptions::default()
+    };
+    let err_log = Arc::clone(&errors);
+    let callbacks = NativeMeshCallbacks {
+        on_error: Some(Arc::new(move |msg| {
+            err_log.lock().unwrap().push(msg.to_owned());
+        })),
+        ..NativeMeshCallbacks::default()
+    };
+    let rust_node = NativeMeshNode::new(cfg, callbacks).expect("NativeMeshNode::new");
+    rust_node.init().await.expect("rust init");
+    rust_node
+        .register_agent(&RegisterAgentInput {
+            name: "rust-fc".to_owned(),
+            harness: "rust".to_owned(),
+            cwd: "/tmp/rust-fc".to_owned(),
+            pid: 9101.0,
+            visibility: Visibility::Visible,
+            tags: vec![],
+        })
+        .await
+        .expect("reg rust-fc");
+
+    let driver = Arc::new(TsDriver::spawn(&repo_root, &tsx_bin));
+    let created = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": ts_coord_port,
+                "firstContactPort": fc_port,
+            }),
+        )
+        .await
+        .expect("create ts store");
+    let ts_handle = created["handle"].as_str().expect("handle").to_owned();
+    let ts_id = created["peerId"].as_str().expect("peerId").to_owned();
+    driver
+        .call("init", json!({ "handle": ts_handle }))
+        .await
+        .expect("ts init");
+    driver
+        .call(
+            "register_agent",
+            json!({ "handle": ts_handle, "name": "ts-fc" }),
+        )
+        .await
+        .expect("reg ts-fc");
+
+    // Distinct coordinator ports mean ONLY UDP first contact connects Rust <-> TS.
+    wait_until(
+        || async {
+            rust_node
+                .list_agents(&rust_id)
+                .iter()
+                .any(|a| a.id == ts_id)
+        },
+        "Rust learns TS agent over FirstContact-formed direct TLS mesh",
+    )
+    .await;
+    wait_ts_sees_agent(
+        &driver,
+        &ts_handle,
+        &rust_id,
+        "TS learns Rust agent over FirstContact-formed direct TLS mesh",
+    )
+    .await;
+
+    // Cross-language WebBeacon exchange on broadcast 255.255.255.255:fc_port.
+    let mut rust_wb = WebBeacon::start(WebBeaconOptions {
+        peer_id: rust_id.clone(),
+        web_port: 49201,
+        port: fc_port,
+        address: BROADCAST_ADDRESS,
+        interval_ms: 80,
+        on_error: None,
+    });
+    let ts_wb_created = driver
+        .call(
+            "start_web_beacon",
+            json!({
+                "peerId": ts_id,
+                "webPort": 49202,
+                "port": fc_port,
+            }),
+        )
+        .await
+        .expect("start ts web beacon");
+    let ts_wb_handle = ts_wb_created["handle"].as_str().unwrap().to_owned();
+
+    wait_until(
+        || async {
+            rust_node
+                .list_lan_web_uis()
+                .iter()
+                .any(|e| e.peer_id == ts_id && e.web_port == 49202.0)
+        },
+        "Rust records TS WebBeacon in list_lan_web_uis",
+    )
+    .await;
+    wait_until(
+        || async {
+            let Ok(res) = driver
+                .call("list_lan_web_uis", json!({ "handle": ts_handle }))
+                .await
+            else {
+                return false;
+            };
+            res.as_array().is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry["peerId"].as_str() == Some(rust_id.as_str())
+                        && entry["webPort"].as_f64() == Some(49201.0)
+                })
+            })
+        },
+        "TS records Rust WebBeacon in lanWebUis",
+    )
+    .await;
+
+    let _ = driver
+        .call("stop_web_beacon", json!({ "handle": ts_wb_handle }))
+        .await;
+    rust_wb.stop().await;
+    rust_node.shutdown().await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+#[tokio::test]
+async fn rust_and_ts_mdns_beacon_discovery_interop() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping Wave 9 mDNS ts_interop: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let mdns_port = free_udp_port();
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let ts_created = driver
+        .call("mdns_create", json!({ "port": mdns_port }))
+        .await
+        .expect("ts mdns_create");
+    let ts_mdns = ts_created["handle"].as_str().unwrap().to_owned();
+
+    // 1. Rust advertises -> TS discovers.
+    let rust_mdns = Arc::new(MdnsDiscoveryBackend::new(MdnsDiscoveryBackendOptions {
+        port: mdns_port,
+        beacon_interval_ms: 60,
+        default_discover_timeout_ms: 1_000,
+        broadcast_address: BROADCAST_ADDRESS,
+    }));
+    let rust_adv = Arc::clone(&rust_mdns);
+    let adv_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        rust_adv
+            .start_advertising(&AdvertiseOptions {
+                name: "rust-mdns-mesh".to_owned(),
+                port: 24567,
+                adapter: None,
+                policy: Some(AdvertisePolicy::NameOnly),
+            })
+            .await
+            .expect("rust mdns advertise")
+    });
+    let ts_found = driver
+        .call(
+            "mdns_discover",
+            json!({ "handle": ts_mdns, "timeout": 800 }),
+        )
+        .await
+        .expect("ts mdns_discover");
+    let _ = adv_task.await.expect("join adv");
+    let arr = ts_found.as_array().expect("ts discover array");
+    assert!(
+        arr.iter().any(|m| {
+            m["name"].as_str() == Some("rust-mdns-mesh")
+                && m["port"].as_u64() == Some(24567)
+                && m["policies"]
+                    .as_array()
+                    .is_some_and(|p| p.len() == 1 && p[0].as_str() == Some("name-only"))
+        }),
+        "TS mDNS discover did not find Rust beacon: {ts_found}"
+    );
+    rust_mdns.stop().await.expect("rust mdns stop");
+
+    // 2. TS advertises -> Rust discovers.
+    let rust_rx = Arc::clone(&rust_mdns);
+    let disc_task = tokio::spawn(async move {
+        rust_rx
+            .discover(Some(1_000))
+            .await
+            .expect("rust mdns discover")
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    driver
+        .call(
+            "mdns_advertise",
+            json!({
+                "handle": ts_mdns,
+                "name": "ts-mdns-mesh",
+                "port": 24568,
+                "policy": "full",
+            }),
+        )
+        .await
+        .expect("ts mdns_advertise");
+
+    let rust_found = disc_task.await.expect("join rust discover");
+    assert!(
+        rust_found.iter().any(|m| {
+            m.name == "ts-mdns-mesh"
+                && m.port == 24568
+                && m.policies == Some(vec!["full".to_owned()])
+        }),
+        "Rust mDNS discover did not find TS beacon: {rust_found:?}"
+    );
+
+    let _ = driver.call("mdns_stop", json!({ "handle": ts_mdns })).await;
+    rust_mdns.stop().await.expect("rust mdns final stop");
+    assert_eq!(rust_mdns.open_socket_count(), 0);
     let _ = driver.call("shutdown_all", json!({})).await;
 }

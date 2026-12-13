@@ -16,6 +16,7 @@ use agent_comms_core::host::Host;
 use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
+use agent_comms_core::lan_web_uis::LanWebUiEntry;
 use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
 use agent_comms_core::mesh_node::{
     ListenerPolicy, MeshEffect, MeshNode, MeshNodeOptions, QuarantineDecision, TransportEvent,
@@ -30,7 +31,8 @@ use agent_comms_core::send_outcome::{SendOutcome, classify_manage_outcome};
 use agent_comms_core::wire_mesh_bridge::token_data_from_cose_sign1;
 use agent_comms_types::{
     AgentIdentity, AgentStatus, CODE_MINT_FAILED, CommsError, DeliveryEvent, DmMessage,
-    MeshMessage, MeshStatePatch, PeerInfo, Room, RoomMessage, RoomType, StreamingBehavior,
+    MeshMessage, MeshStatePatch, MeshVisibility, PeerInfo, Room, RoomMessage, RoomType,
+    StreamingBehavior, format_iso_timestamp_ms,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
@@ -62,6 +64,11 @@ use super::DOMAIN;
 use super::cbor_json::{
     build_frame_command, format_host_port, is_loopback_address, json_map_to_extension_pairs,
     manage_command_to_json, peer_advert_to_gossip_entry,
+};
+use super::discovery::{DiscoveryManager, create_default_discovery};
+use super::first_contact::{
+    DiscoveredPeer, FIRST_CONTACT_INTERVAL_MS, FirstContact, FirstContactOptions,
+    beacon_name_for_peer,
 };
 use super::frame_scope;
 use super::hub_link::{
@@ -136,6 +143,7 @@ pub struct NativeMeshConfig {
     pub hub_link_poll_interval_ms: u64,
     pub relay_request_timeout_ms: u64,
     pub relay_admission_timeout_ms: u64,
+    pub discovery: Option<Arc<DiscoveryManager>>,
 }
 
 impl NativeMeshConfig {
@@ -156,6 +164,7 @@ impl NativeMeshConfig {
             hub_link_poll_interval_ms: HUB_LINK_POLL_INTERVAL_MS,
             relay_request_timeout_ms: RELAY_REQUEST_TIMEOUT_MS,
             relay_admission_timeout_ms: RELAY_ADMISSION_TIMEOUT_MS,
+            discovery: None,
         }
     }
 }
@@ -227,6 +236,7 @@ struct CoreState {
     mark_read_timers: HashMap<u64, AbortHandle>,
     stale_probe_timer: Option<AbortHandle>,
     gossip_timer: Option<AbortHandle>,
+    first_contact: Option<FirstContact>,
 }
 
 struct RuntimeInner {
@@ -239,6 +249,7 @@ struct RuntimeInner {
     state: StdMutex<CoreState>,
     hub: Arc<HubSession>,
     relay: Arc<RelayRole>,
+    discovery: Arc<DiscoveryManager>,
 }
 
 /// Live Tokio + mutual-TLS native peer mesh node wrapping `agent_comms_core::MeshNode`.
@@ -264,6 +275,7 @@ impl Drop for CoreState {
         if let Some(abort) = self.gossip_timer.take() {
             abort.abort();
         }
+        drop(self.first_contact.take());
     }
 }
 
@@ -330,6 +342,7 @@ impl NativeMeshNode {
             mark_read_timers: HashMap::new(),
             stale_probe_timer: None,
             gossip_timer: None,
+            first_contact: None,
         };
 
         let inner = Arc::new_cyclic(|weak: &Weak<RuntimeInner>| {
@@ -452,6 +465,11 @@ impl NativeMeshNode {
                 relay_admission_timeout_ms: config.relay_admission_timeout_ms,
             });
 
+            let discovery = config
+                .discovery
+                .clone()
+                .unwrap_or_else(|| Arc::new(create_default_discovery()));
+
             RuntimeInner {
                 peer_id,
                 wire_transport,
@@ -462,6 +480,7 @@ impl NativeMeshNode {
                 state: StdMutex::new(core_state),
                 hub,
                 relay,
+                discovery,
             }
         });
 
@@ -685,6 +704,140 @@ impl NativeMeshNode {
     #[must_use]
     pub fn relay_routable_client_count(&self) -> usize {
         self.inner.relay.routable_client_count()
+    }
+
+    /// Returns the attached opt-in tool-facing discovery manager.
+    #[must_use]
+    pub fn discovery(&self) -> Arc<DiscoveryManager> {
+        Arc::clone(&self.inner.discovery)
+    }
+
+    /// Updates global discovery visibility (`discoverable`, `quiet`, `dark`) or a per-adapter override.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors when resuming previously paused advertisements.
+    pub async fn set_visibility(
+        &self,
+        level: MeshVisibility,
+        adapter: Option<&str>,
+    ) -> Result<(), String> {
+        self.inner.discovery.set_visibility(level, adapter).await
+    }
+
+    /// Returns the effective global or per-adapter discovery visibility.
+    #[must_use]
+    pub fn get_visibility(&self, adapter: Option<&str>) -> MeshVisibility {
+        self.inner.discovery.get_visibility(adapter)
+    }
+
+    /// Lists live neighbouring LAN web UI beacons heard on the first-contact port.
+    #[must_use]
+    pub fn list_lan_web_uis(&self) -> Vec<LanWebUiEntry> {
+        let mut state = self.lock_state();
+        let host = state.host.clone();
+        state.node.list_lan_web_uis(&host)
+    }
+
+    /// Returns the actual bound UDP first-contact port when active, or `None`.
+    #[must_use]
+    pub fn first_contact_port(&self) -> Option<u16> {
+        self.lock_state()
+            .first_contact
+            .as_ref()
+            .and_then(FirstContact::local_port)
+    }
+
+    async fn start_first_contact(&self, port: u16) {
+        let (skip, data_port, peer_id) = {
+            let state = self.lock_state();
+            (
+                state.first_contact.is_some() || state.node.is_shut_down(),
+                state.data_port,
+                self.inner.peer_id.clone(),
+            )
+        };
+        if skip {
+            return;
+        }
+        let weak_peer = Arc::downgrade(&self.inner);
+        let weak_wb = Arc::downgrade(&self.inner);
+        let weak_err = Arc::downgrade(&self.inner);
+        let opts = FirstContactOptions {
+            peer_id: peer_id.clone(),
+            data_port,
+            name: beacon_name_for_peer(&peer_id),
+            port,
+            interval_ms: FIRST_CONTACT_INTERVAL_MS,
+            on_peer_discovered: Arc::new(move |peer| {
+                if let Some(inner) = weak_peer.upgrade() {
+                    let node_handle = NativeMeshNode { inner };
+                    tokio::spawn(async move {
+                        node_handle.handle_first_contact_peer(peer).await;
+                    });
+                }
+            }),
+            on_web_beacon: Some(Arc::new(move |beacon| {
+                if let Some(inner) = weak_wb.upgrade() {
+                    let mut state = lock_state_inner(&inner);
+                    if state.node.is_shut_down() {
+                        return;
+                    }
+                    let host = state.host.clone();
+                    let _ = state.node.handle_transport_event(
+                        &host,
+                        TransportEvent::WebBeacon {
+                            peer_id: beacon.peer_id,
+                            host: beacon.host,
+                            web_port: f64::from(beacon.web_port),
+                        },
+                    );
+                }
+            })),
+            on_error: Some(Arc::new(move |msg| {
+                if let Some(inner) = weak_err.upgrade() {
+                    emit_error_inner(&inner, msg);
+                }
+            })),
+        };
+        let mut fc = FirstContact::start(opts);
+        let discard = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() || state.first_contact.is_some() {
+                true
+            } else {
+                state.first_contact = Some(fc);
+                return;
+            }
+        };
+        if discard {
+            fc.stop().await;
+        }
+    }
+
+    async fn handle_first_contact_peer(&self, peer: DiscoveredPeer) {
+        let fx = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return;
+            }
+            let host = state.host.clone();
+            let now_iso = format_iso_timestamp_ms(host.now_ms() as i64);
+            let info = PeerInfo {
+                id: peer.peer_id,
+                port: f64::from(peer.port),
+                started_at: now_iso,
+                host: Some(peer.host),
+            };
+            state
+                .node
+                .handle_transport_event(&host, TransportEvent::PeerList { peers: vec![info] })
+        };
+        if !fx.is_empty()
+            && let Err(err) = self.execute_effects(fx).await
+        {
+            self.emit_error(&err);
+        }
     }
 
     /// Starts maintaining the hub session over the best-ranked relay with `public_hub_url`
@@ -2473,10 +2626,19 @@ impl NativeMeshNode {
                         };
                         self.execute_effects(follow_up).await?;
                     }
+                    MeshEffect::StartFirstContact { port } => {
+                        self.start_first_contact(port).await;
+                    }
+                    MeshEffect::StopFirstContact => {
+                        let fc = self.lock_state().first_contact.take();
+                        if let Some(mut fc) = fc {
+                            fc.stop().await;
+                        }
+                    }
+                    MeshEffect::StopDiscovery => {
+                        self.inner.discovery.stop().await;
+                    }
                     MeshEffect::UnrefListeners
-                    | MeshEffect::StartFirstContact { .. }
-                    | MeshEffect::StopFirstContact
-                    | MeshEffect::StopDiscovery
                     | MeshEffect::StopMembershipProofs
                     | MeshEffect::StopLedgerRevocations
                     | MeshEffect::FlushPendingRoomRequests { .. }
