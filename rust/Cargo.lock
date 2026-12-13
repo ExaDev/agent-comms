@@ -46,6 +46,7 @@ dependencies = [
  "agent-comms-core",
  "agent-comms-types",
  "async-trait",
+ "futures-core",
  "getrandom 0.4.4",
  "minicbor",
  "rustix",

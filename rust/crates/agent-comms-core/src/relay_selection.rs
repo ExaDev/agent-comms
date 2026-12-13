@@ -1,4 +1,5 @@
-//! Relay selection tiers (`machine`, `lan`, `trusted`, `public`) using WebSocket offer evaluation.
+//! Relay selection tiers (`machine`, `lan`, `trusted`, `public`) using WebSocket offer evaluation,
+//! plus shared relay frame size cap.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -6,6 +7,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use crate::ordering::compare_code_units;
+
+const RELAY_FRAME_MIB: usize = 16;
+const KIB_PER_MIB: usize = 1024;
+const BYTES_PER_KIB: usize = 1024;
+
+/// Maximum byte length of one WebSocket message accepted by the relay server (16 MiB).
+/// Matches `wire_mesh_core::adapters::framing::MAX_FRAME_BYTES` and TS `MAX_RELAY_FRAME_BYTES`.
+pub const MAX_RELAY_FRAME_BYTES: usize = RELAY_FRAME_MIB * KIB_PER_MIB * BYTES_PER_KIB;
 
 /// Single gossipped relay offer from a peer.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -184,5 +193,15 @@ pub fn select_relay(input: &SelectRelayInput) -> SelectedRelay {
         url: input.public_hub.clone(),
         tier: RelayTier::Public,
         device_hex: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_relay_frame_bytes_is_16_mib() {
+        assert_eq!(MAX_RELAY_FRAME_BYTES, 16_777_216);
     }
 }

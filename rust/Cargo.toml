@@ -24,6 +24,7 @@ agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
 agent-comms-mcp = { path = "crates/agent-comms-mcp" }
 async-trait = { version = "0.1", default-features = false }
+futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.4", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }

@@ -4,17 +4,19 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
 use agent_comms_core::election_sessions::ElectionSessionsState;
-use agent_comms_core::gateway_trust::FileGatewayTrustBackend;
+use agent_comms_core::gateway_trust::{FileGatewayTrustBackend, GroupKind, Voucher};
 use agent_comms_core::gossip_directory::find_presence_advert;
 use agent_comms_core::gossip_extensions::PRESENCE_READVERTISE_INTERVAL_MS;
 use agent_comms_core::host::Host;
+use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
+use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
 use agent_comms_core::mesh_node::{
     ListenerPolicy, MeshEffect, MeshNode, MeshNodeOptions, QuarantineDecision, TransportEvent,
     decide_quarantined_frame,
@@ -34,9 +36,14 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use wire_mesh_core::adapters::{SystemClock, TlsIdentity, TlsTransport};
-use wire_mesh_core::domain::path_trace::{build_path_trace_command, path_trace_scope};
+use wire_mesh_core::domain::path_trace::{
+    PathTraceLocal, PathTraceResult, TracePath, build_path_trace_command, path_trace_scope,
+    trace_path,
+};
+use wire_mesh_core::domain::revocation::RevocationView;
 use wire_mesh_core::domain::room_path::device_id_from_hex;
 use wire_mesh_core::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
+use wire_mesh_core::domain::topology::DirectoryEntry;
 use wire_mesh_core::domain::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
     SessionOptions,
@@ -57,11 +64,20 @@ use super::cbor_json::{
     manage_command_to_json, peer_advert_to_gossip_entry,
 };
 use super::frame_scope;
+use super::hub_link::{
+    HUB_LINK_POLL_INTERVAL_MS, HUB_RECONNECT_INITIAL_DELAY_MS, HUB_RECONNECT_MAX_DELAY_MS,
+};
+use super::hub_session::{HubSession, HubSessionDeps};
 use super::listener_registry::{
     ListenerInfo, ListenerRegistry, TrackedListener, listener_port, mint_listener_id,
     retry_bind_on_addr_in_use,
 };
 use super::pending_connection::{PendingConnectionEntry, PendingConnections};
+use super::relay_role::{RelayRole, RelayRoleDeps};
+use super::relay_server::{
+    ALL_INTERFACES_HOST, RELAY_ADMISSION_TIMEOUT_MS, RELAY_REQUEST_TIMEOUT_MS,
+};
+use super::ws_dial;
 
 const COORDINATOR_HOST: &str = "127.0.0.1";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
@@ -114,10 +130,17 @@ pub struct NativeMeshConfig {
     pub enable_gossip_interval: bool,
     pub agent_comms_version: String,
     pub cc_peer_version: Option<String>,
+    pub relay_listen_host: String,
+    pub hub_reconnect_initial_delay_ms: u64,
+    pub hub_reconnect_max_delay_ms: u64,
+    pub hub_link_poll_interval_ms: u64,
+    pub relay_request_timeout_ms: u64,
+    pub relay_admission_timeout_ms: u64,
 }
 
 impl NativeMeshConfig {
-    /// Creates a [`NativeMeshConfig`] with default mesh options and 20s gossip cadence.
+    /// Creates a [`NativeMeshConfig`] with default mesh options, 20 s gossip cadence,
+    /// and standard hub/relay timeouts.
     #[must_use]
     pub fn new(identity: PeerIdentity) -> Self {
         Self {
@@ -127,6 +150,12 @@ impl NativeMeshConfig {
             enable_gossip_interval: true,
             agent_comms_version: env!("CARGO_PKG_VERSION").to_owned(),
             cc_peer_version: None,
+            relay_listen_host: ALL_INTERFACES_HOST.to_owned(),
+            hub_reconnect_initial_delay_ms: HUB_RECONNECT_INITIAL_DELAY_MS,
+            hub_reconnect_max_delay_ms: HUB_RECONNECT_MAX_DELAY_MS,
+            hub_link_poll_interval_ms: HUB_LINK_POLL_INTERVAL_MS,
+            relay_request_timeout_ms: RELAY_REQUEST_TIMEOUT_MS,
+            relay_admission_timeout_ms: RELAY_ADMISSION_TIMEOUT_MS,
         }
     }
 }
@@ -198,8 +227,6 @@ struct CoreState {
     mark_read_timers: HashMap<u64, AbortHandle>,
     stale_probe_timer: Option<AbortHandle>,
     gossip_timer: Option<AbortHandle>,
-    hub_url: Option<String>,
-    relay_eligible: bool,
 }
 
 struct RuntimeInner {
@@ -208,8 +235,10 @@ struct RuntimeInner {
     wire_identity: Arc<dyn Identity>,
     clock: Arc<dyn Clock>,
     config: NativeMeshConfig,
-    callbacks: StdMutex<NativeMeshCallbacks>,
+    callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     state: StdMutex<CoreState>,
+    hub: Arc<HubSession>,
+    relay: Arc<RelayRole>,
 }
 
 /// Live Tokio + mutual-TLS native peer mesh node wrapping `agent_comms_core::MeshNode`.
@@ -251,12 +280,10 @@ impl NativeMeshNode {
         let tls_identity =
             TlsIdentity::from_pem(&config.identity.certificate, &config.identity.private_key)
                 .map_err(|err| format!("failed to parse TLS identity: {err}"))?;
-        let tls_device_hex = hex_encode_lower(
-            tls_identity
-                .device_id()
-                .map_err(|err| format!("failed to derive TLS device id: {err}"))?
-                .as_bytes(),
-        );
+        let tls_device_id = tls_identity
+            .device_id()
+            .map_err(|err| format!("failed to derive TLS device id: {err}"))?;
+        let tls_device_hex = hex_encode_lower(tls_device_id.as_bytes());
         if tls_device_hex != peer_id {
             return Err(format!(
                 "TLS certificate device id {tls_device_hex} does not match identity {peer_id}"
@@ -269,7 +296,9 @@ impl NativeMeshNode {
                 .to_wire_mesh_identity()
                 .map_err(|err| format!("failed to build wire-mesh identity: {err}"))?,
         );
+        let own_wire_device = *wire_identity.device_id();
         let wire_transport = Arc::new(TlsTransport::new(tls_identity));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let host = StdHost::new();
         let mut node = MeshNode::new(&host, config.node_options.clone())?;
         node.set_peer_id(peer_id.clone());
@@ -278,6 +307,8 @@ impl NativeMeshNode {
         node.set_has_on_delivery(callbacks.on_delivery.is_some());
         node.set_has_on_patch(callbacks.on_patch.is_some());
 
+        let approval_timeout_ms = node.options.room_join_approval_timeout_ms;
+        let callbacks = Arc::new(StdMutex::new(callbacks));
         let core_state = CoreState {
             host,
             node,
@@ -299,21 +330,142 @@ impl NativeMeshNode {
             mark_read_timers: HashMap::new(),
             stale_probe_timer: None,
             gossip_timer: None,
-            hub_url: None,
-            relay_eligible: false,
         };
 
-        Ok(Self {
-            inner: Arc::new(RuntimeInner {
+        let inner = Arc::new_cyclic(|weak: &Weak<RuntimeInner>| {
+            let hub_shutdown = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade()
+                        .is_none_or(|i| lock_state_inner(&i).node.is_shut_down())
+                })
+            };
+            let hub_addrs = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade()
+                        .map(|i| lock_state_inner(&i).listeners.advertised_addresses())
+                        .unwrap_or_default()
+                })
+            };
+            let hub_is_trusted = {
+                let w = weak.clone();
+                Arc::new(move |hex: &str| {
+                    w.upgrade().is_some_and(|i| {
+                        let mut state = lock_state_inner(&i);
+                        check_is_trusted(&mut state, hex)
+                    })
+                })
+            };
+            let hub_admit = {
+                let w = weak.clone();
+                Arc::new(move |entries: Vec<DirectoryEntry>| {
+                    let w = w.clone();
+                    Box::pin(async move {
+                        let Some(i) = w.upgrade() else {
+                            return Vec::new();
+                        };
+                        let node_handle = NativeMeshNode { inner: i };
+                        node_handle.admit_hub_directory_entries(entries).await
+                    }) as Pin<Box<dyn Future<Output = Vec<String>> + Send>>
+                })
+            };
+            let hub_error = {
+                let w = weak.clone();
+                Arc::new(move |msg: &str| {
+                    if let Some(i) = w.upgrade() {
+                        emit_error_inner(&i, msg);
+                    }
+                })
+            };
+
+            let hub = HubSession::new(HubSessionDeps {
+                own_device: own_wire_device,
+                room_join_approval_timeout_ms: approval_timeout_ms,
+                wire_identity: Arc::clone(&wire_identity),
+                clock: Arc::clone(&clock),
+                callbacks: Arc::clone(&callbacks),
+                is_shutting_down: hub_shutdown,
+                advertised_addresses: hub_addrs,
+                is_trusted: hub_is_trusted,
+                admit_directory: hub_admit,
+                on_error: hub_error,
+            });
+
+            let relay_adverts = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade()
+                        .map(|i| lock_state_inner(&i).node.list_known_devices())
+                        .unwrap_or_default()
+                })
+            };
+            let relay_local = {
+                let w = weak.clone();
+                Arc::new(move |hex: &str| {
+                    w.upgrade()
+                        .is_some_and(|i| lock_state_inner(&i).election_sessions.has_peer(hex))
+                })
+            };
+            let relay_reachable = {
+                let w = weak.clone();
+                Arc::new(move |hex: &str| {
+                    w.upgrade().is_some_and(|i| {
+                        let mut state = lock_state_inner(&i);
+                        check_is_reachable(&mut state, hex)
+                    })
+                })
+            };
+            let relay_readvertise = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    if let Some(i) = w.upgrade() {
+                        let node_handle = NativeMeshNode { inner: i };
+                        tokio::spawn(async move {
+                            node_handle.trigger_gossip_readvertise().await;
+                        });
+                    }
+                })
+            };
+            let relay_error = {
+                let w = weak.clone();
+                Arc::new(move |msg: &str| {
+                    if let Some(i) = w.upgrade() {
+                        emit_error_inner(&i, msg);
+                    }
+                })
+            };
+
+            let relay = RelayRole::new(RelayRoleDeps {
+                listen_host: config.relay_listen_host.clone(),
+                own_device_hex: peer_id.clone(),
+                wire_identity: Arc::clone(&wire_identity),
+                known_adverts: relay_adverts,
+                is_machine_local: relay_local,
+                is_reachable: relay_reachable,
+                readvertise: relay_readvertise,
+                on_error: relay_error,
+                hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
+                hub_reconnect_max_delay_ms: config.hub_reconnect_max_delay_ms,
+                hub_link_poll_interval_ms: config.hub_link_poll_interval_ms,
+                relay_request_timeout_ms: config.relay_request_timeout_ms,
+                relay_admission_timeout_ms: config.relay_admission_timeout_ms,
+            });
+
+            RuntimeInner {
                 peer_id,
                 wire_transport,
                 wire_identity,
-                clock: Arc::new(SystemClock),
+                clock,
                 config,
-                callbacks: StdMutex::new(callbacks),
+                callbacks,
                 state: StdMutex::new(core_state),
-            }),
-        })
+                hub,
+                relay,
+            }
+        });
+
+        Ok(Self { inner })
     }
 
     /// Starts the loopback data server, joins or binds the well-known coordinator port,
@@ -425,6 +577,22 @@ impl NativeMeshNode {
             .set_identity_attached(true, user_principal_id, machine_id);
     }
 
+    /// Records minted user-principal and/or machine membership proofs on `MeshNode` so outgoing
+    /// `agent/self` adverts carry `membership` and `machine`.
+    pub fn set_membership_proofs(
+        &self,
+        principal_proof: Option<String>,
+        machine_proof: Option<String>,
+    ) {
+        let mut state = self.lock_state();
+        if let Some(proof) = principal_proof {
+            state.node.group_proofs.principal.finish_refresh_ok(proof);
+        }
+        if let Some(proof) = machine_proof {
+            state.node.group_proofs.machine.finish_refresh_ok(proof);
+        }
+    }
+
     /// Updates `gateway_trust` with a trusted remote device hex.
     ///
     /// # Errors
@@ -437,6 +605,126 @@ impl NativeMeshNode {
             state.node.add_trusted_gateway(&host, device_hex)?
         };
         self.execute_effects(effects).await
+    }
+
+    /// Withdraws trust from a remote device hex.
+    ///
+    /// # Errors
+    ///
+    /// Propagates trust store persistence failures.
+    pub async fn remove_trusted_gateway(&self, device_hex: &str) -> Result<(), String> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.remove_trusted_gateway(&host, device_hex)?
+        };
+        self.execute_effects(effects).await
+    }
+
+    /// Trusts a remote user principal hex and re-evaluates hub connectivity.
+    ///
+    /// # Errors
+    ///
+    /// Propagates trust store persistence failures.
+    pub async fn add_trusted_gateway_principal(&self, principal_hex: &str) -> Result<(), String> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state
+                .node
+                .add_trusted_gateway_principal(&host, principal_hex)?
+        };
+        self.execute_effects(effects).await
+    }
+
+    /// Trusts a remote machine identity hex and re-evaluates hub connectivity.
+    ///
+    /// # Errors
+    ///
+    /// Propagates trust store persistence failures.
+    pub async fn add_trusted_gateway_machine(&self, machine_hex: &str) -> Result<(), String> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.add_trusted_gateway_machine(&host, machine_hex)?
+        };
+        self.execute_effects(effects).await
+    }
+
+    /// Whether the relay-hub WebSocket session is currently connected.
+    #[must_use]
+    pub fn hub_is_connected(&self) -> bool {
+        self.inner.hub.is_connected()
+    }
+
+    /// Device hex IDs admitted via the hub session.
+    #[must_use]
+    pub fn hub_peers(&self) -> Vec<String> {
+        self.inner.hub.peers()
+    }
+
+    /// URL currently dialled by the hub session, if connected.
+    #[must_use]
+    pub fn hub_url(&self) -> Option<String> {
+        self.inner.hub.current_url()
+    }
+
+    /// Offered `ws://` URLs of the coordinator's served relay, or `None` when not serving.
+    #[must_use]
+    pub fn relay_offer(&self) -> Option<Vec<String>> {
+        self.inner.relay.offer()
+    }
+
+    /// Number of WebSocket clients currently connected to the served relay (`0` when not serving).
+    #[must_use]
+    pub fn relay_served_connection_count(&self) -> usize {
+        self.inner.relay.served_connection_count()
+    }
+
+    /// Number of routable clients registered on the served relay (`0` when not serving).
+    #[must_use]
+    pub fn relay_routable_client_count(&self) -> usize {
+        self.inner.relay.routable_client_count()
+    }
+
+    /// Starts maintaining the hub session over the best-ranked relay with `public_hub_url`
+    /// as fallback and upstream. Idempotent.
+    pub fn join_hub(&self, public_hub_url: &str) {
+        let weak = Arc::downgrade(&self.inner);
+        let pred: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            weak.upgrade().is_some_and(|inner| {
+                let mut state = lock_state_inner(&inner);
+                if state.node.is_shut_down() {
+                    return false;
+                }
+                let host = state.host.clone();
+                state.node.wants_hub_session(&host)
+            })
+        });
+        self.join_hub_with(public_hub_url, pred);
+    }
+
+    /// Starts maintaining the hub session with a caller-supplied `should_connect` predicate. Idempotent.
+    pub fn join_hub_with(
+        &self,
+        public_hub_url: &str,
+        should_connect: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.inner.relay.join_hub(
+            Arc::clone(&self.inner.hub),
+            public_hub_url.to_owned(),
+            should_connect,
+        );
+    }
+
+    /// Wakes `HubLink` immediately to re-evaluate whether a hub session is wanted or should move.
+    pub fn reconsider_hub(&self) {
+        self.inner.relay.reconsider_hub();
+    }
+
+    /// Sets whether this node holds coordinator-role relay eligibility.
+    pub fn set_relay_eligible(&self, eligible: bool) {
+        self.inner.relay.set_eligible(eligible);
     }
 
     /// Registers or updates the local agent bound to `(input.harness, input.cwd)`.
@@ -881,13 +1169,7 @@ impl NativeMeshNode {
         if self.lock_state().node.is_shut_down() {
             return Err("connectToRemote: the transport has shut down".to_owned());
         }
-        let addr = format_host_port(host, port);
-        let connection = self
-            .inner
-            .wire_transport
-            .connect(&addr)
-            .await
-            .map_err(|err| err.to_string())?;
+        let connection = ws_dial::dial_remote(&self.inner.wire_transport, host, port).await?;
         let remote_device_id = connection.peer_device_id();
         let opened = self.open_session(connection, false).await?;
         let Some((session_id, session, _request_gate, events_rx, ready, session_slot)) = opened
@@ -994,8 +1276,8 @@ impl NativeMeshNode {
         }
     }
 
-    /// Sends a manage/room request to `member_id` directly if connected, or returns
-    /// `{ result: "error", code: "no_route" }` when no session and no trusted gateway exist.
+    /// Sends a manage/room request to `member_id` directly if connected, or through the
+    /// hub session when reachable via gateway trust (`no_route` / `not_connected` otherwise).
     pub async fn send_room_request(
         &self,
         member_id: &str,
@@ -1012,28 +1294,7 @@ impl NativeMeshNode {
             let reachable = if session.is_some() {
                 true
             } else {
-                let host = state.host.clone();
-                let now_ms = host.now_ms();
-                let trust_loc = state.node.options.slot.as_ref().map(|slot| {
-                    agent_comms_core::gateway_trust::GatewayTrustLocation {
-                        dir: slot.dir.clone(),
-                        data_dir: slot.data_dir.clone(),
-                    }
-                });
-                let backend = trust_loc
-                    .as_ref()
-                    .map(|loc| FileGatewayTrustBackend::new(&host, loc));
-                state
-                    .node
-                    .gateway_trust
-                    .is_reachable(
-                        now_ms,
-                        backend.as_ref().map(|b| {
-                            b as &dyn agent_comms_core::gateway_trust::GatewayTrustBackend
-                        }),
-                        member_id,
-                    )
-                    .unwrap_or(false)
+                check_is_reachable(&mut state, member_id)
             };
             (
                 session,
@@ -1064,14 +1325,24 @@ impl NativeMeshNode {
             };
         }
 
-        let _ = is_reachable;
-        // Native relay hub session arrives in #516; without a direct session (and when
-        // no trusted gateway route exists), return `no_route`, classified by `send_outcome`
-        // as `TransientSendFailure::NotConnected` (`not_connected`).
-        ManageOutcome::Error(ManageError {
-            code: "no_route".to_owned(),
-            message: None,
-        })
+        if !is_reachable {
+            return ManageOutcome::Error(ManageError {
+                code: "no_route".to_owned(),
+                message: None,
+            });
+        }
+        match plan_hub_forwarding(self.hub_is_connected()) {
+            HubForwardDecision::NotConnected => ManageOutcome::Error(ManageError {
+                code: "not_connected".to_owned(),
+                message: None,
+            }),
+            HubForwardDecision::SendViaHub => {
+                self.inner
+                    .hub
+                    .send_room_request(member_id, command, scope, token)
+                    .await
+            }
+        }
     }
 
     /// Sends a manage/room request and classifies its outcome (`no_route` -> `not_connected`).
@@ -1126,31 +1397,96 @@ impl NativeMeshNode {
         .await
     }
 
-    /// Forces one gossip re-advertisement pass across every active session now.
+    /// Traces `device_id` directly or through the active relay hub and returns structured RTT and hop metadata.
+    ///
+    /// # Errors
+    ///
+    /// Propagates send or response-format failures from `wire_mesh_core::domain::path_trace::trace_path`.
+    pub async fn trace_path_result(
+        &self,
+        device_id: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<PathTraceResult, String> {
+        let (session, is_reachable) = {
+            let mut state = self.lock_state();
+            let session = state
+                .peer_sessions
+                .get(device_id)
+                .map(|(_, s)| Arc::clone(s));
+            let reachable = if session.is_some() {
+                true
+            } else {
+                check_is_reachable(&mut state, device_id)
+            };
+            (session, reachable)
+        };
+        if let Some(session) = session {
+            let timeout =
+                Duration::from_millis(timeout_ms.unwrap_or(ROOM_REQUEST_TIMEOUT_MS as u64));
+            return trace_path(TracePath {
+                sender: session.as_ref(),
+                clock: self.inner.clock.as_ref(),
+                scope: None,
+                token: None,
+                timeout: Some(timeout),
+                relayed: false,
+                local_hub_address: None,
+            })
+            .await
+            .map_err(|err| err.to_string());
+        }
+        if !is_reachable {
+            return Ok(PathTraceResult {
+                rtt_ms: 0,
+                local: PathTraceLocal {
+                    relayed: false,
+                    hub_address: None,
+                },
+                remote: None,
+                outcome: ManageOutcome::Error(ManageError {
+                    code: "no_route".to_owned(),
+                    message: None,
+                }),
+            });
+        }
+        self.inner.hub.trace_path(device_id, timeout_ms).await
+    }
+
+    /// Forces one gossip re-advertisement pass across every active peer and hub session now.
     pub async fn trigger_gossip_readvertise(&self) {
-        let (sessions, extensions) = {
+        let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
+        let (sessions, peer_pairs, hub_pairs) = {
             let mut state = self.lock_state();
             let host = state.host.clone();
             let Ok(payloads) = state.node.build_gossip_payloads(
                 &host,
                 self.inner.config.agent_comms_version.clone(),
                 self.inner.config.cc_peer_version.clone(),
-                None,
+                relay_offer,
             ) else {
                 return;
             };
-            let Ok(pairs) = json_map_to_extension_pairs(&payloads.peer_extensions) else {
+            let Ok(peer_pairs) = json_map_to_extension_pairs(&payloads.peer_extensions) else {
                 return;
             };
+            let hub_pairs = payloads
+                .hub_extensions
+                .as_ref()
+                .and_then(|m| json_map_to_extension_pairs(m).ok());
             let sessions: Vec<Arc<Session>> = state
                 .all_sessions
                 .values()
                 .map(|r| Arc::clone(&r.session))
                 .collect();
-            (sessions, pairs)
+            (sessions, peer_pairs, hub_pairs)
         };
         for session in sessions {
-            let _ = session.send_gossip_update(extensions.clone()).await;
+            let _ = session.send_gossip_update(peer_pairs.clone()).await;
+        }
+        if let Some(hub_ext) = hub_pairs
+            && let Some(hub_session) = self.inner.hub.current_session()
+        {
+            let _ = hub_session.send_gossip_update(hub_ext).await;
         }
     }
 
@@ -1194,23 +1530,121 @@ impl NativeMeshNode {
     // -----------------------------------------------------------------------
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CoreState> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_state_inner(&self.inner)
     }
 
     fn emit_error(&self, msg: &str) {
-        let cb = self
-            .inner
-            .callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_error
-            .clone();
-        if let Some(cb) = cb {
-            cb(msg);
+        emit_error_inner(&self.inner, msg);
+    }
+
+    async fn admit_hub_directory_entries(&self, entries: Vec<DirectoryEntry>) -> Vec<String> {
+        let gossip_entries: Vec<_> = entries.iter().map(peer_advert_to_gossip_entry).collect();
+        let (pending_verifications, principals, machines) = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Vec::new();
+            }
+            let host = state.host.clone();
+            let admission = state
+                .node
+                .admit_gossip_entries(&host, gossip_entries.clone(), false);
+            let principals = state
+                .node
+                .list_trusted_gateway_principals(&host)
+                .unwrap_or_default();
+            let machines = state
+                .node
+                .list_trusted_gateway_machines(&host)
+                .unwrap_or_default();
+            (admission.pending_verifications, principals, machines)
+        };
+
+        if !pending_verifications.is_empty() {
+            let revocation = RevocationView::new();
+            let mut verdicts = Vec::with_capacity(pending_verifications.len());
+            for pending in pending_verifications {
+                let issuers = match pending.kind {
+                    GroupKind::Principal => &principals,
+                    GroupKind::Machine => &machines,
+                };
+                let mut matched: Option<(GroupKind, String, f64)> = None;
+                if let Some(dev_id) = device_id_from_hex(&pending.device_id) {
+                    for issuer_hex in issuers {
+                        if let Some(issuer_id) = device_id_from_hex(issuer_hex)
+                            && let MembershipProofVerdict::Valid { expires } =
+                                verify_membership_proof(
+                                    &pending.proof,
+                                    dev_id,
+                                    issuer_id,
+                                    self.inner.wire_identity.as_ref(),
+                                    self.inner.clock.as_ref(),
+                                    &revocation,
+                                )
+                                .await
+                        {
+                            matched = Some((pending.kind, issuer_hex.clone(), expires as f64));
+                            break;
+                        }
+                    }
+                }
+                verdicts.push((pending.cache_key, pending.device_id, matched));
+            }
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Vec::new();
+            }
+            let host = state.host.clone();
+            for (cache_key, device_id, matched) in verdicts {
+                if let Some((kind, issuer, expires_at)) = matched {
+                    let voucher = Voucher { kind, issuer };
+                    state.node.record_gossip_proof_verdict(
+                        &host,
+                        cache_key,
+                        &device_id,
+                        Some((&voucher, expires_at)),
+                    );
+                } else {
+                    state
+                        .node
+                        .record_gossip_proof_verdict(&host, cache_key, &device_id, None);
+                }
+            }
+            let _ = state
+                .node
+                .admit_gossip_entries(&host, gossip_entries.clone(), false);
         }
+
+        let (admitted_devices, reach_fx) = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Vec::new();
+            }
+            let host = state.host.clone();
+            let mut admitted = Vec::new();
+            let mut seen = HashSet::new();
+            let mut fx = Vec::new();
+            for entry in &gossip_entries {
+                if state.node.known_devices_index.contains(&entry.device_id)
+                    && check_is_reachable(&mut state, &entry.device_id)
+                    && seen.insert(entry.device_id.clone())
+                {
+                    admitted.push(entry.device_id.clone());
+                    fx.extend(state.node.handle_transport_event(
+                        &host,
+                        TransportEvent::DeviceReachable {
+                            device_hex: entry.device_id.clone(),
+                        },
+                    ));
+                }
+            }
+            (admitted, fx)
+        };
+        if !reach_fx.is_empty()
+            && let Err(err) = self.execute_effects(reach_fx).await
+        {
+            self.emit_error(&err);
+        }
+        admitted_devices
     }
 
     fn emit_delivery(&self, agent_id: &str, event: &DeliveryEvent) {
@@ -1958,6 +2392,7 @@ impl NativeMeshNode {
         let me = self.clone();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -1993,11 +2428,13 @@ impl NativeMeshNode {
                         self.execute_effects(follow_up).await?;
                     }
                     MeshEffect::JoinHub { url } => {
-                        self.lock_state().hub_url = Some(url);
+                        self.join_hub(&url);
                     }
-                    MeshEffect::ReconsiderHub => {}
+                    MeshEffect::ReconsiderHub => {
+                        self.reconsider_hub();
+                    }
                     MeshEffect::SetRelayEligible(eligible) => {
-                        self.lock_state().relay_eligible = eligible;
+                        self.set_relay_eligible(eligible);
                     }
                     MeshEffect::ConnectToCoordinator {
                         host,
@@ -2059,6 +2496,7 @@ impl NativeMeshNode {
                             all
                         };
                         drop(guards);
+                        self.inner.relay.stop().await;
                         tokio::task::yield_now().await;
                         tokio::task::yield_now().await;
                     }
@@ -2694,4 +3132,73 @@ impl ManageRequestHandler for SessionRequestHandler {
             }
         }
     }
+}
+
+fn lock_state_inner(inner: &RuntimeInner) -> std::sync::MutexGuard<'_, CoreState> {
+    inner
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn emit_error_inner(inner: &RuntimeInner, msg: &str) {
+    let cb = inner
+        .callbacks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_error
+        .clone();
+    if let Some(cb) = cb {
+        cb(msg);
+    }
+}
+
+fn check_is_reachable(state: &mut CoreState, device_hex: &str) -> bool {
+    let host = state.host.clone();
+    let now_ms = host.now_ms();
+    let trust_loc = state.node.options.slot.as_ref().map(|slot| {
+        agent_comms_core::gateway_trust::GatewayTrustLocation {
+            dir: slot.dir.clone(),
+            data_dir: slot.data_dir.clone(),
+        }
+    });
+    let backend = trust_loc
+        .as_ref()
+        .map(|loc| FileGatewayTrustBackend::new(&host, loc));
+    state
+        .node
+        .gateway_trust
+        .is_reachable(
+            now_ms,
+            backend
+                .as_ref()
+                .map(|b| b as &dyn agent_comms_core::gateway_trust::GatewayTrustBackend),
+            device_hex,
+        )
+        .unwrap_or(false)
+}
+
+fn check_is_trusted(state: &mut CoreState, device_hex: &str) -> bool {
+    let host = state.host.clone();
+    let now_ms = host.now_ms();
+    let trust_loc = state.node.options.slot.as_ref().map(|slot| {
+        agent_comms_core::gateway_trust::GatewayTrustLocation {
+            dir: slot.dir.clone(),
+            data_dir: slot.data_dir.clone(),
+        }
+    });
+    let backend = trust_loc
+        .as_ref()
+        .map(|loc| FileGatewayTrustBackend::new(&host, loc));
+    state
+        .node
+        .gateway_trust
+        .is_trusted(
+            now_ms,
+            backend
+                .as_ref()
+                .map(|b| b as &dyn agent_comms_core::gateway_trust::GatewayTrustBackend),
+            device_hex,
+        )
+        .unwrap_or(false)
 }

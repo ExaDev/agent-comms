@@ -13,17 +13,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_comms::mesh::{NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode};
+use agent_comms::mesh::{NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, frame_scope};
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::generate_identity;
 use agent_comms_core::mesh_node::{ListenerPolicy, MeshNodeOptions};
 use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::room_router::FRAME_VERB;
 use agent_comms_types::{RoomType, Visibility};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use wire_mesh_wire::management::ManageOutcome;
+use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_wire::tokens::CapabilityVerb;
+use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 static NEXT_SCRIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -44,7 +47,9 @@ const moduleUrl = (rel: string): string =>
 // Ensure wasm core glue is initialised before constructing any MeshStore.
 await import(moduleUrl("generated/init.node.js"));
 const { MeshStore } = await import(moduleUrl("src/core/mesh-store.ts"));
+const { FRAME_VERB, FRAME_SCOPE } = await import(moduleUrl("src/core/wire-mesh-transport.ts"));
 const { wireTestTransportWithHub } = await import(moduleUrl("src/test/test-transport.ts"));
+const { realHubOverWs } = await import(moduleUrl("src/test/hub-helpers.ts"));
 
 interface StoreEntry {
   store: InstanceType<typeof MeshStore>;
@@ -52,7 +57,9 @@ interface StoreEntry {
 }
 
 const stores = new Map<string, StoreEntry>();
+const hubs = new Map<string, Awaited<ReturnType<typeof realHubOverWs>>>();
 let nextHandle = 1;
+let nextHubHandle = 1;
 
 function getEntry(handle: string): StoreEntry {
   const entry = stores.get(handle);
@@ -79,10 +86,11 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       const store = new MeshStore({
         coordinatorPort: params.coordinatorPort,
         coordinatorClaimWaitMs: 150,
+        ...(params.hubUrl ? { hubUrl: params.hubUrl } : {}),
       });
       const { transport } = await wireTestTransportWithHub(store, {
         pendingConnectionTimeoutMs: 1_000,
-        presenceReadvertiseIntervalMs: 120,
+        presenceReadvertiseIntervalMs: params.presenceReadvertiseIntervalMs ?? 120,
       });
       const handle = `s${nextHandle++}`;
       stores.set(handle, { store, transport });
@@ -191,6 +199,56 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       await store.rejectConnection(params.connectionId, params.reason ?? "");
       return { ok: true };
     }
+    case "start_hub": {
+      const hub = await realHubOverWs();
+      const handle = `h${nextHubHandle++}`;
+      hubs.set(handle, hub);
+      return { handle, port: hub.port, url: hub.url };
+    }
+    case "stop_hub": {
+      const hub = hubs.get(params.handle);
+      if (hub) {
+        hubs.delete(params.handle);
+        await hub.close().catch(() => undefined);
+      }
+      return { ok: true };
+    }
+    case "hub_connection_count": {
+      const hub = hubs.get(params.handle);
+      if (!hub) throw new Error(`unknown hub handle ${params.handle}`);
+      return { count: hub.connectionCount() };
+    }
+    case "add_trusted_gateway": {
+      getStore(params.handle).addTrustedGateway(params.deviceId);
+      return { ok: true };
+    }
+    case "hub_status": {
+      const { store, transport } = getEntry(params.handle);
+      return {
+        isConnected: transport.hub.isConnected,
+        peers: [...transport.hub.peers()],
+        holdsCoordinatorRole: store.holdsCoordinatorRole,
+        relayOffer: transport.relay.offer() ?? null,
+        servedConnectionCount: transport.relay.servedConnectionCount(),
+        routableClientCount: transport.relay.routableClientCount(),
+      };
+    }
+    case "query_version": {
+      return await getStore(params.handle).queryVersion(params.deviceId);
+    }
+    case "mesh_trace": {
+      return await getStore(params.handle).meshTrace(
+        params.deviceId,
+        params.timeoutMs,
+      );
+    }
+    case "send_hub_frame_verb": {
+      return await getEntry(params.handle).transport.hub.sendRoomRequest(
+        params.peerDeviceHex,
+        { verb: FRAME_VERB, params: { type: "ping" } },
+        FRAME_SCOPE,
+      );
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -202,6 +260,10 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
         await entry.store.shutdown().catch(() => undefined);
       }
       stores.clear();
+      for (const [, hub] of [...hubs.entries()]) {
+        await hub.close().catch(() => undefined);
+      }
+      hubs.clear();
       return { ok: true };
     }
     default:
@@ -234,6 +296,9 @@ rl.on("close", () => {
   void (async () => {
     for (const [, entry] of stores.entries()) {
       await entry.store.shutdown().catch(() => undefined);
+    }
+    for (const [, hub] of hubs.entries()) {
+      await hub.close().catch(() => undefined);
     }
     process.exit(0);
   })();
@@ -381,7 +446,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         if pred().await {
             return;
@@ -406,6 +471,37 @@ fn make_rust_node(
         ..MeshNodeOptions::default()
     };
     cfg.enable_gossip_interval = false;
+    let err_log = Arc::clone(errors);
+    let callbacks = NativeMeshCallbacks {
+        on_error: Some(Arc::new(move |msg| {
+            err_log.lock().unwrap().push(msg.to_owned());
+        })),
+        ..NativeMeshCallbacks::default()
+    };
+    let node = NativeMeshNode::new(cfg, callbacks).expect("NativeMeshNode::new");
+    (node, peer_hex)
+}
+
+fn make_rust_hub_node(
+    coordinator_port: u16,
+    hub_url: String,
+    errors: &Arc<Mutex<Vec<String>>>,
+) -> (NativeMeshNode, String) {
+    let host = StdHost::new();
+    let identity = generate_identity(&host).expect("generate_identity");
+    let peer_hex = hex_encode_lower(&identity.device_id);
+    let mut cfg = NativeMeshConfig::new(identity);
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        hub_url: Some(hub_url),
+        ..MeshNodeOptions::default()
+    };
+    cfg.relay_listen_host = "127.0.0.1".to_owned();
+    cfg.presence_readvertise_interval_ms = 300;
+    cfg.enable_gossip_interval = true;
+    cfg.hub_link_poll_interval_ms = 100;
     let err_log = Arc::clone(errors);
     let callbacks = NativeMeshCallbacks {
         on_error: Some(Arc::new(move |msg| {
@@ -943,5 +1039,665 @@ async fn direction_b_ts_coordinator_accepts_rust_joiner_queries_and_remote_conne
     rust_acc.shutdown().await;
     rust_rej.shutdown().await;
     rust_joiner.shutdown().await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+async fn wait_hub_connections(driver: &Arc<TsDriver>, hub_handle: &str, expected: u64, what: &str) {
+    wait_until(
+        || {
+            let d = Arc::clone(driver);
+            let h = hub_handle.to_owned();
+            async move {
+                let Ok(res) = d.call("hub_connection_count", json!({ "handle": h })).await else {
+                    return false;
+                };
+                res["count"].as_u64() == Some(expected)
+            }
+        },
+        what,
+    )
+    .await;
+}
+
+async fn wait_ts_sees_agent(driver: &Arc<TsDriver>, handle: &str, target_id: &str, what: &str) {
+    wait_until(
+        || {
+            let d = Arc::clone(driver);
+            let h = handle.to_owned();
+            let target = target_id.to_owned();
+            async move {
+                let Ok(list) = d.call("list_agents", json!({ "handle": h })).await else {
+                    return false;
+                };
+                list.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|a| a["id"].as_str() == Some(target.as_str()))
+                })
+            }
+        },
+        what,
+    )
+    .await;
+}
+
+fn assert_rust_query_version_ok(outcome: ManageOutcome, label: &str) {
+    match outcome {
+        ManageOutcome::Ok(ok) => match ok.extra.get(&"version".to_owned()) {
+            Some(CborValue::Text(v)) if !v.is_empty() => {}
+            other => panic!("{label}: expected non-empty version text, got {other:?}"),
+        },
+        ManageOutcome::Error(err) => panic!("{label}: query_version failed: {err:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rust_and_ts_interop_over_ts_public_hub() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping rust_and_ts_interop_over_ts_public_hub: tsx not present");
+        return;
+    };
+
+    let driver = Arc::new(TsDriver::spawn(&repo_root, &tsx_bin));
+    let hub = driver
+        .call("start_hub", json!({}))
+        .await
+        .expect("start TS public hub");
+    let hub_handle = hub["handle"].as_str().unwrap().to_owned();
+    let hub_url = hub["url"].as_str().unwrap().to_owned();
+
+    let machine_a_port = free_port().await;
+    let machine_b_port = free_port().await;
+    let errors_r = Arc::new(Mutex::new(Vec::new()));
+    let (r1, r1_id) = make_rust_hub_node(machine_a_port, hub_url.clone(), &errors_r);
+
+    let t1 = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": machine_b_port,
+                "hubUrl": hub_url,
+                "presenceReadvertiseIntervalMs": 250
+            }),
+        )
+        .await
+        .expect("create t1");
+    let t1_handle = t1["handle"].as_str().unwrap().to_owned();
+    let t1_id = t1["peerId"].as_str().unwrap().to_owned();
+
+    r1.init().await.expect("r1 init");
+    r1.register_agent(&RegisterAgentInput {
+        name: "r1-hub".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/r1-hub".to_owned(),
+        pid: 4101.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg r1-hub");
+
+    driver
+        .call("init", json!({ "handle": t1_handle }))
+        .await
+        .expect("t1 init");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": t1_handle,
+                "name": "t1-hub",
+                "cwd": "/tmp/t1-hub",
+                "pid": 4102
+            }),
+        )
+        .await
+        .expect("reg t1-hub");
+
+    r1.add_trusted_gateway(&t1_id).await.expect("r1 trust t1");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": t1_handle, "deviceId": r1_id }),
+        )
+        .await
+        .expect("t1 trust r1");
+
+    wait_hub_connections(&driver, &hub_handle, 2, "public hub holds r1 and t1").await;
+    wait_until(
+        || async { r1.list_agents(&r1_id).iter().any(|a| a.id == t1_id) },
+        "r1 discovers t1 via TS hub",
+    )
+    .await;
+    wait_ts_sees_agent(&driver, &t1_handle, &r1_id, "t1 discovers r1 via TS hub").await;
+
+    let r_ver = r1.query_version(&t1_id).await;
+    assert_rust_query_version_ok(r_ver, "Rust -> TS query_version");
+
+    let t_ver = driver
+        .call(
+            "query_version",
+            json!({ "handle": t1_handle, "deviceId": r1_id }),
+        )
+        .await
+        .expect("TS -> Rust query_version");
+    let t_ver_str = t_ver["version"].as_str().unwrap_or("");
+    assert!(
+        !t_ver_str.is_empty(),
+        "expected non-empty version from Rust, got {t_ver}"
+    );
+
+    let r_trace = r1
+        .trace_path_result(&t1_id, Some(10_000))
+        .await
+        .expect("Rust -> TS trace_path_result");
+    assert!(r_trace.local.relayed);
+    assert_eq!(r_trace.local.hub_address.as_deref(), Some(hub_url.as_str()));
+    assert_eq!(r_trace.remote.as_ref().map(|r| r.relayed), Some(true));
+    assert!(
+        matches!(r_trace.outcome, ManageOutcome::Ok(_)),
+        "expected Ok trace outcome, got {:?}",
+        r_trace.outcome
+    );
+
+    let t_trace = driver
+        .call(
+            "mesh_trace",
+            json!({ "handle": t1_handle, "deviceId": r1_id, "timeoutMs": 10_000 }),
+        )
+        .await
+        .expect("TS -> Rust mesh_trace");
+    assert_eq!(t_trace["local"]["relayed"].as_bool(), Some(true));
+    assert_eq!(
+        t_trace["local"]["hubAddress"].as_str(),
+        Some(hub_url.as_str())
+    );
+    assert_eq!(t_trace["remote"]["relayed"].as_bool(), Some(true));
+    assert_eq!(t_trace["outcome"]["result"].as_str(), Some("ok"));
+
+    let mut ping_params = CanonicalMap::new();
+    let _ = ping_params.insert("type".to_owned(), CborValue::Text("ping".to_owned()));
+    let r_frame_outcome = r1
+        .send_room_request(
+            &t1_id,
+            ManageCommand {
+                verb: CapabilityVerb(FRAME_VERB.to_owned()),
+                params: ManageParams::Json(ping_params),
+            },
+            frame_scope(),
+            None,
+        )
+        .await;
+    match r_frame_outcome {
+        ManageOutcome::Error(err) => assert_eq!(err.code, "unsupported_verb"),
+        other => panic!("expected unsupported_verb from TS for FRAME_VERB, got {other:?}"),
+    }
+
+    let t_frame_outcome = driver
+        .call(
+            "send_hub_frame_verb",
+            json!({ "handle": t1_handle, "peerDeviceHex": r1_id }),
+        )
+        .await
+        .expect("TS send_hub_frame_verb");
+    assert_eq!(t_frame_outcome["result"].as_str(), Some("error"));
+    assert_eq!(t_frame_outcome["code"].as_str(), Some("unsupported_verb"));
+
+    r1.shutdown().await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+#[tokio::test]
+async fn rust_coordinator_relay_fronts_ts_store_to_ts_public_hub() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!(
+            "skipping rust_coordinator_relay_fronts_ts_store_to_ts_public_hub: tsx not present"
+        );
+        return;
+    };
+
+    let driver = Arc::new(TsDriver::spawn(&repo_root, &tsx_bin));
+    let hub = driver
+        .call("start_hub", json!({}))
+        .await
+        .expect("start TS public hub");
+    let hub_handle = hub["handle"].as_str().unwrap().to_owned();
+    let hub_url = hub["url"].as_str().unwrap().to_owned();
+
+    let machine_a_port = free_port().await;
+    let machine_b_port = free_port().await;
+    let errors_r = Arc::new(Mutex::new(Vec::new()));
+    let (r_coord, r_coord_id) = make_rust_hub_node(machine_a_port, hub_url.clone(), &errors_r);
+
+    let ts_joiner = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": machine_a_port,
+                "hubUrl": hub_url,
+                "presenceReadvertiseIntervalMs": 250
+            }),
+        )
+        .await
+        .expect("create ts_joiner");
+    let ts_joiner_handle = ts_joiner["handle"].as_str().unwrap().to_owned();
+    let ts_joiner_id = ts_joiner["peerId"].as_str().unwrap().to_owned();
+
+    let ts_remote = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": machine_b_port,
+                "hubUrl": hub_url,
+                "presenceReadvertiseIntervalMs": 250
+            }),
+        )
+        .await
+        .expect("create ts_remote");
+    let ts_remote_handle = ts_remote["handle"].as_str().unwrap().to_owned();
+    let ts_remote_id = ts_remote["peerId"].as_str().unwrap().to_owned();
+
+    r_coord.init().await.expect("r_coord init");
+    r_coord
+        .register_agent(&RegisterAgentInput {
+            name: "r-coord".to_owned(),
+            harness: "rust".to_owned(),
+            cwd: "/tmp/r-coord".to_owned(),
+            pid: 4201.0,
+            visibility: Visibility::Visible,
+            tags: vec![],
+        })
+        .await
+        .expect("reg r-coord");
+    r_coord
+        .add_trusted_gateway(&ts_remote_id)
+        .await
+        .expect("r_coord trust ts_remote");
+
+    wait_until(
+        || async { r_coord.holds_coordinator_role() && r_coord.relay_offer().is_some() },
+        "Rust coordinator claims role and offers relay",
+    )
+    .await;
+
+    driver
+        .call("init", json!({ "handle": ts_joiner_handle }))
+        .await
+        .expect("ts_joiner init");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_joiner_handle,
+                "name": "ts-joiner",
+                "cwd": "/tmp/ts-joiner",
+                "pid": 4202
+            }),
+        )
+        .await
+        .expect("reg ts-joiner");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_joiner_handle, "deviceId": ts_remote_id }),
+        )
+        .await
+        .expect("ts_joiner trust ts_remote");
+
+    wait_until(
+        || async {
+            r_coord.relay_served_connection_count() == 1
+                && r_coord.relay_routable_client_count() == 1
+        },
+        "TS joiner moves behind Rust coordinator relay",
+    )
+    .await;
+    wait_hub_connections(
+        &driver,
+        &hub_handle,
+        1,
+        "only Rust coordinator uplink stays on TS public hub",
+    )
+    .await;
+
+    driver
+        .call("init", json!({ "handle": ts_remote_handle }))
+        .await
+        .expect("ts_remote init");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_remote_handle,
+                "name": "ts-remote",
+                "cwd": "/tmp/ts-remote",
+                "pid": 4203
+            }),
+        )
+        .await
+        .expect("reg ts-remote");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_remote_handle, "deviceId": r_coord_id }),
+        )
+        .await
+        .expect("ts_remote trust r_coord");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_remote_handle, "deviceId": ts_joiner_id }),
+        )
+        .await
+        .expect("ts_remote trust ts_joiner");
+
+    assert!(r_coord.holds_coordinator_role());
+    let rust_relay_url = r_coord
+        .relay_offer()
+        .expect("r_coord relay offer")
+        .into_iter()
+        .next()
+        .expect("r_coord relay offer URL");
+    assert_eq!(r_coord.relay_served_connection_count(), 1);
+    assert_eq!(r_coord.relay_routable_client_count(), 1);
+    wait_hub_connections(
+        &driver,
+        &hub_handle,
+        2,
+        "TS public hub holds Rust coordinator uplink and TS remote",
+    )
+    .await;
+
+    wait_ts_sees_agent(
+        &driver,
+        &ts_joiner_handle,
+        &ts_remote_id,
+        "ts_joiner discovers ts_remote through Rust relay uplink",
+    )
+    .await;
+    wait_ts_sees_agent(
+        &driver,
+        &ts_remote_handle,
+        &ts_joiner_id,
+        "ts_remote discovers ts_joiner under own ID through Rust relay uplink",
+    )
+    .await;
+
+    let j_to_r = driver
+        .call(
+            "query_version",
+            json!({ "handle": ts_joiner_handle, "deviceId": ts_remote_id }),
+        )
+        .await
+        .expect("ts_joiner query_version ts_remote");
+    assert!(
+        !j_to_r["version"].as_str().unwrap_or("").is_empty(),
+        "expected version from ts_remote, got {j_to_r}"
+    );
+    let r_to_j = driver
+        .call(
+            "query_version",
+            json!({ "handle": ts_remote_handle, "deviceId": ts_joiner_id }),
+        )
+        .await
+        .expect("ts_remote query_version ts_joiner");
+    assert!(
+        !r_to_j["version"].as_str().unwrap_or("").is_empty(),
+        "expected version from ts_joiner, got {r_to_j}"
+    );
+
+    let trace = driver
+        .call(
+            "mesh_trace",
+            json!({ "handle": ts_joiner_handle, "deviceId": ts_remote_id, "timeoutMs": 10_000 }),
+        )
+        .await
+        .expect("ts_joiner mesh_trace ts_remote");
+    assert_eq!(trace["local"]["relayed"].as_bool(), Some(true));
+    assert_eq!(
+        trace["local"]["hubAddress"].as_str(),
+        Some(rust_relay_url.as_str())
+    );
+    assert_eq!(trace["remote"]["relayed"].as_bool(), Some(true));
+    assert_eq!(trace["outcome"]["result"].as_str(), Some("ok"));
+
+    r_coord.shutdown().await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+#[tokio::test]
+async fn ts_coordinator_relay_fronts_rust_store_to_ts_public_hub() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!(
+            "skipping ts_coordinator_relay_fronts_rust_store_to_ts_public_hub: tsx not present"
+        );
+        return;
+    };
+
+    let driver = Arc::new(TsDriver::spawn(&repo_root, &tsx_bin));
+    let hub = driver
+        .call("start_hub", json!({}))
+        .await
+        .expect("start TS public hub");
+    let hub_handle = hub["handle"].as_str().unwrap().to_owned();
+    let hub_url = hub["url"].as_str().unwrap().to_owned();
+
+    let machine_a_port = free_port().await;
+    let machine_b_port = free_port().await;
+
+    let ts_coord = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": machine_a_port,
+                "hubUrl": hub_url,
+                "presenceReadvertiseIntervalMs": 250
+            }),
+        )
+        .await
+        .expect("create ts_coord");
+    let ts_coord_handle = ts_coord["handle"].as_str().unwrap().to_owned();
+    let ts_coord_id = ts_coord["peerId"].as_str().unwrap().to_owned();
+
+    let errors_r = Arc::new(Mutex::new(Vec::new()));
+    let (r_joiner, r_joiner_id) = make_rust_hub_node(machine_a_port, hub_url.clone(), &errors_r);
+
+    let ts_remote = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": machine_b_port,
+                "hubUrl": hub_url,
+                "presenceReadvertiseIntervalMs": 250
+            }),
+        )
+        .await
+        .expect("create ts_remote");
+    let ts_remote_handle = ts_remote["handle"].as_str().unwrap().to_owned();
+    let ts_remote_id = ts_remote["peerId"].as_str().unwrap().to_owned();
+
+    driver
+        .call("init", json!({ "handle": ts_coord_handle }))
+        .await
+        .expect("ts_coord init");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_coord_handle,
+                "name": "ts-coord",
+                "cwd": "/tmp/ts-coord",
+                "pid": 4301
+            }),
+        )
+        .await
+        .expect("reg ts-coord");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_coord_handle, "deviceId": ts_remote_id }),
+        )
+        .await
+        .expect("ts_coord trust ts_remote");
+
+    wait_until(
+        || {
+            let d = Arc::clone(&driver);
+            let h = ts_coord_handle.clone();
+            async move {
+                let Ok(st) = d.call("hub_status", json!({ "handle": h })).await else {
+                    return false;
+                };
+                st["holdsCoordinatorRole"].as_bool() == Some(true)
+                    && st["relayOffer"]
+                        .as_array()
+                        .is_some_and(|arr| !arr.is_empty())
+            }
+        },
+        "TS coordinator claims role and offers relay",
+    )
+    .await;
+
+    r_joiner.init().await.expect("r_joiner init");
+    r_joiner
+        .register_agent(&RegisterAgentInput {
+            name: "r-joiner".to_owned(),
+            harness: "rust".to_owned(),
+            cwd: "/tmp/r-joiner".to_owned(),
+            pid: 4302.0,
+            visibility: Visibility::Visible,
+            tags: vec![],
+        })
+        .await
+        .expect("reg r-joiner");
+    r_joiner
+        .add_trusted_gateway(&ts_remote_id)
+        .await
+        .expect("r_joiner trust ts_remote");
+
+    wait_until(
+        || {
+            let d = Arc::clone(&driver);
+            let h = ts_coord_handle.clone();
+            async move {
+                let Ok(st) = d.call("hub_status", json!({ "handle": h })).await else {
+                    return false;
+                };
+                st["servedConnectionCount"].as_u64() == Some(1)
+                    && st["routableClientCount"].as_u64() == Some(1)
+            }
+        },
+        "Rust joiner moves behind TS coordinator relay",
+    )
+    .await;
+    wait_hub_connections(
+        &driver,
+        &hub_handle,
+        1,
+        "only TS coordinator uplink stays on TS public hub",
+    )
+    .await;
+
+    let coord_status = driver
+        .call("hub_status", json!({ "handle": ts_coord_handle }))
+        .await
+        .expect("ts_coord hub_status");
+    assert_eq!(coord_status["holdsCoordinatorRole"].as_bool(), Some(true));
+    let ts_relay_url = coord_status["relayOffer"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .expect("TS relay offer URL")
+        .to_owned();
+    assert_eq!(r_joiner.hub_url().as_deref(), Some(ts_relay_url.as_str()));
+
+    driver
+        .call("init", json!({ "handle": ts_remote_handle }))
+        .await
+        .expect("ts_remote init");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_remote_handle,
+                "name": "ts-remote-b",
+                "cwd": "/tmp/ts-remote-b",
+                "pid": 4303
+            }),
+        )
+        .await
+        .expect("reg ts-remote-b");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_remote_handle, "deviceId": ts_coord_id }),
+        )
+        .await
+        .expect("ts_remote trust ts_coord");
+    driver
+        .call(
+            "add_trusted_gateway",
+            json!({ "handle": ts_remote_handle, "deviceId": r_joiner_id }),
+        )
+        .await
+        .expect("ts_remote trust r_joiner");
+
+    wait_hub_connections(
+        &driver,
+        &hub_handle,
+        2,
+        "TS public hub holds TS coordinator uplink and TS remote",
+    )
+    .await;
+
+    wait_until(
+        || async {
+            r_joiner
+                .list_agents(&r_joiner_id)
+                .iter()
+                .any(|a| a.id == ts_remote_id)
+        },
+        "r_joiner discovers ts_remote through TS relay uplink",
+    )
+    .await;
+    wait_ts_sees_agent(
+        &driver,
+        &ts_remote_handle,
+        &r_joiner_id,
+        "ts_remote discovers r_joiner under own ID through TS relay uplink",
+    )
+    .await;
+
+    let r_ver = r_joiner.query_version(&ts_remote_id).await;
+    assert_rust_query_version_ok(r_ver, "Rust joiner -> TS remote query_version");
+
+    let t_ver = driver
+        .call(
+            "query_version",
+            json!({ "handle": ts_remote_handle, "deviceId": r_joiner_id }),
+        )
+        .await
+        .expect("TS remote -> Rust joiner query_version");
+    assert!(
+        !t_ver["version"].as_str().unwrap_or("").is_empty(),
+        "expected version from r_joiner, got {t_ver}"
+    );
+
+    let trace = r_joiner
+        .trace_path_result(&ts_remote_id, Some(10_000))
+        .await
+        .expect("r_joiner trace_path_result ts_remote");
+    assert!(trace.local.relayed);
+    assert_eq!(
+        trace.local.hub_address.as_deref(),
+        Some(ts_relay_url.as_str())
+    );
+    assert_eq!(trace.remote.as_ref().map(|r| r.relayed), Some(true));
+    assert!(
+        matches!(trace.outcome, ManageOutcome::Ok(_)),
+        "expected Ok trace outcome, got {:?}",
+        trace.outcome
+    );
+
+    r_joiner.shutdown().await;
     let _ = driver.call("shutdown_all", json!({})).await;
 }
