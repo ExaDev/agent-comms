@@ -1,22 +1,127 @@
-//! Bounded HTTP body parsing, timeouts, and response construction helpers.
+//! Bounded HTTP body parsing, streaming SSE bodies, timeouts, and response builders.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 /// Default maximum time allowed for one non-streaming HTTP request/body (30 seconds).
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
+/// Streaming SSE response body backed by an unbounded/bounded Tokio mpsc channel and
+/// invoking an optional teardown callback on drop (including abrupt client disconnect).
+pub struct SseBodyStream {
+    rx: mpsc::UnboundedReceiver<Bytes>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SseBodyStream {
+    /// Wraps `rx` with a cleanup closure run once when the HTTP response body drops.
+    #[must_use]
+    pub fn new(
+        rx: mpsc::UnboundedReceiver<Bytes>,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            rx,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl fmt::Debug for SseBodyStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseBodyStream").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SseBodyStream {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_drop.take() {
+            cb();
+        }
+    }
+}
+
+impl Body for SseBodyStream {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Hyper HTTP response body supporting both buffered responses and long-lived SSE streams.
+#[derive(Debug)]
+pub enum WebBody {
+    Full(Full<Bytes>),
+    Stream(SseBodyStream),
+}
+
+impl WebBody {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+}
+
+impl Body for WebBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            Self::Full(full) => Pin::new(full).poll_frame(cx),
+            Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(_) => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WebResponseBody {
+    Bytes(Vec<u8>),
+    Stream(SseBodyStream),
+}
+
 /// Neutral HTTP response returned by handlers before conversion into `hyper::Response`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WebResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    body: WebResponseBody,
 }
 
 impl WebResponse {
@@ -26,7 +131,7 @@ impl WebResponse {
         Self {
             status,
             headers: vec![("content-type".to_owned(), content_type.to_owned())],
-            body,
+            body: WebResponseBody::Bytes(body),
         }
     }
 
@@ -49,7 +154,7 @@ impl WebResponse {
         Self {
             status,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: WebResponseBody::Bytes(Vec::new()),
         }
     }
 
@@ -59,7 +164,34 @@ impl WebResponse {
         Self {
             status,
             headers: vec![("location".to_owned(), location.into())],
-            body: Vec::new(),
+            body: WebResponseBody::Bytes(Vec::new()),
+        }
+    }
+
+    /// Creates a `200 OK` server-sent events streaming response.
+    #[must_use]
+    pub fn sse(stream: SseBodyStream) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                (
+                    "content-type".to_owned(),
+                    "text/event-stream; charset=utf-8".to_owned(),
+                ),
+                ("cache-control".to_owned(), "no-store".to_owned()),
+                ("connection".to_owned(), "keep-alive".to_owned()),
+                ("x-accel-buffering".to_owned(), "no".to_owned()),
+            ],
+            body: WebResponseBody::Stream(stream),
+        }
+    }
+
+    /// Returns the buffered body slice when this is a non-streaming response.
+    #[must_use]
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        match &self.body {
+            WebResponseBody::Bytes(b) => Some(b.as_slice()),
+            WebResponseBody::Stream(_) => None,
         }
     }
 
@@ -83,7 +215,7 @@ impl WebResponse {
     /// Converts into a `hyper::Response`, adding `X-Content-Type-Options: nosniff`
     /// and stripping body bytes cleanly when handling `HEAD`.
     #[must_use]
-    pub fn into_hyper_response(self, is_head: bool) -> hyper::Response<Full<Bytes>> {
+    pub fn into_hyper_response(self, is_head: bool) -> hyper::Response<WebBody> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = hyper::Response::builder().status(status);
         let mut saw_nosniff = false;
@@ -107,25 +239,37 @@ impl WebResponse {
         if !saw_nosniff {
             builder = builder.header("x-content-type-options", "nosniff");
         }
-        if !saw_content_length && self.status != 204 && self.status != 304 {
-            builder = builder.header("content-length", self.body.len().to_string());
-        }
 
-        let payload = if is_head {
-            Bytes::new()
-        } else {
-            Bytes::from(self.body)
+        let hyper_body = match self.body {
+            WebResponseBody::Bytes(bytes) => {
+                if !saw_content_length && self.status != 204 && self.status != 304 {
+                    builder = builder.header("content-length", bytes.len().to_string());
+                }
+                if is_head {
+                    WebBody::empty()
+                } else {
+                    WebBody::Full(Full::new(Bytes::from(bytes)))
+                }
+            }
+            WebResponseBody::Stream(stream) => {
+                if is_head {
+                    WebBody::empty()
+                } else {
+                    WebBody::Stream(stream)
+                }
+            }
         };
+
         builder
-            .body(Full::new(payload))
-            .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
+            .body(hyper_body)
+            .unwrap_or_else(|_| hyper::Response::new(WebBody::empty()))
     }
 }
 
 /// Failure reading a bounded HTTP request body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyReadError {
-    TooLarge,
+    TooLarge { max_bytes: usize },
     TimedOut,
     InvalidBody(String),
 }
@@ -135,7 +279,11 @@ impl BodyReadError {
     #[must_use]
     pub fn into_response(self) -> WebResponse {
         match self {
-            Self::TooLarge => WebResponse::json(413, &json!({ "error": "Payload too large" })),
+            Self::TooLarge { max_bytes } => WebResponse::json(
+                413,
+                &json!({ "error": format!("Request body exceeds {max_bytes} bytes") }),
+            )
+            .with_header("connection", "close"),
             Self::TimedOut => WebResponse::json(408, &json!({ "error": "Request timed out" }))
                 .with_header("connection", "close"),
             Self::InvalidBody(_) => {
@@ -171,7 +319,7 @@ pub async fn read_bounded_body(
     if let Some(declared) = content_length
         && declared > max_bytes as u64
     {
-        return Err(BodyReadError::TooLarge);
+        return Err(BodyReadError::TooLarge { max_bytes });
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
@@ -191,7 +339,7 @@ pub async fn read_bounded_body(
             Ok(Some(Ok(frame))) => {
                 if let Ok(chunk) = frame.into_data() {
                     if out.len().saturating_add(chunk.len()) > max_bytes {
-                        return Err(BodyReadError::TooLarge);
+                        return Err(BodyReadError::TooLarge { max_bytes });
                     }
                     out.extend_from_slice(&chunk);
                 }

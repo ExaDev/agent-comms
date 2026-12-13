@@ -7,9 +7,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
+use agent_comms_core::agent_registry::{AgentUpdatePatch, RegisterAgentInput};
+use agent_comms_core::comms_store::{
+    AgentPatch, AsyncCommsStore, CreateRoomOptions, MemberDelivery, RegisterAgentOptions,
+    SendRoomMessageOptions, SentDm, SentRoomMessage, StoreError, StoredIdentityRef,
+};
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
+use agent_comms_core::delivery_engine::{DeliveryEffect, refresh_room_membership};
 use agent_comms_core::election_sessions::ElectionSessionsState;
-use agent_comms_core::gateway_trust::{FileGatewayTrustBackend, GroupKind, Voucher};
+use agent_comms_core::gateway_trust::{
+    FileGatewayTrustBackend, GroupKind, VerifiedMember, Voucher,
+};
 use agent_comms_core::gossip_directory::find_presence_advert;
 use agent_comms_core::gossip_extensions::PRESENCE_READVERTISE_INTERVAL_MS;
 use agent_comms_core::host::Host;
@@ -18,21 +26,36 @@ use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
 use agent_comms_core::lan_web_uis::LanWebUiEntry;
 use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
+use agent_comms_core::mesh_graph::{
+    MeshGraph, TracePathRoute, compute_mesh_graph_from_adverts, format_mesh_trace_result_json,
+    not_connected_trace_result, plan_trace_mesh_path,
+};
 use agent_comms_core::mesh_node::{
     ListenerPolicy, MeshEffect, MeshNode, MeshNodeOptions, QuarantineDecision, TransportEvent,
     decide_quarantined_frame,
 };
 use agent_comms_core::mesh_store_shared::ROOM_TOKEN_LIFETIME_MS;
+use agent_comms_core::naming::{
+    DisplayNameParts, ResolvedNamer, collect_name_parts, merge_self_names,
+};
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
-use agent_comms_core::room_lifecycle::{mint_room_member_grant, plan_create_room};
+use agent_comms_core::room_lifecycle::{LeaveRoomPlan, mint_room_member_grant, plan_create_room};
 use agent_comms_core::room_router::{LegacyRouteAction, RoomRouterDecision, plan_incoming_request};
 use agent_comms_core::send_outcome::{SendOutcome, classify_manage_outcome};
+use agent_comms_core::tool::{
+    CommsContext, CommsTool, CommsToolOptions, MeshOnlyFeatures, ToolHost, ToolNamer, ToolNaming,
+};
+use agent_comms_core::tool_format::{
+    CommsResult, ListenerInfoInput, MeshTraceResultInput, PendingConnectionInput,
+    PendingRoomJoinInput, format_internal_error,
+};
 use agent_comms_core::wire_mesh_bridge::token_data_from_cose_sign1;
+use agent_comms_types::errors::{CODE_INVALID_NAME, CODE_NOT_INVITED, CODE_ROOM_NOT_FOUND};
 use agent_comms_types::{
-    AgentIdentity, AgentStatus, CODE_MINT_FAILED, CommsError, DeliveryEvent, DmMessage,
-    MeshMessage, MeshStatePatch, MeshVisibility, PeerInfo, Room, RoomMessage, RoomType,
-    StreamingBehavior, format_iso_timestamp_ms,
+    AgentIdentity, AgentStatus, CODE_MINT_FAILED, CommsAction, CommsError, DeliveryEvent,
+    DmMessage, MeshMessage, MeshStatePatch, MeshVisibility, MessageDelivery, OrderedMap, PeerInfo,
+    Room, RoomMessage, RoomType, SerialisedState, StreamingBehavior, format_iso_timestamp_ms,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
@@ -246,6 +269,8 @@ struct RuntimeInner {
     clock: Arc<dyn Clock>,
     config: NativeMeshConfig,
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
+    extra_delivery_listeners: StdMutex<Vec<(u64, DeliveryCallback)>>,
+    extra_patch_listeners: StdMutex<Vec<(u64, PatchCallback)>>,
     state: StdMutex<CoreState>,
     hub: Arc<HubSession>,
     relay: Arc<RelayRole>,
@@ -477,6 +502,8 @@ impl NativeMeshNode {
                 clock,
                 config,
                 callbacks,
+                extra_delivery_listeners: StdMutex::new(Vec::new()),
+                extra_patch_listeners: StdMutex::new(Vec::new()),
                 state: StdMutex::new(core_state),
                 hub,
                 relay,
@@ -1190,6 +1217,533 @@ impl NativeMeshNode {
         self.lock_state().node.list_known_devices()
     }
 
+    /// Registers an additional delivery listener invoked alongside [`NativeMeshCallbacks::on_delivery`].
+    pub fn add_delivery_listener(&self, cb: DeliveryCallback) -> u64 {
+        let token = self.lock_state().node.add_delivery_listener();
+        self.inner
+            .extra_delivery_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((token, cb));
+        token
+    }
+
+    /// Unregisters a previously added delivery listener token.
+    pub fn remove_delivery_listener(&self, token: u64) -> bool {
+        self.inner
+            .extra_delivery_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != token);
+        self.lock_state().node.remove_delivery_listener(token)
+    }
+
+    /// Registers an additional state-patch listener invoked alongside [`NativeMeshCallbacks::on_patch`].
+    pub fn add_patch_listener(&self, cb: PatchCallback) -> u64 {
+        let token = self.lock_state().node.add_patch_listener();
+        self.inner
+            .extra_patch_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((token, cb));
+        token
+    }
+
+    /// Unregisters a previously added state-patch listener token.
+    pub fn remove_patch_listener(&self, token: u64) -> bool {
+        self.inner
+            .extra_patch_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != token);
+        self.lock_state().node.remove_patch_listener(token)
+    }
+
+    /// Serialises current mesh store state (`agents`, `rooms`, `messages`, `dms`, `deliveryQueues`).
+    #[must_use]
+    pub fn serialise(&self) -> SerialisedState {
+        self.lock_state().node.serialise()
+    }
+
+    /// Looks up a previously written in-memory agent identity for `(harness, cwd)`.
+    #[must_use]
+    pub fn read_identity(&self, harness: &str, cwd: &str) -> Option<String> {
+        self.lock_state()
+            .node
+            .read_identity(harness, cwd)
+            .map(str::to_owned)
+    }
+
+    /// Writes an in-memory agent identity mapping for `(harness, cwd)`.
+    pub fn write_identity(&self, harness: &str, cwd: &str, id: impl Into<String>) {
+        self.lock_state().node.write_identity(harness, cwd, id);
+    }
+
+    /// Marks `slot` as backed by ephemeral in-memory token records when lock acquisition failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolving the slot path fails.
+    pub fn mark_slot_ephemeral(
+        &self,
+        slot: &agent_comms_core::identity_store::IdentitySlot,
+    ) -> Result<(), String> {
+        let mut state = self.lock_state();
+        let host = state.host.clone();
+        state.node.slot_store.mark_ephemeral(&host, slot)
+    }
+
+    /// Marks `id` offline and emits local room notifications and `AgentOffline` patch effects.
+    pub async fn set_agent_offline(&self, id: &str) {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.set_agent_offline(&host, id)
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+    }
+
+    /// Joins a room held locally (owned or replicated), minting an owner `room:member` token if needed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `ROOM_NOT_FOUND`, `NOT_INVITED`, `AMBIGUOUS_ROOM_NAME`, or `MINT_FAILED`.
+    pub async fn join_room(
+        &self,
+        room_id_or_name: &str,
+        agent_id: &str,
+    ) -> Result<Room, CommsError> {
+        let (room_id, existing, record_invited_leave) = {
+            let state = self.lock_state();
+            let room_id = state.node.resolve_room_id(room_id_or_name)?;
+            let existing = state.node.get_room(&room_id);
+            let record_invited_leave = existing.as_ref().is_some_and(|r| {
+                r.members.iter().any(|m| m == agent_id) || r.r#type != RoomType::Public
+            });
+            (room_id, existing, record_invited_leave)
+        };
+        if let Some(ref existing_room) = existing
+            && existing_room.owner == self.inner.peer_id
+            && agent_id == self.inner.peer_id
+        {
+            let has_token = {
+                let state = self.lock_state();
+                let slot = state.node.options.slot.clone().unwrap_or_else(|| {
+                    agent_comms_core::identity_store::IdentitySlot {
+                        harness: "mesh-node".to_owned(),
+                        cwd: state.node.peer_id.clone(),
+                        dir: None,
+                        data_dir: None,
+                    }
+                });
+                agent_comms_core::identity_store::load_room_tokens(
+                    &state.node.slot_store,
+                    &state.host,
+                    &slot,
+                )
+                .map(|entries| entries.iter().any(|(path, _)| path == &room_id))
+                .unwrap_or(false)
+            };
+            if !has_token {
+                let token = self.mint_room_member_token(&room_id, agent_id).await?;
+                self.store_room_token(&room_id, &token)
+                    .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
+            }
+        }
+        let (room, effects) = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state
+                .node
+                .join_room_local(&host, &room_id, agent_id, record_invited_leave)?
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(room)
+    }
+
+    /// Leaves `room_id_or_name` for `agent_id`, broadcasting updates and destroying empty owner rooms.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_OWNER`.
+    pub async fn leave_room(
+        &self,
+        room_id_or_name: &str,
+        agent_id: &str,
+    ) -> Result<(), CommsError> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            match state.node.plan_leave_room(room_id_or_name, agent_id)? {
+                LeaveRoomPlan::Local {
+                    room_id,
+                    broadcast_agent_upsert,
+                    is_owner,
+                } => state.node.leave_room_local(
+                    &host,
+                    &room_id,
+                    agent_id,
+                    broadcast_agent_upsert,
+                    is_owner,
+                )?,
+                LeaveRoomPlan::Remote { room_id, .. } => state.node.leave_room_local(
+                    &host,
+                    &room_id,
+                    agent_id,
+                    agent_id == self.inner.peer_id,
+                    false,
+                )?,
+            }
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(())
+    }
+
+    /// Invites `target_id` to `room_id_or_name`, broadcasting `RoomUpsert` and delivering `RoomInvite`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_OWNER`.
+    pub async fn invite_to_room(
+        &self,
+        room_id_or_name: &str,
+        target_id: &str,
+        inviter_id: &str,
+    ) -> Result<(), CommsError> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            let (plan, room) =
+                state
+                    .node
+                    .invite_to_room_local(room_id_or_name, target_id, inviter_id)?;
+            let inviter = state.node.get_agent(&host, inviter_id);
+            let from_name = inviter
+                .as_ref()
+                .map_or_else(|| inviter_id.to_owned(), |a| a.name.clone());
+            let from_cwd = inviter.map_or_else(String::new, |a| a.cwd);
+            let room_description = room.description.clone();
+            let mut effects = Vec::new();
+            for dfx in state
+                .node
+                .delivery
+                .broadcast_patch(MeshStatePatch::RoomUpsert { room })
+            {
+                push_delivery_effect(dfx, &mut effects);
+            }
+            effects.extend(state.node.deliver(
+                &host,
+                target_id,
+                DeliveryEvent::RoomInvite {
+                    room: plan.room_id,
+                    room_description,
+                    from: inviter_id.to_owned(),
+                    from_name,
+                    from_cwd,
+                },
+            ));
+            effects
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(())
+    }
+
+    /// Declines an invitation to `room_id_or_name`, broadcasting `RoomUpsert` and notifying owner.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_INVITED`.
+    pub async fn decline_invite(
+        &self,
+        room_id_or_name: &str,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<(), CommsError> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            let room_id = state.node.resolve_room_id(room_id_or_name)?;
+            let mut room = state.node.get_room(&room_id).ok_or_else(|| {
+                CommsError::new(format!("Room {room_id} not found"), CODE_ROOM_NOT_FOUND)
+            })?;
+            if !room.invited.iter().any(|id| id == agent_id) {
+                return Err(CommsError::new(
+                    format!("Agent {agent_id} was not invited to {room_id}"),
+                    CODE_NOT_INVITED,
+                ));
+            }
+            room.version += 1.0;
+            room.invited_leaves.set(agent_id.to_owned(), room.version);
+            refresh_room_membership(&mut room);
+            let owner = room.owner.clone();
+            state.node.delivery.rooms.set(room_id.clone(), room.clone());
+
+            let decliner = state.node.get_agent(&host, agent_id);
+            let agent_name = decliner.map_or_else(|| agent_id.to_owned(), |a| a.name);
+            let mut effects = Vec::new();
+            for dfx in state
+                .node
+                .delivery
+                .broadcast_patch(MeshStatePatch::RoomUpsert { room })
+            {
+                push_delivery_effect(dfx, &mut effects);
+            }
+            effects.extend(state.node.deliver(
+                &host,
+                &owner,
+                DeliveryEvent::InviteDeclined {
+                    room: room_id,
+                    agent: agent_id.to_owned(),
+                    agent_name,
+                    reason: reason.to_owned(),
+                },
+            ));
+            effects
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(())
+    }
+
+    /// Kicks `target_id` from `room_id_or_name`, broadcasting `RoomUpsert` and notifications.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_OWNER`.
+    pub async fn kick_from_room(
+        &self,
+        room_id_or_name: &str,
+        target_id: &str,
+        kicker_id: &str,
+    ) -> Result<(), CommsError> {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            let (room_id, mut effects) =
+                state
+                    .node
+                    .kick_from_room_local(&host, room_id_or_name, target_id, kicker_id)?;
+            if let Some(updated_room) = state.node.get_room(&room_id) {
+                for dfx in state
+                    .node
+                    .delivery
+                    .broadcast_patch(MeshStatePatch::RoomUpsert { room: updated_room })
+                {
+                    push_delivery_effect(dfx, &mut effects);
+                }
+            }
+            effects
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(())
+    }
+
+    /// Destroys a room owned by `agent_id` and broadcasts `RoomDelete`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_OWNER`.
+    pub async fn destroy_room(
+        &self,
+        room_id_or_name: &str,
+        agent_id: &str,
+    ) -> Result<(), CommsError> {
+        let effects = {
+            let mut state = self.lock_state();
+            state.node.destroy_room(room_id_or_name, agent_id)?
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        Ok(())
+    }
+
+    /// Delivers a local/remote [`DeliveryEvent`] to `agent_id` via `MeshNode::deliver`.
+    pub async fn deliver(&self, agent_id: &str, event: DeliveryEvent) {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.deliver(&host, agent_id, event)
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+    }
+
+    /// Sends a room message and returns both the stored message and per-member delivery states.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`MeshNode::send_room_message`] errors.
+    pub async fn send_room_message_with_deliveries(
+        &self,
+        room_id_or_name: &str,
+        from: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        streaming_behavior: Option<StreamingBehavior>,
+    ) -> Result<SentRoomMessage, CommsError> {
+        let (msg, recipients, effects) = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.send_room_message(
+                &host,
+                room_id_or_name,
+                from,
+                content,
+                reply_to,
+                streaming_behavior,
+            )?
+        };
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
+            self.emit_error(&err);
+        }
+        let deliveries = recipients
+            .into_iter()
+            .map(|member| MemberDelivery {
+                member,
+                delivery: MessageDelivery::Delivered,
+            })
+            .collect();
+        Ok(SentRoomMessage {
+            message: msg,
+            deliveries,
+        })
+    }
+
+    /// Computes the mesh connection topology graph from currently gossiped device adverts.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible once backed by `NativeMeshNode`, matching TS `CommsError` result type.
+    pub fn mesh_graph(&self) -> Result<MeshGraph, CommsError> {
+        Ok(compute_mesh_graph_from_adverts(&self.list_known_devices()))
+    }
+
+    /// Traces a direct or hub-relayed path to `target` and formats it as dashboard JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_NAME` if `target` is not a 64-character lowercase hex device ID,
+    /// or `TRACE_FAILED` if path tracing fails.
+    pub async fn mesh_trace(
+        &self,
+        target: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, CommsError> {
+        if device_id_from_hex(target).is_none() {
+            return Err(CommsError::new(
+                format!("Invalid target device ID: {target:?}"),
+                CODE_INVALID_NAME,
+            ));
+        }
+        let has_direct = self.lock_state().peer_sessions.contains_key(target);
+        let hub_connected = self.hub_is_connected();
+        if matches!(
+            plan_trace_mesh_path(has_direct, hub_connected),
+            TracePathRoute::NotConnected
+        ) {
+            return Ok(not_connected_trace_result());
+        }
+        let res = self
+            .trace_path_result(target, timeout_ms)
+            .await
+            .map_err(|msg| CommsError::new(msg, "TRACE_FAILED"))?;
+        Ok(format_mesh_trace_result_json(&res))
+    }
+
+    /// Collects resolved display name parts (`id`, `petname`, `selfName`) visible to `requester_id`.
+    #[must_use]
+    pub fn display_name_parts(&self, requester_id: &str) -> Vec<DisplayNameParts> {
+        let state = self.lock_state();
+        let host = state.host.clone();
+        let petname_pairs = state.node.list_petnames(&host).unwrap_or_default();
+        let mut petnames = OrderedMap::default();
+        for (device, label) in petname_pairs {
+            petnames.set(device.to_ascii_lowercase(), label);
+        }
+        let agents = state.node.list_agents(&host, requester_id);
+        let agent_self_names: Vec<(String, String)> = agents
+            .into_iter()
+            .map(|agent| (agent.id.to_ascii_lowercase(), agent.name))
+            .collect();
+        let self_names = merge_self_names(&[], &agent_self_names);
+        collect_name_parts(&petnames, &self_names)
+    }
+
+    /// Dispatches one strongly-typed [`CommsAction`] through [`CommsTool`], bridging its `?Send`
+    /// async traits cleanly from both `current_thread` and `multi_thread` Tokio runtimes.
+    pub async fn execute_comms_action(
+        &self,
+        ctx: &CommsContext,
+        action: CommsAction,
+    ) -> CommsResult {
+        let handle = tokio::runtime::Handle::current();
+        let node = self.clone();
+        let ctx_owned = ctx.clone();
+        match tokio::task::spawn_blocking(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+                return format_internal_error("failed to create CommsTool worker runtime");
+            };
+            rt.block_on(async move {
+                let store = NativeCommsStoreAdapter {
+                    node: node.clone(),
+                    handle: handle.clone(),
+                };
+                let naming = NativeToolNamingAdapter { node: node.clone() };
+                let features = NativeMeshFeaturesAdapter {
+                    node: node.clone(),
+                    handle: handle.clone(),
+                };
+                let host = NativeToolHost;
+                let tool = CommsTool::new(
+                    &store,
+                    &features,
+                    &host,
+                    CommsToolOptions {
+                        naming: Some(&naming),
+                        ..CommsToolOptions::default()
+                    },
+                );
+                tool.handle(&ctx_owned, action).await
+            })
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => format_internal_error(&format!("CommsTool task failed: {err}")),
+        }
+    }
+
     /// Lists all pending inbound `connect_request` entries awaiting approval.
     #[must_use]
     pub fn list_pending_connections(
@@ -1801,27 +2355,49 @@ impl NativeMeshNode {
     }
 
     fn emit_delivery(&self, agent_id: &str, event: &DeliveryEvent) {
-        let cb = self
+        let primary = self
             .inner
             .callbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .on_delivery
             .clone();
-        if let Some(cb) = cb {
+        let extras: Vec<DeliveryCallback> = self
+            .inner
+            .extra_delivery_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        if let Some(cb) = primary {
+            cb(agent_id, event);
+        }
+        for cb in extras {
             cb(agent_id, event);
         }
     }
 
     fn emit_patch(&self, patch: &MeshStatePatch) {
-        let cb = self
+        let primary = self
             .inner
             .callbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .on_patch
             .clone();
-        if let Some(cb) = cb {
+        let extras: Vec<PatchCallback> = self
+            .inner
+            .extra_patch_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        if let Some(cb) = primary {
+            cb(patch);
+        }
+        for cb in extras {
             cb(patch);
         }
     }
@@ -3363,4 +3939,784 @@ fn check_is_trusted(state: &mut CoreState, device_hex: &str) -> bool {
             device_hex,
         )
         .unwrap_or(false)
+}
+
+fn push_delivery_effect(fx: DeliveryEffect, out: &mut Vec<MeshEffect>) {
+    match fx {
+        DeliveryEffect::DeliverLocally { agent_id, event } => {
+            out.push(MeshEffect::DeliverLocally { agent_id, event });
+        }
+        DeliveryEffect::ScheduleMarkReadTimer {
+            timer_id,
+            message_id,
+            read_by,
+            room,
+        } => out.push(MeshEffect::ScheduleMarkReadTimer {
+            timer_id,
+            message_id,
+            read_by,
+            room,
+        }),
+        DeliveryEffect::CancelMarkReadTimers(ids) => {
+            out.push(MeshEffect::CancelMarkReadTimers(ids));
+        }
+        DeliveryEffect::BroadcastStateUpdate(message) => {
+            out.push(MeshEffect::BroadcastMeshMessage {
+                message,
+                await_after_transport_shutdown: false,
+            });
+        }
+        DeliveryEffect::NotifyPatch(patch) => {
+            out.push(MeshEffect::NotifyPatch(patch));
+        }
+        DeliveryEffect::SendRoomRequest(req) => {
+            out.push(MeshEffect::SendRoomRequest {
+                member_id: req.member_id,
+                room_path: req.room_path,
+                token: req.token,
+                payload: req.payload,
+            });
+        }
+    }
+}
+
+async fn await_on_parent<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T, StoreError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.await
+        .map_err(|_| StoreError::InvalidRecord("mesh runtime task dropped".to_owned()))
+}
+
+fn block_on_parent_sync<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T, StoreError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| StoreError::InvalidRecord("mesh runtime task dropped".to_owned()))
+}
+
+struct NativeCommsStoreAdapter {
+    node: NativeMeshNode,
+    handle: tokio::runtime::Handle,
+}
+
+#[async_trait::async_trait(?Send)]
+impl AsyncCommsStore for NativeCommsStoreAdapter {
+    async fn read_identity(
+        &self,
+        harness: &str,
+        cwd: &str,
+    ) -> Result<Option<StoredIdentityRef>, StoreError> {
+        Ok(self
+            .node
+            .read_identity(harness, cwd)
+            .map(|id| StoredIdentityRef { id }))
+    }
+
+    async fn write_identity(&self, harness: &str, cwd: &str, id: &str) -> Result<(), StoreError> {
+        self.node.write_identity(harness, cwd, id);
+        Ok(())
+    }
+
+    async fn register_agent(
+        &self,
+        opts: RegisterAgentOptions,
+    ) -> Result<AgentIdentity, StoreError> {
+        let node = self.node.clone();
+        let input = RegisterAgentInput {
+            name: opts.name,
+            harness: opts.harness,
+            cwd: opts.cwd,
+            pid: f64::from(opts.pid),
+            visibility: opts.visibility,
+            tags: opts.tags,
+        };
+        await_on_parent(
+            &self.handle,
+            async move { node.register_agent(&input).await },
+        )
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn get_agent(&self, id: &str) -> Result<Option<AgentIdentity>, StoreError> {
+        Ok(self.node.get_agent(id))
+    }
+
+    async fn update_agent(&self, id: &str, patch: AgentPatch) -> Result<AgentIdentity, StoreError> {
+        let node = self.node.clone();
+        let id = id.to_owned();
+        let update_patch = AgentUpdatePatch {
+            name: patch.name,
+            visibility: patch.visibility,
+            status: patch.status,
+            tags: patch.tags,
+            pid: patch.pid.map(f64::from),
+        };
+        await_on_parent(&self.handle, async move {
+            node.update_agent(&id, &update_patch).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn list_agents(&self, requester_id: &str) -> Result<Vec<AgentIdentity>, StoreError> {
+        Ok(self.node.list_agents(requester_id))
+    }
+
+    async fn set_agent_offline(&self, id: &str) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let id = id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.set_agent_offline(&id).await;
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn create_room(&self, opts: CreateRoomOptions) -> Result<Room, StoreError> {
+        let node = self.node.clone();
+        await_on_parent(&self.handle, async move {
+            node.create_room(&opts.name, opts.r#type, &opts.owner, &opts.description)
+                .await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn get_room(&self, id: &str) -> Result<Option<Room>, StoreError> {
+        Ok(self.node.get_room(id))
+    }
+
+    async fn list_rooms(&self, requester_id: &str) -> Result<Vec<Room>, StoreError> {
+        Ok(self.node.list_rooms(requester_id))
+    }
+
+    async fn join_room(&self, room_id: &str, agent_id: &str) -> Result<Room, StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.join_room(&room_id, &agent_id).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn leave_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.leave_room(&room_id, &agent_id).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn invite_to_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        inviter_id: &str,
+    ) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let target_id = target_id.to_owned();
+        let inviter_id = inviter_id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.invite_to_room(&room_id, &target_id, &inviter_id).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn decline_invite(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let reason = reason.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.decline_invite(&room_id, &agent_id, &reason).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn kick_from_room(
+        &self,
+        room_id: &str,
+        target_id: &str,
+        kicker_id: &str,
+    ) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let target_id = target_id.to_owned();
+        let kicker_id = kicker_id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.kick_from_room(&room_id, &target_id, &kicker_id).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn destroy_room(&self, room_id: &str, agent_id: &str) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        await_on_parent(&self.handle, async move {
+            node.destroy_room(&room_id, &agent_id).await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn send_room_message(
+        &self,
+        room_id: &str,
+        from: &str,
+        content: &str,
+        options: Option<&SendRoomMessageOptions>,
+    ) -> Result<SentRoomMessage, StoreError> {
+        let node = self.node.clone();
+        let room_id = room_id.to_owned();
+        let from = from.to_owned();
+        let content = content.to_owned();
+        let reply_to = options.and_then(|o| o.reply_to.clone());
+        let streaming = options.and_then(|o| o.streaming_behavior);
+        await_on_parent(&self.handle, async move {
+            node.send_room_message_with_deliveries(
+                &room_id,
+                &from,
+                &content,
+                reply_to.as_deref(),
+                streaming,
+            )
+            .await
+        })
+        .await?
+        .map_err(StoreError::Comms)
+    }
+
+    async fn read_room_messages(
+        &self,
+        room_id: &str,
+        since: Option<&str>,
+    ) -> Result<Vec<RoomMessage>, StoreError> {
+        self.node
+            .read_room_messages(room_id, since)
+            .map_err(StoreError::Comms)
+    }
+
+    async fn send_dm(
+        &self,
+        from: &str,
+        to: &str,
+        content: &str,
+        streaming_behavior: Option<StreamingBehavior>,
+    ) -> Result<SentDm, StoreError> {
+        let node = self.node.clone();
+        let from = from.to_owned();
+        let to = to.to_owned();
+        let content = content.to_owned();
+        let msg = await_on_parent(&self.handle, async move {
+            node.send_dm(&from, &to, &content, streaming_behavior).await
+        })
+        .await?
+        .map_err(StoreError::Comms)?;
+        Ok(SentDm {
+            message: msg,
+            delivery: MessageDelivery::Delivered,
+        })
+    }
+
+    async fn deliver(&self, agent_id: &str, event: &DeliveryEvent) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        let agent_id = agent_id.to_owned();
+        let event = event.clone();
+        await_on_parent(&self.handle, async move {
+            node.deliver(&agent_id, event).await;
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn drain_delivery(&self, agent_id: &str) -> Result<Vec<DeliveryEvent>, StoreError> {
+        let node = self.node.clone();
+        let agent_id = agent_id.to_owned();
+        await_on_parent(
+            &self.handle,
+            async move { node.drain_delivery(&agent_id).await },
+        )
+        .await
+    }
+
+    async fn init(&self) -> Result<(), StoreError> {
+        let node = self.node.clone();
+        await_on_parent(&self.handle, async move { node.init().await })
+            .await?
+            .map_err(StoreError::InvalidRecord)
+    }
+}
+
+struct NativeToolNamingAdapter {
+    node: NativeMeshNode,
+}
+
+fn petnames_error_to_store(err: agent_comms_core::petnames::PetnamesError) -> StoreError {
+    match err {
+        agent_comms_core::petnames::PetnamesError::Comms(e) => StoreError::Comms(e),
+        agent_comms_core::petnames::PetnamesError::Host(e) => StoreError::Host(e),
+        agent_comms_core::petnames::PetnamesError::Other(msg) => StoreError::InvalidRecord(msg),
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl ToolNaming for NativeToolNamingAdapter {
+    fn set_petname(&self, device: &str, name: &str) -> Result<String, StoreError> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        state
+            .node
+            .set_petname(&host, device, name)
+            .map_err(petnames_error_to_store)
+    }
+
+    fn clear_petname(&self, device: &str) -> Result<bool, StoreError> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        state
+            .node
+            .clear_petname(&host, device)
+            .map_err(petnames_error_to_store)
+    }
+
+    fn list_petnames(&self) -> Vec<(String, String)> {
+        let state = self.node.lock_state();
+        state.node.list_petnames(&state.host).unwrap_or_default()
+    }
+
+    async fn set_machine_name(&self, _name: Option<&str>) -> Result<Option<String>, StoreError> {
+        Err(StoreError::InvalidRecord(
+            "machine naming is not configured on this runtime handle".to_owned(),
+        ))
+    }
+
+    async fn set_principal_name(&self, _name: Option<&str>) -> Result<Option<String>, StoreError> {
+        Err(StoreError::InvalidRecord(
+            "principal naming is not configured on this runtime handle".to_owned(),
+        ))
+    }
+
+    async fn namer(&self, requester_id: &str) -> Result<Box<dyn ToolNamer>, StoreError> {
+        let state = self.node.lock_state();
+        let host = state.host.clone();
+        let mut petnames = OrderedMap::default();
+        for (dev, label) in state.node.list_petnames(&host).unwrap_or_default() {
+            petnames.set(dev.to_ascii_lowercase(), label);
+        }
+        let agent_names: Vec<(String, String)> = state
+            .node
+            .list_agents(&host, requester_id)
+            .into_iter()
+            .map(|a| (a.id.to_ascii_lowercase(), a.name))
+            .collect();
+        let self_names = merge_self_names(&[], &agent_names);
+        Ok(Box::new(ResolvedNamer::new(petnames, self_names)))
+    }
+}
+
+struct NativeMeshFeaturesAdapter {
+    node: NativeMeshNode,
+    handle: tokio::runtime::Handle,
+}
+
+#[async_trait::async_trait(?Send)]
+impl MeshOnlyFeatures for NativeMeshFeaturesAdapter {
+    async fn add_listener(
+        &self,
+        host: &str,
+        port: f64,
+        policy: &str,
+    ) -> Option<Result<String, StoreError>> {
+        let parsed_policy = match agent_comms_core::mesh_node::parse_listener_policy(policy) {
+            Ok(p) => p,
+            Err(err) => return Some(Err(StoreError::Comms(err))),
+        };
+        let port_u16 = if port.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&port) {
+            port as u16
+        } else {
+            return Some(Err(StoreError::Comms(CommsError::new(
+                format!("Invalid port: {port}"),
+                "INVALID_POLICY",
+            ))));
+        };
+        let node = self.node.clone();
+        let host = host.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.add_listener(&host, port_u16, parsed_policy).await
+        })
+        .await
+        {
+            Ok(Ok(id)) => Some(Ok(id)),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    async fn remove_listener(&self, id: &str) -> Option<Result<(), StoreError>> {
+        let node = self.node.clone();
+        let id = id.to_owned();
+        match await_on_parent(&self.handle, async move { node.remove_listener(&id).await }).await {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn list_listeners(&self) -> Option<Vec<ListenerInfoInput>> {
+        Some(
+            self.node
+                .list_listeners()
+                .iter()
+                .map(ListenerInfoInput::from)
+                .collect(),
+        )
+    }
+
+    async fn accept_connection(&self, connection_id: &str) -> Option<Result<(), StoreError>> {
+        let node = self.node.clone();
+        let connection_id = connection_id.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.accept_connection(&connection_id).await
+        })
+        .await
+        {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    async fn reject_connection(
+        &self,
+        connection_id: &str,
+        reason: &str,
+    ) -> Option<Result<(), StoreError>> {
+        let node = self.node.clone();
+        let connection_id = connection_id.to_owned();
+        let reason = reason.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.reject_connection(&connection_id, &reason).await
+        })
+        .await
+        {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn list_pending_connections(&self) -> Option<Vec<PendingConnectionInput>> {
+        Some(
+            self.node
+                .list_pending_connections()
+                .into_iter()
+                .map(|item| PendingConnectionInput {
+                    connection_id: item.connection_id,
+                    peer_id: item.peer_id,
+                    data_port: item.data_port,
+                    name: item.name,
+                    fingerprint: item.fingerprint,
+                })
+                .collect(),
+        )
+    }
+
+    fn list_pending_room_joins(&self) -> Option<Vec<PendingRoomJoinInput>> {
+        Some(
+            self.node
+                .lock_state()
+                .node
+                .list_pending_room_joins()
+                .into_iter()
+                .map(|item| PendingRoomJoinInput {
+                    room_path: item.room_path,
+                    requester_id: item.requester_id,
+                })
+                .collect(),
+        )
+    }
+
+    async fn connect_to_remote(&self, host: &str, port: f64) -> Option<Result<(), StoreError>> {
+        let port_u16 = if port.is_finite() && (1.0..=f64::from(u16::MAX)).contains(&port) {
+            port as u16
+        } else {
+            return Some(Err(StoreError::InvalidRecord(format!(
+                "Invalid port: {port}"
+            ))));
+        };
+        let node = self.node.clone();
+        let host = host.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.connect_to_remote(&host, port_u16, "", "").await
+        })
+        .await
+        {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    async fn set_visibility(
+        &self,
+        level: MeshVisibility,
+        adapter: Option<&str>,
+    ) -> Option<Result<(), StoreError>> {
+        let node = self.node.clone();
+        let adapter = adapter.map(str::to_owned);
+        match await_on_parent(&self.handle, async move {
+            node.set_visibility(level, adapter.as_deref()).await
+        })
+        .await
+        {
+            Ok(Ok(())) => Some(Ok(())),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn get_visibility(&self) -> Option<MeshVisibility> {
+        Some(self.node.get_visibility(None))
+    }
+
+    fn add_trusted_gateway(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let _ = node.add_trusted_gateway(&hex).await;
+        });
+        Some(())
+    }
+
+    fn remove_trusted_gateway(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let _ = node.remove_trusted_gateway(&hex).await;
+        });
+        Some(())
+    }
+
+    fn list_trusted_gateways(&self) -> Option<Vec<String>> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        Some(state.node.list_trusted_gateways(&host).unwrap_or_default())
+    }
+
+    fn add_trusted_gateway_principal(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let _ = node.add_trusted_gateway_principal(&hex).await;
+        });
+        Some(())
+    }
+
+    fn remove_trusted_gateway_principal(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let effects = {
+                let mut state = node.lock_state();
+                let host = state.host.clone();
+                state
+                    .node
+                    .remove_trusted_gateway_principal(&host, &hex)
+                    .unwrap_or_default()
+            };
+            let _ = node.execute_effects(effects).await;
+        });
+        Some(())
+    }
+
+    fn list_trusted_gateway_principals(&self) -> Option<Vec<String>> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        Some(
+            state
+                .node
+                .list_trusted_gateway_principals(&host)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn add_trusted_gateway_machine(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let _ = node.add_trusted_gateway_machine(&hex).await;
+        });
+        Some(())
+    }
+
+    fn remove_trusted_gateway_machine(&self, device_hex: &str) -> Option<()> {
+        let node = self.node.clone();
+        let hex = device_hex.to_owned();
+        let _ = block_on_parent_sync(&self.handle, async move {
+            let effects = {
+                let mut state = node.lock_state();
+                let host = state.host.clone();
+                state
+                    .node
+                    .remove_trusted_gateway_machine(&host, &hex)
+                    .unwrap_or_default()
+            };
+            let _ = node.execute_effects(effects).await;
+        });
+        Some(())
+    }
+
+    fn list_trusted_gateway_machines(&self) -> Option<Vec<String>> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        Some(
+            state
+                .node
+                .list_trusted_gateway_machines(&host)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn list_verified_members(&self) -> Option<Vec<VerifiedMember>> {
+        let mut state = self.node.lock_state();
+        let host = state.host.clone();
+        Some(state.node.list_verified_members(&host).unwrap_or_default())
+    }
+
+    fn get_user_principal_id(&self) -> Option<String> {
+        self.node
+            .lock_state()
+            .node
+            .get_user_principal_id()
+            .map(str::to_owned)
+    }
+
+    fn get_machine_id(&self) -> Option<String> {
+        self.node
+            .lock_state()
+            .node
+            .get_machine_id()
+            .map(str::to_owned)
+    }
+
+    fn get_cc_peer_version(&self) -> Option<String> {
+        self.node.inner.config.cc_peer_version.clone()
+    }
+
+    async fn query_version(&self, device_id: &str) -> Option<Result<String, String>> {
+        let node = self.node.clone();
+        let device_id = device_id.to_owned();
+        let Ok(outcome) =
+            await_on_parent(
+                &self.handle,
+                async move { node.query_version(&device_id).await },
+            )
+            .await
+        else {
+            return Some(Err("query_version task dropped".to_owned()));
+        };
+        match outcome {
+            ManageOutcome::Ok(ok) => {
+                let key = "version".to_owned();
+                let version = ok
+                    .extra
+                    .get(&key)
+                    .and_then(|v| match v {
+                        wire_mesh_wire::value::CborValue::Text(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "unknown".to_owned());
+                Some(Ok(version))
+            }
+            ManageOutcome::Error(err) => Some(Err(err.message.unwrap_or(err.code))),
+        }
+    }
+
+    fn list_lan_web_uis(&self) -> Option<Vec<LanWebUiEntry>> {
+        Some(self.node.list_lan_web_uis())
+    }
+
+    fn mesh_graph(&self) -> Option<Result<MeshGraph, StoreError>> {
+        Some(self.node.mesh_graph().map_err(StoreError::Comms))
+    }
+
+    async fn mesh_trace(
+        &self,
+        target: &str,
+        timeout_ms: Option<f64>,
+    ) -> Option<Result<MeshTraceResultInput, StoreError>> {
+        let timeout_u64 = timeout_ms.and_then(|v| {
+            if v.is_finite() && v >= 0.0 {
+                Some(v as u64)
+            } else {
+                None
+            }
+        });
+        let node = self.node.clone();
+        let target = target.to_owned();
+        match await_on_parent(&self.handle, async move {
+            node.mesh_trace(&target, timeout_u64).await
+        })
+        .await
+        {
+            Ok(Ok(val)) => match serde_json::from_value::<MeshTraceResultInput>(val) {
+                Ok(parsed) => Some(Ok(parsed)),
+                Err(err) => Some(Err(StoreError::InvalidRecord(err.to_string()))),
+            },
+            Ok(Err(err)) => Some(Err(StoreError::Comms(err))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+struct NativeToolHost;
+
+#[async_trait::async_trait(?Send)]
+impl ToolHost for NativeToolHost {
+    fn own_package_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+
+    fn wire_mesh_core_version(&self) -> String {
+        "0.0.0".to_owned()
+    }
+
+    fn home_dir_env(&self) -> String {
+        std::env::var("HOME").unwrap_or_default()
+    }
+
+    async fn fetch_pgp_public_key_by_fingerprint(
+        &self,
+        _fingerprint: &str,
+    ) -> Result<String, String> {
+        Err("PGP keyserver lookup is unavailable in the native runtime".to_owned())
+    }
 }

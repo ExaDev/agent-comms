@@ -365,6 +365,230 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       );
       return { ticket: ticket ?? null };
     }
+    case "web_api_sse_interop": {
+      const { pathToFileURL } = await import("node:url");
+      const pathMod = await import("node:path");
+      const repoRoot = process.argv[2];
+      const eventStreamMod = await import(
+        pathToFileURL(
+          pathMod.resolve(repoRoot, "src/bridges/user/web/event-stream.ts"),
+        ).href
+      );
+      const hostedMod = await import(
+        pathToFileURL(
+          pathMod.resolve(repoRoot, "src/bridges/user/web/hosted-dashboard.ts"),
+        ).href
+      );
+      const handshakeMod = await import(
+        pathToFileURL(
+          pathMod.resolve(
+            repoRoot,
+            "src/bridges/user/web/pairing-handshake.ts",
+          ),
+        ).href
+      );
+      const pairingMod = await import(
+        pathToFileURL(
+          pathMod.resolve(repoRoot, "src/bridges/user/web/web-pairing.ts"),
+        ).href
+      );
+
+      const port = Number(params.port);
+      const base = `http://127.0.0.1:${String(port)}`;
+      const ticket = await handshakeMod.acquireTicket(
+        port,
+        params.secret,
+        params.timeoutMs ?? 3000,
+      );
+      if (!ticket) {
+        throw new Error("acquireTicket returned undefined");
+      }
+
+      const nextWithTimeout = async (
+        iter: AsyncIterator<{ id?: string | undefined; event: any }>,
+        ms: number,
+      ) => {
+        return await Promise.race([
+          iter.next(),
+          new Promise<never>((_, reject) => {
+            setTimeout(
+              () => reject(new Error(`SSE timeout after ${ms}ms`)),
+              ms,
+            );
+          }),
+        ]);
+      };
+
+      const hostedAbort = new AbortController();
+      const opened = await eventStreamMod.openEventStream({
+        url: `${base}${eventStreamMod.EVENTS_PATH}`,
+        headers: {
+          origin: hostedMod.HOSTED_DASHBOARD_ORIGIN,
+          [eventStreamMod.TICKET_HEADER]: ticket,
+        },
+        signal: hostedAbort.signal,
+      });
+      if (!opened.session) {
+        throw new Error("hosted stream did not return session header");
+      }
+      const hostedSession = opened.session;
+      const iter1 = opened.events[Symbol.asyncIterator]();
+
+      const firstItem = await nextWithTimeout(iter1, 3000);
+      if (firstItem.done || firstItem.value.event.kind !== "state_sync") {
+        throw new Error(`expected state_sync first, got ${JSON.stringify(firstItem)}`);
+      }
+      if (firstItem.value.id !== undefined) {
+        throw new Error(`state_sync must omit id, got ${firstItem.value.id}`);
+      }
+      if ("deliveryQueues" in firstItem.value.event.state) {
+        throw new Error("state_sync state must omit deliveryQueues");
+      }
+
+      const hostedHeaders = {
+        "content-type": "application/json",
+        origin: hostedMod.HOSTED_DASHBOARD_ORIGIN,
+        [eventStreamMod.SESSION_HEADER]: hostedSession,
+      };
+      const createRes = await fetch(`${base}/api/action`, {
+        method: "POST",
+        headers: hostedHeaders,
+        body: JSON.stringify({
+          action: "create_room",
+          name: "ts-interop-room",
+          type: "public",
+        }),
+      });
+      if (createRes.status !== 200) {
+        throw new Error(`hosted create_room status ${createRes.status}`);
+      }
+      const createJson = await createRes.json();
+      if (createJson.isError) {
+        throw new Error(`hosted create_room isError: ${JSON.stringify(createJson)}`);
+      }
+
+      let lastId: string | undefined;
+      let createdRoomId: string | undefined;
+      for (;;) {
+        const item = await nextWithTimeout(iter1, 3000);
+        if (item.done) {
+          throw new Error("hosted stream ended before room_upsert");
+        }
+        const ev = item.value;
+        if (
+          ev.event.kind === "state_patch" &&
+          ev.event.patch.type === "room_upsert" &&
+          ev.event.patch.room.name === "ts-interop-room"
+        ) {
+          lastId = ev.id;
+          createdRoomId = ev.event.patch.room.id;
+          break;
+        }
+      }
+      if (!lastId || !/^[0-9a-f]{16}\.\d+$/u.test(lastId) || !createdRoomId) {
+        throw new Error(`unexpected patch metadata: lastId=${lastId} roomId=${createdRoomId}`);
+      }
+
+      const sendRes = await fetch(`${base}/api/action`, {
+        method: "POST",
+        headers: hostedHeaders,
+        body: JSON.stringify({
+          action: "send",
+          target: createdRoomId,
+          content: "hello-from-ts-hosted",
+        }),
+      });
+      const sendJson = await sendRes.json();
+      if (sendRes.status !== 200 || sendJson.isError) {
+        throw new Error(`hosted send failed: ${sendRes.status} ${JSON.stringify(sendJson)}`);
+      }
+
+      const msgsRes = await fetch(
+        `${base}/api/rooms/${encodeURIComponent(createdRoomId)}/messages`,
+        {
+          headers: {
+            origin: hostedMod.HOSTED_DASHBOARD_ORIGIN,
+            [eventStreamMod.SESSION_HEADER]: hostedSession,
+          },
+        },
+      );
+      if (msgsRes.status !== 200) {
+        throw new Error(`hosted GET room messages failed: ${msgsRes.status}`);
+      }
+      const msgs = (await msgsRes.json()) as { content: string }[];
+      if (!msgs.some((m) => m.content === "hello-from-ts-hosted")) {
+        throw new Error(`hosted messages missing hello-from-ts-hosted: ${JSON.stringify(msgs)}`);
+      }
+
+      // Rotate pairing secret via TS helper: hosted SSE stream must end and stale session must 403.
+      pairingMod.rotatePairingSecret(params.pairingDir);
+      let rotatedStreamEnded = false;
+      for (;;) {
+        const nextEv = await nextWithTimeout(iter1, 3000);
+        if (nextEv.done) {
+          rotatedStreamEnded = true;
+          break;
+        }
+      }
+
+      const staleRes = await fetch(`${base}/api/action`, {
+        method: "POST",
+        headers: hostedHeaders,
+        body: JSON.stringify({ action: "list_rooms" }),
+      });
+
+      // Disconnect + resume test over loopback with Last-Event-ID.
+      const awayRes = await fetch(`${base}/api/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "create_room",
+          name: "ts-interop-while-away",
+          type: "public",
+        }),
+      });
+      if (awayRes.status !== 200) {
+        throw new Error(`loopback away create_room status ${awayRes.status}`);
+      }
+
+      const resumeAbort = new AbortController();
+      const resumed = await eventStreamMod.openEventStream({
+        url: `${base}${eventStreamMod.EVENTS_PATH}`,
+        lastEventId: lastId,
+        signal: resumeAbort.signal,
+      });
+      const iter2 = resumed.events[Symbol.asyncIterator]();
+      let sawStateSyncOnResume = false;
+      let sawAwayRoomReplay = false;
+      const resumeDeadline = Date.now() + 2000;
+      while (Date.now() < resumeDeadline) {
+        const item = await nextWithTimeout(iter2, 2000);
+        if (item.done) break;
+        if (item.value.event.kind === "state_sync") {
+          sawStateSyncOnResume = true;
+        }
+        if (
+          item.value.event.kind === "state_patch" &&
+          item.value.event.patch.type === "room_upsert" &&
+          item.value.event.patch.room.name === "ts-interop-while-away"
+        ) {
+          sawAwayRoomReplay = true;
+          break;
+        }
+      }
+      resumeAbort.abort();
+      await iter2.return?.(undefined);
+
+      return {
+        hasSession: true,
+        roomId: createdRoomId,
+        lastId,
+        rotatedStreamEnded,
+        staleSessionStatus: staleRes.status,
+        sawStateSyncOnResume,
+        sawAwayRoomReplay,
+      };
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -2232,6 +2456,105 @@ async fn rust_web_server_interops_with_ts_pairing_handshake_and_rotation() {
         .as_str()
         .expect("new secret must succeed after TS rotation");
     assert!(handle.tickets().consume(Some(new_ticket)));
+
+    let _ = driver.call("shutdown_all", json!({})).await;
+    handle.close().await;
+}
+
+#[tokio::test]
+async fn rust_web_api_and_sse_interops_with_ts_event_stream_and_actions() {
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping ts_interop web API/SSE: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).unwrap();
+    let root_dir = std::env::temp_dir().join(format!(
+        "agent-comms-ts-web-api-{}",
+        hex_encode_lower(&rand)
+    ));
+    let data_dir = root_dir.join("data");
+    let work_dir = root_dir.join("work");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let _dir_guard = WebDirGuard(root_dir.clone());
+
+    let coord_port = free_port().await;
+    let opts = agent_comms::web::DashboardWebServerOptions {
+        server: agent_comms::web::WebServerOptions {
+            port: Some(0),
+            pairing: agent_comms::web::PairingOptions {
+                dir: Some(data_dir.clone()),
+                sweep_ms: 50,
+                watch_file: true,
+                ..agent_comms::web::PairingOptions::default()
+            },
+            web_console: agent_comms::web::server::WebConsoleMount::Disabled,
+            enable_beacon: false,
+            ..agent_comms::web::WebServerOptions::default()
+        },
+        controller_init: Some(agent_comms::chat_controller::ChatControllerOptions {
+            user_name: "rust-interop".to_owned(),
+            cwd: Some(work_dir.to_string_lossy().into_owned()),
+            data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            coordinator_port: Some(coord_port),
+            hub_url: None,
+            first_contact_port: None,
+            enable_gossip_interval: false,
+            ..agent_comms::chat_controller::ChatControllerOptions::default()
+        }),
+        keepalive_ms: Some(100),
+        ..agent_comms::web::DashboardWebServerOptions::default()
+    };
+
+    let handle = agent_comms::web::create_dashboard_web_server(opts)
+        .await
+        .expect("start native dashboard web server");
+    let port = handle.port();
+    let secret = handle.pairing().current().expect("rust pairing secret");
+    let pairing_dir_str = data_dir.to_str().unwrap().to_owned();
+
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let result = driver
+        .call(
+            "web_api_sse_interop",
+            json!({
+                "port": port,
+                "secret": secret,
+                "pairingDir": pairing_dir_str,
+            }),
+        )
+        .await
+        .expect("ts web_api_sse_interop");
+
+    assert_eq!(result["hasSession"].as_bool(), Some(true), "{result}");
+    assert!(
+        result["roomId"]
+            .as_str()
+            .is_some_and(|s| s.contains('/') && !s.is_empty()),
+        "{result}"
+    );
+    assert!(
+        result["lastId"].as_str().is_some_and(|s| s.contains('.')),
+        "{result}"
+    );
+    assert_eq!(
+        result["rotatedStreamEnded"].as_bool(),
+        Some(true),
+        "{result}"
+    );
+    assert_eq!(result["staleSessionStatus"].as_u64(), Some(403), "{result}");
+    assert_eq!(
+        result["sawStateSyncOnResume"].as_bool(),
+        Some(false),
+        "{result}"
+    );
+    assert_eq!(
+        result["sawAwayRoomReplay"].as_bool(),
+        Some(true),
+        "{result}"
+    );
 
     let _ = driver.call("shutdown_all", json!({})).await;
     handle.close().await;

@@ -54,8 +54,9 @@ pub use relay_server::{
     RELAY_REQUEST_TIMEOUT_MS, RelayServer, RelayServerOptions,
 };
 pub use runtime::{
-    NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, NativeRoomVerbHandler,
-    RoomRequestOrigin, SessionRequestContext,
+    CoordinatorRoleCallback, DeliveryCallback, ErrorCallback, NativeMeshCallbacks,
+    NativeMeshConfig, NativeMeshNode, NativeRoomVerbHandler, PatchCallback, RoomRequestOrigin,
+    SessionRequestContext,
 };
 pub use web_beacon::{
     WEB_BEACON_TYPE, WebBeacon, WebBeaconOptions, WebBeaconPayload, encode_web_beacon_payload,

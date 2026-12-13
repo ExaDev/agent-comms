@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod args;
+pub mod chat_controller;
 pub mod mesh;
 pub mod setup;
 pub mod std_host;

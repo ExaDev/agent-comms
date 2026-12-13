@@ -170,6 +170,148 @@ pub fn not_connected_trace_result() -> Value {
     })
 }
 
+fn parse_device_id_value(val: &Value) -> Option<DeviceId> {
+    if let Some(hex) = val.as_str() {
+        return wire_mesh_core::domain::room_path::device_id_from_hex(hex);
+    }
+    if let Some(arr) = val.as_array()
+        && arr.len() == 32
+    {
+        let mut bytes = [0u8; 32];
+        for (slot, item) in bytes.iter_mut().zip(arr.iter()) {
+            let num = item.as_u64()?;
+            *slot = u8::try_from(num).ok()?;
+        }
+        return Some(DeviceId(bytes));
+    }
+    None
+}
+
+/// Assembles a [`MeshGraph`] from `(device_hex, raw_advert_json)` tuples (native `MeshNode::list_known_devices` output).
+#[must_use]
+pub fn compute_mesh_graph_from_adverts(known_devices: &[(String, Value)]) -> MeshGraph {
+    let mut directory = Vec::with_capacity(known_devices.len());
+    for (device_hex, advert) in known_devices {
+        let Some(device) = wire_mesh_core::domain::room_path::device_id_from_hex(device_hex)
+            .or_else(|| advert.get("device").and_then(parse_device_id_value))
+        else {
+            continue;
+        };
+
+        let mut direct = Vec::new();
+        let mut relayed = Vec::new();
+        if let Some(topo) = advert
+            .get(TOPOLOGY_PEERS_GOSSIP_KEY)
+            .and_then(Value::as_object)
+        {
+            if let Some(items) = topo.get("direct").and_then(Value::as_array)
+                && items.iter().all(|v| parse_device_id_value(v).is_some())
+            {
+                direct = items.iter().filter_map(parse_device_id_value).collect();
+            }
+            if let Some(items) = topo.get("relayed").and_then(Value::as_array) {
+                let mut valid = true;
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(obj) = item.as_object() else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(dev) = obj.get("device").and_then(parse_device_id_value) else {
+                        valid = false;
+                        break;
+                    };
+                    let via = match obj.get("via") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match parse_device_id_value(v) {
+                            Some(id) => Some(id),
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        },
+                    };
+                    parsed.push(RelayedPeer { device: dev, via });
+                }
+                if valid {
+                    relayed = parsed;
+                }
+            }
+        }
+        directory.push(build_topology_directory_entry(device, direct, relayed));
+    }
+    compute_mesh_graph(&directory)
+}
+
+fn cbor_value_to_json(val: &CborValue) -> Value {
+    match val {
+        CborValue::Null => Value::Null,
+        CborValue::Bool(b) => Value::Bool(*b),
+        CborValue::Int(i) => Value::Number((*i).into()),
+        CborValue::UInt(u) => Value::Number((*u).into()),
+        CborValue::Bytes(b) => Value::Array(b.iter().map(|v| Value::Number((*v).into())).collect()),
+        CborValue::Text(s) => Value::String(s.clone()),
+        CborValue::Array(arr) => Value::Array(arr.iter().map(cbor_value_to_json).collect()),
+        CborValue::Map(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map.iter() {
+                if let CborValue::Text(s) = k {
+                    obj.insert(s.clone(), cbor_value_to_json(v));
+                }
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Converts a `wire_mesh_core::domain::path_trace::PathTraceResult` into the TS `MeshTraceResult` JSON object.
+#[must_use]
+pub fn format_mesh_trace_result_json(
+    result: &wire_mesh_core::domain::path_trace::PathTraceResult,
+) -> Value {
+    let mut local = serde_json::Map::new();
+    local.insert("relayed".to_owned(), Value::Bool(result.local.relayed));
+    if let Some(addr) = &result.local.hub_address {
+        local.insert("hubAddress".to_owned(), Value::String(addr.clone()));
+    }
+
+    let mut root = serde_json::Map::new();
+    root.insert("rttMs".to_owned(), Value::Number(result.rtt_ms.into()));
+    root.insert("local".to_owned(), Value::Object(local));
+
+    if let Some(remote) = &result.remote {
+        let mut r_obj = serde_json::Map::new();
+        r_obj.insert("relayed".to_owned(), Value::Bool(remote.relayed));
+        if let Some(addr) = &remote.hub_address {
+            r_obj.insert("hubAddress".to_owned(), Value::String(addr.clone()));
+        }
+        root.insert("remote".to_owned(), Value::Object(r_obj));
+    }
+
+    let outcome_val = match &result.outcome {
+        wire_mesh_wire::management::ManageOutcome::Ok(ok) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("result".to_owned(), Value::String("ok".to_owned()));
+            for (k, v) in ok.extra.iter() {
+                obj.insert(k.clone(), cbor_value_to_json(v));
+            }
+            Value::Object(obj)
+        }
+        wire_mesh_wire::management::ManageOutcome::Error(err) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("result".to_owned(), Value::String("error".to_owned()));
+            obj.insert("code".to_owned(), Value::String(err.code.clone()));
+            if let Some(msg) = &err.message {
+                obj.insert("message".to_owned(), Value::String(msg.clone()));
+            }
+            Value::Object(obj)
+        }
+    };
+    root.insert("outcome".to_owned(), outcome_val);
+
+    Value::Object(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +356,74 @@ mod tests {
             handle_path_trace_request(false, Some("wss://hub.example/")),
             json!({ "result": "ok", "relayed": false })
         );
+    }
+
+    #[test]
+    fn compute_graph_from_adverts_supports_hex_and_byte_arrays() {
+        let a_hex = "aa".repeat(32);
+        let b_hex = "bb".repeat(32);
+        let c_bytes: Vec<u8> = vec![0xcc; 32];
+        let advert = json!({
+            "device": a_hex,
+            "topology/peers": {
+                "direct": [b_hex],
+                "relayed": [{ "device": c_bytes, "via": b_hex }]
+            }
+        });
+        let graph = compute_mesh_graph_from_adverts(&[(a_hex.clone(), advert)]);
+        assert_eq!(graph.nodes, vec![a_hex, b_hex, "cc".repeat(32)]);
+        assert_eq!(graph.edges.len(), 2);
+    }
+
+    #[test]
+    fn format_mesh_trace_result_serializes_ok_and_error() {
+        use wire_mesh_core::domain::path_trace::{
+            PathTraceLocal, PathTraceRemote, PathTraceResult,
+        };
+        use wire_mesh_wire::management::{ManageError, ManageOk, ManageOutcome};
+
+        let mut extra = CanonicalMap::new();
+        let _ = extra.insert("relayed".to_owned(), CborValue::Bool(true));
+        let _ = extra.insert(
+            "hub-address".to_owned(),
+            CborValue::Text("wss://hub.example/".to_owned()),
+        );
+        let ok_res = PathTraceResult {
+            rtt_ms: 17,
+            local: PathTraceLocal {
+                relayed: true,
+                hub_address: Some("wss://hub.local/".to_owned()),
+            },
+            remote: Some(PathTraceRemote {
+                relayed: false,
+                hub_address: None,
+            }),
+            outcome: ManageOutcome::Ok(ManageOk { extra }),
+        };
+        let encoded_ok = format_mesh_trace_result_json(&ok_res);
+        assert_eq!(encoded_ok["rttMs"], 17);
+        assert_eq!(encoded_ok["local"]["relayed"], true);
+        assert_eq!(encoded_ok["local"]["hubAddress"], "wss://hub.local/");
+        assert_eq!(encoded_ok["remote"]["relayed"], false);
+        assert_eq!(encoded_ok["outcome"]["result"], "ok");
+        assert_eq!(encoded_ok["outcome"]["hub-address"], "wss://hub.example/");
+
+        let err_res = PathTraceResult {
+            rtt_ms: 0,
+            local: PathTraceLocal {
+                relayed: false,
+                hub_address: None,
+            },
+            remote: None,
+            outcome: ManageOutcome::Error(ManageError {
+                code: "not_connected".to_owned(),
+                message: Some("offline".to_owned()),
+            }),
+        };
+        let encoded_err = format_mesh_trace_result_json(&err_res);
+        assert_eq!(encoded_err["outcome"]["result"], "error");
+        assert_eq!(encoded_err["outcome"]["code"], "not_connected");
+        assert_eq!(encoded_err["outcome"]["message"], "offline");
+        assert!(encoded_err.get("remote").is_none());
     }
 }

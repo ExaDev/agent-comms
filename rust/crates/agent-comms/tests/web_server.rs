@@ -1071,24 +1071,26 @@ async fn request_408_header_timeout_and_413_payload_limits() {
     );
     assert!(text.contains("{\"error\":\"Request timed out\"}"));
 
-    // 2. Oversized declared Content-Length -> 413 Payload too large.
+    // 2. Oversized declared Content-Length -> 413 Request body exceeds 64 bytes.
     let over_declared = http_request("POST", port, "/api/action", &[], &[b'x'; 128]).await;
     assert_eq!(over_declared.status, 413);
+    assert_eq!(over_declared.header("connection"), Some("close"));
     assert_eq!(
         serde_json::from_str::<Value>(over_declared.body_str()).unwrap()["error"],
-        "Payload too large"
+        "Request body exceeds 64 bytes"
     );
 
-    // 3. Oversized Transfer-Encoding: chunked body -> 413 Payload too large.
+    // 3. Oversized Transfer-Encoding: chunked body -> 413 Request body exceeds 64 bytes.
     let chunked_req = format!(
         "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n{}\r\n0\r\n\r\n",
         "y".repeat(80)
     );
     let over_chunked = send_raw_http(port, chunked_req.as_bytes()).await;
     assert_eq!(over_chunked.status, 413);
+    assert_eq!(over_chunked.header("connection"), Some("close"));
     assert_eq!(
         serde_json::from_str::<Value>(over_chunked.body_str()).unwrap()["error"],
-        "Payload too large"
+        "Request body exceeds 64 bytes"
     );
 
     // 4. Within bound -> 200.

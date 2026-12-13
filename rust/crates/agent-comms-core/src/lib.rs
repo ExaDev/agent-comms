@@ -94,6 +94,7 @@ pub mod tool_format;
 pub mod user_identity;
 pub mod version_report;
 pub mod web_access;
+pub mod web_events;
 pub mod web_pairing;
 pub mod wire_mesh_bridge;
 pub mod wire_protocol;

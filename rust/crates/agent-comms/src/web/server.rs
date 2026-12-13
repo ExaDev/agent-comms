@@ -17,9 +17,7 @@ use agent_comms_core::web_pairing::{
     PAIRING_PAGE_PATH, ROTATION_SWEEP_MS, pairing_page_html, probe_identity_json,
 };
 use async_trait::async_trait;
-use bytes::Bytes;
 use http::HeaderMap;
-use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -39,7 +37,7 @@ use crate::web::pairing::{
     HostedSessions, PairingSecretError, PairingSecretStore, PairingTicketBook,
 };
 use crate::web::request_handling::{
-    DEFAULT_REQUEST_TIMEOUT_MS, RAW_HEADER_TIMEOUT_RESPONSE, WebResponse,
+    DEFAULT_REQUEST_TIMEOUT_MS, RAW_HEADER_TIMEOUT_RESPONSE, WebBody, WebResponse,
 };
 
 const LAST_EVENT_ID_HEADER: &str = "last-event-id";
@@ -73,6 +71,8 @@ pub struct WebRequestContext {
     pub sessions: Arc<HostedSessions>,
     pub tickets: Arc<PairingTicketBook>,
     pub pairing: Arc<PairingSecretStore>,
+    pub shutdown: Arc<Notify>,
+    pub closed: Arc<AtomicBool>,
 }
 
 /// Extension hook allowing Wave 12+ routes (`/api/events`, `/api/agents`, etc.) to plug
@@ -235,7 +235,7 @@ struct ServerState {
     active_hello_sockets: Arc<AtomicUsize>,
     api_handler: Option<Arc<dyn WebApiHandler>>,
     shutdown: Arc<Notify>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 /// Running native web server handle. Call [`Self::close`] for deterministic shutdown.
@@ -438,7 +438,7 @@ pub async fn start_web_server(
         active_hello_sockets: Arc::new(AtomicUsize::new(0)),
         api_handler: options.api_handler,
         shutdown: Arc::clone(&shutdown),
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
     });
 
     announce_urls(&state, bound.port, access_token.as_deref());
@@ -564,6 +564,7 @@ async fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
 }
 
 async fn serve_connection(stream: TcpStream, peer_addr: SocketAddr, state: Arc<ServerState>) {
+    let _ = stream.set_nodelay(true);
     let remote_ip = peer_addr.ip().to_string();
     let io = SharedTcpIo::new(stream);
     let io_watchdog = io.clone();
@@ -664,7 +665,7 @@ fn raw_request_target(req: &hyper::Request<Incoming>) -> Result<String, ()> {
         return Err(());
     }
     let pq = req.uri().path_and_query().map_or("/", |v| v.as_str());
-    if !pq.starts_with('/') {
+    if !pq.starts_with('/') || pq.starts_with("//") {
         return Err(());
     }
     Ok(pq.to_owned())
@@ -674,7 +675,7 @@ async fn handle_request(
     req: hyper::Request<Incoming>,
     remote_address: &str,
     state: Arc<ServerState>,
-) -> hyper::Response<Full<Bytes>> {
+) -> hyper::Response<WebBody> {
     let is_head = *req.method() == http::Method::HEAD;
     let Ok(raw_target) = raw_request_target(&req) else {
         return WebResponse::json(400, &json!({ "error": "Bad request" }))
@@ -730,7 +731,7 @@ async fn handle_ws_upgrade(
     raw_target: &str,
     remote_address: &str,
     state: Arc<ServerState>,
-) -> hyper::Response<Full<Bytes>> {
+) -> hyper::Response<WebBody> {
     let decision = state.policy.authorise_http(
         req.method().as_str(),
         raw_target,
@@ -797,8 +798,8 @@ async fn handle_ws_upgrade(
         .header("upgrade", "websocket")
         .header("connection", "Upgrade")
         .header("sec-websocket-accept", accept)
-        .body(Full::new(Bytes::new()))
-        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
+        .body(WebBody::empty())
+        .unwrap_or_else(|_| hyper::Response::new(WebBody::empty()))
 }
 
 fn preflight_response() -> WebResponse {
@@ -883,6 +884,8 @@ async fn route_admitted_request(
             sessions: Arc::clone(&state.sessions),
             tickets: Arc::clone(&state.tickets),
             pairing: Arc::clone(&state.pairing),
+            shutdown: Arc::clone(&state.shutdown),
+            closed: Arc::clone(&state.closed),
         };
         if let Some(resp) = handler.handle(ctx, req).await {
             return resp;
