@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+agent-comms-cc-peer.workspace = true
 agent-comms-core.workspace = true
 agent-comms-types.workspace = true
 async-trait.workspace = true
@@ -34,7 +35,6 @@ wire-mesh-wire.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-agent-comms-cc-peer.workspace = true
 p256.workspace = true
 
 [lints]

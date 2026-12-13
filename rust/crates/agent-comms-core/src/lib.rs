@@ -14,6 +14,7 @@ pub mod bind_retry;
 pub mod bridge;
 pub mod bridge_pure;
 pub mod capability_ask;
+pub mod cc_peer_bridge;
 pub mod claude_command;
 pub mod comms_store;
 pub mod connection_approval;

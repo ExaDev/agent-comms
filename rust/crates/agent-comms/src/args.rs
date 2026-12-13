@@ -2,6 +2,8 @@
 
 use agent_comms_core::default_command::resolve_default_command;
 
+use crate::cc_peer::alias_worker::ALIAS_WORKER_ARG;
+
 /// Top-level usage lines printed to stdout when an unknown command is given.
 pub const CLI_USAGE_LINES: [&str; 2] = [
     "Usage: agent-comms [setup|status|remove|bridge <id>|chat|send|dm|rooms|agents|read|account <export|import|invite|join>|pairing rotate]",
@@ -28,6 +30,7 @@ pub enum CliCommand {
     AccountExport { file: String },
     AccountImport { file: String },
     AccountUsageError,
+    InternalCcPeerAliasWorker,
     UsageError,
 }
 
@@ -35,6 +38,9 @@ pub enum CliCommand {
 /// [`resolve_default_command`].
 #[must_use]
 pub fn parse_cli_args(raw_args: &[String], stdin_is_terminal: bool) -> CliCommand {
+    if raw_args.len() == 1 && raw_args[0] == ALIAS_WORKER_ARG {
+        return CliCommand::InternalCcPeerAliasWorker;
+    }
     let resolved = resolve_default_command(raw_args, stdin_is_terminal);
     match resolved.first().map(String::as_str) {
         None | Some("setup") => CliCommand::Setup,
@@ -101,6 +107,18 @@ mod tests {
         assert_eq!(
             parse_cli_args(&vecs(&["account", "unknown"]), false),
             CliCommand::AccountUsageError
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&[ALIAS_WORKER_ARG]), false),
+            CliCommand::InternalCcPeerAliasWorker
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&[ALIAS_WORKER_ARG]), true),
+            CliCommand::InternalCcPeerAliasWorker
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&[ALIAS_WORKER_ARG, "extra"]), false),
+            CliCommand::UsageError
         );
         assert_eq!(
             parse_cli_args(&vecs(&["bogus"]), true),

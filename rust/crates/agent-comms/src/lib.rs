@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod args;
+pub mod cc_peer;
 pub mod chat_controller;
 pub mod https_client;
 pub mod mesh;
@@ -92,6 +93,9 @@ pub fn run_cli(
                 }
             }
         }
+        CliCommand::InternalCcPeerAliasWorker => {
+            crate::cc_peer::alias_worker::run_alias_worker_stdio()
+        }
         CliCommand::AccountUsageError => {
             let _ = writeln!(stderr, "{ACCOUNT_USAGE}");
             ExitCode::FAILURE
@@ -109,6 +113,9 @@ pub fn run_cli(
 pub fn run_process() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let stdin_is_terminal = std::io::stdin().is_terminal();
+    if parse_cli_args(&raw_args, stdin_is_terminal) == CliCommand::InternalCcPeerAliasWorker {
+        return crate::cc_peer::alias_worker::run_alias_worker_stdio();
+    }
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     run_cli(&raw_args, stdin_is_terminal, &mut stdout, &mut stderr)

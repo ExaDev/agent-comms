@@ -62,6 +62,7 @@ const moduleUrl = (rel: string): string =>
 // Ensure wasm core glue is initialised before constructing any MeshStore.
 await import(moduleUrl("generated/init.node.js"));
 const { MeshStore } = await import(moduleUrl("src/core/mesh-store.ts"));
+const { CommsTool } = await import(moduleUrl("src/core/tool.ts"));
 const { FRAME_VERB, FRAME_SCOPE } = await import(moduleUrl("src/core/wire-mesh-transport.ts"));
 const { MdnsDiscoveryBackend } = await import(moduleUrl("src/core/discovery-mdns.ts"));
 const { startWebBeacon } = await import(moduleUrl("src/bridges/user/web/web-beacon.ts"));
@@ -82,12 +83,15 @@ interface CcPeerEntry {
 }
 
 const stores = new Map<string, StoreEntry>();
+const storeDeliveries = new Map<string, unknown[]>();
+const pendingTools = new Map<string, Promise<unknown>>();
 const hubs = new Map<string, Awaited<ReturnType<typeof realHubOverWs>>>();
 const webBeacons = new Map<string, ReturnType<typeof startWebBeacon>>();
 const mdnsBackends = new Map<string, InstanceType<typeof MdnsDiscoveryBackend>>();
 const httpsServers = new Map<string, https.Server>();
 const ccPeers = new Map<string, CcPeerEntry>();
 let nextHandle = 1;
+let nextPendingTool = 1;
 let nextHubHandle = 1;
 let nextWebBeaconHandle = 1;
 let nextMdnsHandle = 1;
@@ -727,10 +731,76 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       }
       return { ok: true };
     }
+    case "cc_peer_patch_version": {
+      const regFile = path.join(
+        String(params.homeDir),
+        ".claude",
+        "sessions",
+        `${Number(params.pid)}.json`,
+      );
+      const data = JSON.parse(fs.readFileSync(regFile, "utf8")) as Record<string, unknown>;
+      data.version = params.version;
+      if (params.cwd !== undefined) {
+        data.cwd = params.cwd;
+      }
+      if (params.clearCcPeerVersion) {
+        delete data.ccPeerVersion;
+      }
+      fs.writeFileSync(regFile, JSON.stringify(data));
+      return { ok: true };
+    }
+    case "store_attach_delivery_log": {
+      const handle = String(params.handle);
+      const store = getStore(handle);
+      const log: unknown[] = [];
+      storeDeliveries.set(handle, log);
+      store.onDelivery = (_targetId, event) => {
+        log.push(event);
+      };
+      return { ok: true };
+    }
+    case "store_take_deliveries": {
+      const handle = String(params.handle);
+      const log = storeDeliveries.get(handle) ?? [];
+      storeDeliveries.set(handle, []);
+      return log;
+    }
+    case "tool_dm_start": {
+      const store = getStore(params.handle);
+      const tool = new CommsTool(store);
+      const taskId = `task-${nextPendingTool++}`;
+      const p = tool.handle(
+        { agentId: store.peerId, harness: "ts", cwd: "/tmp/ts", pid: process.pid },
+        { action: "dm", target: String(params.target), content: String(params.content) },
+      );
+      pendingTools.set(taskId, p);
+      return { taskId };
+    }
+    case "tool_dm_await": {
+      const taskId = String(params.taskId);
+      const p = pendingTools.get(taskId);
+      if (!p) throw new Error(`unknown pending tool task: ${taskId}`);
+      pendingTools.delete(taskId);
+      return await p;
+    }
+    case "join_room_start": {
+      const store = getStore(params.handle);
+      const taskId = `task-${nextPendingTool++}`;
+      pendingTools.set(taskId, store.joinRoom(String(params.roomId), store.peerId));
+      return { taskId };
+    }
+    case "join_room_await": {
+      const taskId = String(params.taskId);
+      const p = pendingTools.get(taskId);
+      if (!p) throw new Error(`unknown pending join task: ${taskId}`);
+      pendingTools.delete(taskId);
+      return await p;
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
       stores.delete(params.handle);
+      storeDeliveries.delete(String(params.handle));
       return { ok: true };
     }
     case "shutdown_all": {
@@ -755,6 +825,8 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
         await entry.store.shutdown().catch(() => undefined);
       }
       stores.clear();
+      storeDeliveries.clear();
+      pendingTools.clear();
       for (const [, hub] of [...hubs.entries()]) {
         await hub.close().catch(() => undefined);
       }
@@ -1395,7 +1467,7 @@ async fn direction_b_ts_coordinator_accepts_rust_joiner_queries_and_remote_conne
     )
     .await;
 
-    // Bidirectional state_update: Rust creates a room + message, TS receives it.
+    // Bidirectional room sync + wire join + room.send: Rust creates a room, TS joins, Rust sends, TS receives it.
     let rust_room = rust_joiner
         .create_room(
             "rust-joiner-room",
@@ -1405,6 +1477,63 @@ async fn direction_b_ts_coordinator_accepts_rust_joiner_queries_and_remote_conne
         )
         .await
         .expect("rust create room");
+
+    wait_until(
+        || {
+            let driver = Arc::clone(&driver);
+            let h = ts_coord_handle.clone();
+            let room_id = rust_room.id.clone();
+            async move {
+                driver
+                    .call("get_room", json!({ "handle": h, "roomId": room_id }))
+                    .await
+                    .is_ok_and(|v| !v.is_null())
+            }
+        },
+        "TS coordinator sees rust-joiner-room",
+    )
+    .await;
+
+    let join_task_id = driver
+        .call(
+            "join_room_start",
+            json!({ "handle": ts_coord_handle, "roomId": rust_room.id }),
+        )
+        .await
+        .expect("start ts join_room")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    wait_until(
+        || async {
+            rust_joiner
+                .list_pending_room_joins()
+                .iter()
+                .any(|j| j.room_path == rust_room.id && j.requester_id == ts_coord_id)
+        },
+        "Rust sees pending room.join from TS coordinator",
+    )
+    .await;
+    rust_joiner
+        .accept_room_join(&rust_room.id, &ts_coord_id)
+        .expect("accept ts join");
+
+    driver
+        .call("join_room_await", json!({ "taskId": join_task_id }))
+        .await
+        .expect("ts join_room resolves");
+
+    wait_until(
+        || async {
+            rust_joiner
+                .get_room(&rust_room.id)
+                .is_some_and(|r| r.members.iter().any(|m| m == &ts_coord_id))
+        },
+        "Rust records TS coordinator as room member",
+    )
+    .await;
+
     rust_joiner
         .send_room_message(
             &rust_room.id,
@@ -3247,4 +3376,314 @@ async fn rust_cc_peer_protocol_interops_bidirectionally_with_node_cc_peer() {
     let _ = std::fs::remove_file(&rust_sock_path);
     let _ = driver.call("cc_peer_stop", json!({ "id": ts_id })).await;
     let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rust_default_cc_peer_front_interops_with_ts_mesh_peer_and_node_cc_peer() {
+    use agent_comms::cc_peer::{DefaultCcPeerFrontOptions, wire_default_cc_peer_front};
+    use agent_comms_cc_peer::PathConfig;
+    use agent_comms_core::cc_peer_bridge::{CC_PEER_FRONT_PEER_NAME, derive_alias_name};
+    use agent_comms_core::identity_store::IdentitySlot;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping ts_interop front test: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let seq = NEXT_SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_dir = PathBuf::from(format!("/tmp/cc-front-{}-{seq}", std::process::id()));
+    let home_dir = base_dir.join("h");
+    let sock_dir = base_dir.join("s");
+    let data_dir = base_dir.join("d");
+    let coord_cwd = base_dir.join("c");
+    let claude_cwd = base_dir.join("t");
+    for dir in [&home_dir, &sock_dir, &data_dir, &coord_cwd, &claude_cwd] {
+        std::fs::create_dir_all(dir).expect("create temp test dir");
+    }
+    let _guard = TempDirGuard(base_dir);
+
+    let home_str = home_dir.to_string_lossy().into_owned();
+    let sock_str = sock_dir.to_string_lossy().into_owned();
+    let data_str = data_dir.to_string_lossy().into_owned();
+    let claude_cwd_str = claude_cwd.to_string_lossy().into_owned();
+
+    let probe = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind free port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+
+    let host = StdHost::new();
+    let coord_id = generate_identity(&host).expect("generate coordinator identity");
+    let coord_slot = IdentitySlot {
+        harness: "coord-interop".to_owned(),
+        cwd: coord_cwd.to_string_lossy().into_owned(),
+        dir: None,
+        data_dir: Some(data_str.clone()),
+    };
+    let mut cfg = NativeMeshConfig::new(coord_id);
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port: port,
+        first_contact_port: None,
+        slot: Some(coord_slot.clone()),
+        ..MeshNodeOptions::default()
+    };
+    let coord = NativeMeshNode::new(cfg, NativeMeshCallbacks::default()).expect("coord node");
+    coord
+        .mark_slot_ephemeral(&coord_slot)
+        .expect("mark coord slot ephemeral");
+    coord.init().await.expect("init coord");
+    wait_until(|| async { coord.holds_coordinator_role() }, "coord role").await;
+
+    let front_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let front_err_ref = Arc::clone(&front_errors);
+    let front_handle = wire_default_cc_peer_front(
+        &coord,
+        DefaultCcPeerFrontOptions {
+            coordinator_port: port,
+            hub_url: None,
+            poll_interval_ms: 80,
+            cc_peer_path_config: PathConfig {
+                home_dir: Some(home_str.clone()),
+                socket_dir: Some(sock_str.clone()),
+            },
+            data_dir: Some(data_str),
+            worker_exe: Some(PathBuf::from(env!("CARGO_BIN_EXE_agent-comms"))),
+            peer: None,
+            peer_name: CC_PEER_FRONT_PEER_NAME.to_owned(),
+            alias_pool: None,
+            exclude_session: None,
+            on_error: Some(Arc::new(move |msg| {
+                front_err_ref.lock().unwrap().push(msg.to_owned());
+            })),
+        },
+    );
+
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let ts_created = driver
+        .call(
+            "create_store",
+            json!({
+                "coordinatorPort": port,
+            }),
+        )
+        .await
+        .expect("create TS store");
+    let ts_handle = ts_created["handle"].as_str().unwrap().to_owned();
+    let ts_mesh_peer_id = ts_created["peerId"].as_str().unwrap().to_owned();
+    driver
+        .call("init", json!({ "handle": ts_handle }))
+        .await
+        .expect("init TS store");
+    driver
+        .call("store_attach_delivery_log", json!({ "handle": ts_handle }))
+        .await
+        .expect("attach TS delivery log");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_handle,
+                "name": "ts-mesh-peer",
+                "harness": "ts",
+                "cwd": "/tmp/ts-mesh-peer",
+            }),
+        )
+        .await
+        .expect("register TS mesh agent");
+
+    let cc_started = driver
+        .call(
+            "cc_peer_start",
+            json!({
+                "name": "ts-claude-sess",
+                "homeDir": home_str,
+                "socketDir": sock_str,
+                "kind": "interactive",
+            }),
+        )
+        .await
+        .expect("start Node CcPeer session");
+    let cc_id = cc_started["id"].as_str().unwrap().to_owned();
+    let cc_pid = u32::try_from(cc_started["pid"].as_u64().unwrap()).unwrap();
+
+    driver
+        .call(
+            "cc_peer_patch_version",
+            json!({
+                "homeDir": home_str,
+                "pid": cc_pid,
+                "version": "2.1.278",
+                "cwd": claude_cwd_str,
+                "clearCcPeerVersion": true,
+            }),
+        )
+        .await
+        .expect("patch Node CcPeer registry entry to look like Claude Code");
+
+    wait_until(
+        || async { front_handle.front().fronted_pids() == vec![cc_pid] },
+        "Rust DefaultCcPeerFront fronts Node CcPeer session",
+    )
+    .await;
+
+    let fronted_agent_id_cell: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let out = Arc::clone(&fronted_agent_id_cell);
+            async move {
+                let Ok(list) = d.call("list_agents", json!({ "handle": h })).await else {
+                    return false;
+                };
+                if let Some(found) = list
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|a| a["name"] == "ts-claude-sess"))
+                    && let Some(id) = found["id"].as_str()
+                {
+                    *out.lock().unwrap() = id.to_owned();
+                    return true;
+                }
+                false
+            }
+        },
+        "TS MeshStore sees fronted session on shared mesh",
+    )
+    .await;
+    let fronted_agent_id = fronted_agent_id_cell.lock().unwrap().clone();
+
+    let task_id = driver
+        .call(
+            "tool_dm_start",
+            json!({
+                "handle": ts_handle,
+                "target": fronted_agent_id,
+                "content": "hello from ts mesh store",
+            }),
+        )
+        .await
+        .expect("start TS DM")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let accept_line_cell: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    wait_until(
+        || {
+            let d = &driver;
+            let cid = cc_id.clone();
+            let line_out = Arc::clone(&accept_line_cell);
+            async move {
+                let Ok(ev) = d.call("cc_peer_take_events", json!({ "id": cid })).await else {
+                    return false;
+                };
+                for m in ev["messages"].as_array().into_iter().flatten() {
+                    if let Some(body) = m["body"].as_str()
+                        && body.contains("is asking to join ")
+                        && let Some(found) = body.lines().find(|l| l.starts_with("accept "))
+                    {
+                        *line_out.lock().unwrap() = found.to_owned();
+                        return true;
+                    }
+                }
+                false
+            }
+        },
+        "Node CcPeer receives join approval prompt from Rust DefaultCcPeerFront",
+    )
+    .await;
+    let accept_line = accept_line_cell.lock().unwrap().clone();
+
+    driver
+        .call(
+            "cc_peer_send",
+            json!({
+                "id": cc_id,
+                "target": { "name": CC_PEER_FRONT_PEER_NAME },
+                "body": accept_line,
+            }),
+        )
+        .await
+        .expect("Node CcPeer approves first-contact DM");
+
+    let dm_outcome = driver
+        .call("tool_dm_await", json!({ "taskId": task_id }))
+        .await
+        .expect("await TS DM");
+    assert_eq!(dm_outcome["isError"], json!(false), "{dm_outcome}");
+
+    let expected_alias = derive_alias_name(&ts_mesh_peer_id);
+    wait_until(
+        || {
+            let d = &driver;
+            let cid = cc_id.clone();
+            let alias = expected_alias.clone();
+            async move {
+                let Ok(ev) = d.call("cc_peer_take_events", json!({ "id": cid })).await else {
+                    return false;
+                };
+                ev["messages"].as_array().into_iter().flatten().any(|m| {
+                    m["fromName"].as_str() == Some(alias.as_str())
+                        && m["body"]
+                            .as_str()
+                            .is_some_and(|b| b.contains("hello from ts mesh store"))
+                })
+            }
+        },
+        "Node CcPeer receives TS DM via Rust re-exec reply-alias worker",
+    )
+    .await;
+
+    driver
+        .call(
+            "cc_peer_send",
+            json!({
+                "id": cc_id,
+                "target": { "name": expected_alias },
+                "body": "reply from node cc-peer",
+            }),
+        )
+        .await
+        .expect("Node CcPeer replies to Rust alias worker");
+
+    let ts_deliveries: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let acc = Arc::clone(&ts_deliveries);
+            let fronted_id = fronted_agent_id.clone();
+            async move {
+                if let Ok(Value::Array(batch)) = d
+                    .call("store_take_deliveries", json!({ "handle": h }))
+                    .await
+                {
+                    acc.lock().unwrap().extend(batch);
+                }
+                acc.lock().unwrap().iter().any(|ev| {
+                    ev["type"] == "dm"
+                        && ev["message"]["from"] == fronted_id
+                        && ev["message"]["content"] == "reply from node cc-peer"
+                })
+            }
+        },
+        "TS MeshStore receives reply routed back from Node CcPeer through Rust alias worker",
+    )
+    .await;
+
+    front_handle.stop().await;
+    coord.shutdown().await;
+    let _ = driver.call("cc_peer_stop", json!({ "id": cc_id })).await;
+    let _ = driver.call("shutdown_all", json!({})).await;
+    let errs = front_errors.lock().unwrap();
+    assert!(errs.is_empty(), "unexpected front errors: {errs:?}");
 }
