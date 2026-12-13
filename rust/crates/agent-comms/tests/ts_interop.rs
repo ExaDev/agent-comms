@@ -312,6 +312,59 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
       }
       return { ok: true };
     }
+    case "web_open_pairing_secret": {
+      const { pathToFileURL } = await import("node:url");
+      const pathMod = await import("node:path");
+      const mod = await import(
+        pathToFileURL(
+          pathMod.resolve(process.argv[2], "src/bridges/user/web/web-pairing.ts"),
+        ).href
+      );
+      const store = mod.openPairingSecret({ dir: params.dir });
+      return { secret: store.current() };
+    }
+    case "web_rotate_pairing_secret": {
+      const { pathToFileURL } = await import("node:url");
+      const pathMod = await import("node:path");
+      const mod = await import(
+        pathToFileURL(
+          pathMod.resolve(process.argv[2], "src/bridges/user/web/web-pairing.ts"),
+        ).href
+      );
+      mod.rotatePairingSecret(params.dir);
+      return { ok: true };
+    }
+    case "web_probe_hosted": {
+      const res = await fetch(`http://127.0.0.1:${String(params.port)}/api/probe`, {
+        headers: { Origin: "https://exadev.github.io" },
+      });
+      const body = await res.json();
+      return {
+        status: res.status,
+        acao: res.headers.get("access-control-allow-origin"),
+        vary: res.headers.get("vary"),
+        cacheControl: res.headers.get("cache-control"),
+        body,
+      };
+    }
+    case "web_acquire_ticket": {
+      const { pathToFileURL } = await import("node:url");
+      const pathMod = await import("node:path");
+      const mod = await import(
+        pathToFileURL(
+          pathMod.resolve(
+            process.argv[2],
+            "src/bridges/user/web/pairing-handshake.ts",
+          ),
+        ).href
+      );
+      const ticket = await mod.acquireTicket(
+        params.port,
+        params.secret,
+        params.timeoutMs ?? 3000,
+      );
+      return { ticket: ticket ?? null };
+    }
     case "shutdown_store": {
       const store = getStore(params.handle);
       await store.shutdown();
@@ -2024,4 +2077,162 @@ async fn rust_and_ts_mdns_beacon_discovery_interop() {
     rust_mdns.stop().await.expect("rust mdns final stop");
     assert_eq!(rust_mdns.open_socket_count(), 0);
     let _ = driver.call("shutdown_all", json!({})).await;
+}
+
+struct WebDirGuard(PathBuf);
+
+impl Drop for WebDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn rust_web_server_interops_with_ts_pairing_handshake_and_rotation() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping ts_interop web pairing: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).unwrap();
+    let dir_path = std::env::temp_dir().join(format!(
+        "agent-comms-ts-web-pairing-{}",
+        hex_encode_lower(&rand)
+    ));
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let _dir_guard = WebDirGuard(dir_path.clone());
+
+    let opts = agent_comms::web::WebServerOptions {
+        port: Some(0),
+        pairing: agent_comms::web::PairingOptions {
+            dir: Some(dir_path.clone()),
+            watch_file: true,
+            ..agent_comms::web::PairingOptions::default()
+        },
+        web_console: agent_comms::web::server::WebConsoleMount::Disabled,
+        enable_beacon: false,
+        ..agent_comms::web::WebServerOptions::default()
+    };
+
+    let handle = agent_comms::web::start_web_server(opts)
+        .await
+        .expect("start native web server");
+    let port = handle.port();
+    let rust_secret = handle.pairing().current().expect("rust pairing secret");
+
+    // Verify /pair HTML includes the same #pair=<secret> link TS expects.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req =
+            format!("GET /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(resp_str.contains("200 OK"));
+        assert!(resp_str.contains(&format!(
+            "https://exadev.github.io/agent-comms/#pair={rust_secret}"
+        )));
+    }
+
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let dir_str = dir_path.to_str().unwrap().to_owned();
+
+    // 1. TS openPairingSecret agrees with Rust's web-pairing-secret.
+    let opened = driver
+        .call("web_open_pairing_secret", json!({ "dir": dir_str }))
+        .await
+        .expect("ts web_open_pairing_secret");
+    assert_eq!(opened["secret"].as_str(), Some(rust_secret.as_str()));
+
+    // 2. TS fetch with hosted Origin probes Rust GET /api/probe cleanly.
+    let probe = driver
+        .call("web_probe_hosted", json!({ "port": port }))
+        .await
+        .expect("ts web_probe_hosted");
+    assert_eq!(probe["status"].as_u64(), Some(200));
+    assert_eq!(probe["acao"].as_str(), Some("https://exadev.github.io"));
+    assert_eq!(probe["vary"].as_str(), Some("Origin"));
+    assert_eq!(probe["cacheControl"].as_str(), Some("no-store"));
+    assert_eq!(probe["body"]["service"].as_str(), Some("agent-comms"));
+    assert_eq!(probe["body"]["api"].as_str(), Some("dashboard-events/1"));
+
+    // 3. TS real acquireTicket executes /ws/hello HMAC-SHA256 handshake against Rust.
+    let acquired = driver
+        .call(
+            "web_acquire_ticket",
+            json!({ "port": port, "secret": rust_secret }),
+        )
+        .await
+        .expect("ts web_acquire_ticket");
+    let ticket = acquired["ticket"]
+        .as_str()
+        .expect("TS acquireTicket must yield a valid single-use ticket")
+        .to_owned();
+    assert_eq!(ticket.len(), 64);
+    assert!(handle.tickets().consume(Some(&ticket)));
+    assert!(!handle.tickets().consume(Some(&ticket)));
+
+    // 4. TS rotatePairingSecret revokes Rust's active hosted session and rejects old secret.
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_flag = Arc::clone(&revoked);
+    let _session = handle
+        .sessions()
+        .open(move || {
+            revoked_flag.store(true, std::sync::atomic::Ordering::Release);
+        })
+        .expect("open hosted session");
+
+    driver
+        .call("web_rotate_pairing_secret", json!({ "dir": dir_str }))
+        .await
+        .expect("ts web_rotate_pairing_secret");
+
+    wait_until(
+        || {
+            let r = Arc::clone(&revoked);
+            async move { r.load(std::sync::atomic::Ordering::Acquire) }
+        },
+        "rust session revocation after TS secret rotation",
+    )
+    .await;
+
+    let rejected_old = driver
+        .call(
+            "web_acquire_ticket",
+            json!({ "port": port, "secret": rust_secret, "timeoutMs": 600 }),
+        )
+        .await
+        .expect("ts web_acquire_ticket old secret");
+    assert!(
+        rejected_old["ticket"].is_null(),
+        "old secret must be rejected after rotation"
+    );
+
+    let rotated = driver
+        .call("web_open_pairing_secret", json!({ "dir": dir_str }))
+        .await
+        .expect("ts reopen secret");
+    let new_secret = rotated["secret"].as_str().unwrap().to_owned();
+    assert_ne!(new_secret, rust_secret);
+
+    let accepted_new = driver
+        .call(
+            "web_acquire_ticket",
+            json!({ "port": port, "secret": new_secret }),
+        )
+        .await
+        .expect("ts web_acquire_ticket new secret");
+    let new_ticket = accepted_new["ticket"]
+        .as_str()
+        .expect("new secret must succeed after TS rotation");
+    assert!(handle.tickets().consume(Some(new_ticket)));
+
+    let _ = driver.call("shutdown_all", json!({})).await;
+    handle.close().await;
 }

@@ -978,7 +978,7 @@ fn parse_ws_upgrade_key(headers: &str) -> Option<String> {
     }
 }
 
-fn compute_ws_accept(client_key: &str) -> String {
+pub(crate) fn compute_ws_accept(client_key: &str) -> String {
     let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
     input.extend_from_slice(client_key.as_bytes());
     input.extend_from_slice(WS_GUID);

@@ -24,10 +24,15 @@ agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-core = { path = "crates/agent-comms-core" }
 agent-comms-mcp = { path = "crates/agent-comms-mcp" }
 async-trait = { version = "0.1", default-features = false }
+bytes = { version = "1", default-features = false, features = ["std"] }
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.4", default-features = false }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }
+http = { version = "1", default-features = false, features = ["std"] }
+http-body = { version = "1", default-features = false }
+http-body-util = { version = "0.1", default-features = false }
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
 js-sys = { version = "0.3.107", default-features = false }
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }

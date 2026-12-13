@@ -6,6 +6,7 @@ pub mod args;
 pub mod mesh;
 pub mod setup;
 pub mod std_host;
+pub mod web;
 
 use std::io::{IsTerminal as _, Write};
 use std::process::ExitCode;
