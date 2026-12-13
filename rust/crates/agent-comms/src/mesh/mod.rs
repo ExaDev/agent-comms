@@ -13,6 +13,7 @@ pub mod pending_connection;
 pub mod relay_role;
 pub mod relay_server;
 pub mod relay_uplink;
+pub mod room_wire;
 pub mod runtime;
 pub mod udp_shared;
 pub mod web_beacon;

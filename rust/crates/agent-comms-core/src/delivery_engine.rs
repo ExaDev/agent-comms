@@ -1185,13 +1185,17 @@ impl DeliveryEngineCore {
             }
             MeshStatePatch::MessageAdd { room_id, message } => {
                 let mut list = self.messages.get(room_id).cloned().unwrap_or_default();
-                list.push(message.clone());
-                self.messages.set(room_id.clone(), list);
+                if !list.iter().any(|m| m.id == message.id) {
+                    list.push(message.clone());
+                    self.messages.set(room_id.clone(), list);
+                }
             }
             MeshStatePatch::DmAdd { key, message } => {
                 let mut list = self.dms.get(key).cloned().unwrap_or_default();
-                list.push(message.clone());
-                self.dms.set(key.clone(), list);
+                if !list.iter().any(|m| m.id == message.id) {
+                    list.push(message.clone());
+                    self.dms.set(key.clone(), list);
+                }
             }
             MeshStatePatch::Delivery { agent_id, event } => {
                 self.queue_delivery(agent_id, event.clone());

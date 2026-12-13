@@ -24,6 +24,7 @@ use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::message_limits::MAX_MESSAGE_BYTES;
 use agent_comms_core::naming::DisplayNameParts;
 use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::room_path::dm_room_path;
 use agent_comms_core::tool::CommsContext;
 use agent_comms_core::web_access::{HOSTED_DASHBOARD_ORIGIN, SESSION_HEADER, TICKET_HEADER};
 use agent_comms_core::web_events::{
@@ -876,12 +877,22 @@ async fn rest_reads_percent_encoded_routes_hardening_and_all_13_actions() {
     )
     .await;
 
-    let joined = post_action(
-        port,
-        &json!({ "action": "join_room", "room": b_pub.id }),
-        &[],
-    )
-    .await;
+    let join_body = json!({ "action": "join_room", "room": b_pub.id });
+    let (joined, ()) = tokio::join!(post_action(port, &join_body, &[]), async {
+        wait_until(
+            || async {
+                node_b
+                    .list_pending_room_joins()
+                    .iter()
+                    .any(|j| j.room_path == b_pub.id && j.requester_id == alice_id)
+            },
+            "bob sees pending join from alice",
+        )
+        .await;
+        node_b
+            .accept_room_join(&b_pub.id, &alice_id)
+            .expect("bob accepts alice join");
+    });
     assert_eq!(joined.status, 200);
     assert_eq!(joined.json()["isError"], false, "{}", joined.json());
 
@@ -905,7 +916,23 @@ async fn rest_reads_percent_encoded_routes_hardening_and_all_13_actions() {
         "bob sees pub-alpha",
     )
     .await;
-    let bob_join = ctrl_b.join_room(&pub_alpha_id).await;
+    let (bob_join, ()) = tokio::join!(ctrl_b.join_room(&pub_alpha_id), async {
+        wait_until(
+            || async {
+                ctrl_a
+                    .mesh_node()
+                    .list_pending_room_joins()
+                    .iter()
+                    .any(|j| j.room_path == pub_alpha_id && j.requester_id == bob_id)
+            },
+            "alice sees pending join from bob",
+        )
+        .await;
+        ctrl_a
+            .mesh_node()
+            .accept_room_join(&pub_alpha_id, &bob_id)
+            .expect("alice accepts bob join");
+    });
     assert!(!bob_join.is_error, "{}", bob_join.content);
     wait_until(
         || async {
@@ -931,19 +958,9 @@ async fn rest_reads_percent_encoded_routes_hardening_and_all_13_actions() {
     assert_eq!(kicked.status, 200);
     assert_eq!(kicked.json()["isError"], false, "{}", kicked.json());
 
-    // Bob invites alice to bob-priv -> wait for invite -> alice declines invite
-    let _ = node_b.invite_to_room(&b_priv.id, &alice_id, &bob_id).await;
-    wait_until(
-        || async {
-            ctrl_a
-                .get_rooms()
-                .iter()
-                .find(|r| r.id == b_priv.id)
-                .is_some_and(|r| r.invited.iter().any(|m| m == &alice_id))
-        },
-        "alice sees bob-priv invite",
-    )
-    .await;
+    // Bob invites alice to bob-priv -> alice declines invite over wire room.leave
+    let inv_res = node_b.invite_to_room(&b_priv.id, &alice_id, &bob_id).await;
+    assert!(inv_res.is_ok(), "{inv_res:?}");
     let declined = post_action(
         port,
         &json!({
@@ -958,16 +975,27 @@ async fn rest_reads_percent_encoded_routes_hardening_and_all_13_actions() {
     assert_eq!(declined.json()["isError"], false, "{}", declined.json());
 
     // 5. dm
-    let dm_res = post_action(
-        port,
-        &json!({
-            "action": "dm",
-            "target": bob_id,
-            "content": "hello bob dm"
-        }),
-        &[],
-    )
-    .await;
+    let dm_path = dm_room_path(&alice_id, &bob_id).expect("dm path");
+    let dm_body = json!({
+        "action": "dm",
+        "target": bob_id,
+        "content": "hello bob dm"
+    });
+    let (dm_res, ()) = tokio::join!(post_action(port, &dm_body, &[]), async {
+        wait_until(
+            || async {
+                node_b
+                    .list_pending_room_joins()
+                    .iter()
+                    .any(|j| j.room_path == dm_path && j.requester_id == alice_id)
+            },
+            "bob sees pending dm join from alice",
+        )
+        .await;
+        node_b
+            .accept_room_join(&dm_path, &alice_id)
+            .expect("bob accepts dm");
+    });
     assert_eq!(dm_res.status, 200);
     assert_eq!(dm_res.json()["isError"], false, "{}", dm_res.json());
 
@@ -1523,16 +1551,6 @@ async fn sse_stream_resume_gap_pruning_keepalive_delivery_and_hosted_rotation() 
     let inv = ctrl_b.invite(&b_room.id, ctrl_a.agent_id()).await;
     assert!(!inv.is_error, "{}", inv.content);
 
-    wait_until(
-        || async {
-            ctrl_a
-                .get_rooms()
-                .iter()
-                .any(|r| r.id == b_room.id && r.invited.iter().any(|m| m == ctrl_a.agent_id()))
-        },
-        "alice sees bob-sse-room invite",
-    )
-    .await;
     let deliv_frames = s1
         .collect_events_until_idle(Duration::from_millis(150))
         .await;

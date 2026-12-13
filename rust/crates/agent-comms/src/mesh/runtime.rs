@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use agent_comms_core::agent_registry::{AgentUpdatePatch, RegisterAgentInput};
 use agent_comms_core::comms_store::{
-    AgentPatch, AsyncCommsStore, CreateRoomOptions, MemberDelivery, RegisterAgentOptions,
-    SendRoomMessageOptions, SentDm, SentRoomMessage, StoreError, StoredIdentityRef,
+    AgentPatch, AsyncCommsStore, CreateRoomOptions, RegisterAgentOptions, SendRoomMessageOptions,
+    SentDm, SentRoomMessage, StoreError, StoredIdentityRef,
 };
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
-use agent_comms_core::delivery_engine::{DeliveryEffect, refresh_room_membership};
+use agent_comms_core::delivery_engine::DeliveryEffect;
 use agent_comms_core::election_sessions::ElectionSessionsState;
 use agent_comms_core::gateway_trust::{
     FileGatewayTrustBackend, GroupKind, VerifiedMember, Voucher,
@@ -41,7 +41,11 @@ use agent_comms_core::naming::{
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::pgp_keyserver::KEYSERVER_BASE_URL;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
-use agent_comms_core::room_lifecycle::{LeaveRoomPlan, mint_room_member_grant, plan_create_room};
+use agent_comms_core::room_lifecycle::{
+    JoinRoomStartPlan, LeaveRoomPlan, mint_room_member_grant, plan_create_room,
+    plan_decline_invite, plan_destroy_room, plan_kick_from_room,
+};
+use agent_comms_core::room_protocol::PendingRoomRequestQueue;
 use agent_comms_core::room_router::{LegacyRouteAction, RoomRouterDecision, plan_incoming_request};
 use agent_comms_core::send_outcome::{SendOutcome, classify_manage_outcome};
 use agent_comms_core::tool::{
@@ -51,12 +55,12 @@ use agent_comms_core::tool_format::{
     CommsResult, ListenerInfoInput, MeshTraceResultInput, PendingConnectionInput,
     PendingRoomJoinInput, format_internal_error,
 };
-use agent_comms_core::wire_mesh_bridge::token_data_from_cose_sign1;
-use agent_comms_types::errors::{CODE_INVALID_NAME, CODE_NOT_INVITED, CODE_ROOM_NOT_FOUND};
+use agent_comms_core::wire_mesh_bridge::{cose_sign1_from_token_data, token_data_from_cose_sign1};
+use agent_comms_types::errors::CODE_INVALID_NAME;
 use agent_comms_types::{
     AgentIdentity, AgentStatus, CODE_MINT_FAILED, CommsAction, CommsError, DeliveryEvent,
-    DmMessage, MeshMessage, MeshStatePatch, MeshVisibility, MessageDelivery, OrderedMap, PeerInfo,
-    Room, RoomMessage, RoomType, SerialisedState, StreamingBehavior, format_iso_timestamp_ms,
+    DmMessage, MeshMessage, MeshStatePatch, MeshVisibility, OrderedMap, PeerInfo, Room,
+    RoomMessage, RoomType, SerialisedState, StreamingBehavior, format_iso_timestamp_ms,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
@@ -66,7 +70,6 @@ use wire_mesh_core::domain::path_trace::{
     PathTraceLocal, PathTraceResult, TracePath, build_path_trace_command, path_trace_scope,
     trace_path,
 };
-use wire_mesh_core::domain::revocation::RevocationView;
 use wire_mesh_core::domain::room_path::device_id_from_hex;
 use wire_mesh_core::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
 use wire_mesh_core::domain::topology::DirectoryEntry;
@@ -109,6 +112,10 @@ use super::pending_connection::{PendingConnectionEntry, PendingConnections};
 use super::relay_role::{RelayRole, RelayRoleDeps};
 use super::relay_server::{
     ALL_INTERFACES_HOST, RELAY_ADMISSION_TIMEOUT_MS, RELAY_REQUEST_TIMEOUT_MS,
+};
+use super::room_wire::{
+    RoomJoinDecision, SharedRevocationView, directed_payload_to_params,
+    register_default_room_verb_handlers,
 };
 use super::ws_dial;
 
@@ -247,12 +254,12 @@ struct SessionRecord {
     refused: bool,
 }
 
-struct CoreState {
-    host: StdHost,
-    node: MeshNode,
+pub(super) struct CoreState {
+    pub(super) host: StdHost,
+    pub(super) node: MeshNode,
     next_session_id: u64,
     all_sessions: HashMap<u64, SessionRecord>,
-    peer_sessions: HashMap<String, (u64, Arc<Session>)>,
+    pub(super) peer_sessions: HashMap<String, (u64, Arc<Session>)>,
     data_dials: HashMap<String, DialState>,
     election_sessions: ElectionSessionsState,
     election_sending_guards: HashSet<u64>,
@@ -262,6 +269,9 @@ struct CoreState {
     data_listener: Option<Box<dyn ListenGuard>>,
     data_port: u16,
     pending_connections: PendingConnections,
+    pub(super) next_pending_join_seq: u64,
+    pub(super) pending_join_resolvers: HashMap<String, (u64, oneshot::Sender<RoomJoinDecision>)>,
+    pub(super) pending_room_requests: PendingRoomRequestQueue<ManageParams>,
     draining_sessions: HashMap<u64, Arc<Notify>>,
     claim_wait_timer: Option<(u64, AbortHandle)>,
     pending_claim_timers: HashMap<u64, AbortHandle>,
@@ -271,17 +281,18 @@ struct CoreState {
     first_contact: Option<FirstContact>,
 }
 
-struct RuntimeInner {
-    peer_id: String,
+pub(super) struct RuntimeInner {
+    pub(super) peer_id: String,
     wire_transport: Arc<TlsTransport>,
-    wire_identity: Arc<dyn Identity>,
-    clock: Arc<dyn Clock>,
+    pub(super) wire_identity: Arc<dyn Identity>,
+    pub(super) clock: Arc<dyn Clock>,
     config: NativeMeshConfig,
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     extra_delivery_listeners: StdMutex<Vec<(u64, DeliveryCallback)>>,
     extra_patch_listeners: StdMutex<Vec<(u64, PatchCallback)>>,
     state: StdMutex<CoreState>,
-    hub: Arc<HubSession>,
+    pub(super) revocation_view: SharedRevocationView,
+    pub(super) hub: Arc<HubSession>,
     relay: Arc<RelayRole>,
     discovery: Arc<DiscoveryManager>,
 }
@@ -289,7 +300,7 @@ struct RuntimeInner {
 /// Live Tokio + mutual-TLS native peer mesh node wrapping `agent_comms_core::MeshNode`.
 #[derive(Clone)]
 pub struct NativeMeshNode {
-    inner: Arc<RuntimeInner>,
+    pub(super) inner: Arc<RuntimeInner>,
 }
 
 impl Drop for CoreState {
@@ -377,9 +388,16 @@ impl NativeMeshNode {
             stale_probe_timer: None,
             gossip_timer: None,
             first_contact: None,
+            next_pending_join_seq: 1,
+            pending_join_resolvers: HashMap::new(),
+            pending_room_requests: PendingRoomRequestQueue::new(),
         };
 
         let inner = Arc::new_cyclic(|weak: &Weak<RuntimeInner>| {
+            {
+                let mut cb = callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                register_default_room_verb_handlers(&mut cb, weak);
+            }
             let hub_shutdown = {
                 let w = weak.clone();
                 Arc::new(move || {
@@ -425,6 +443,26 @@ impl NativeMeshNode {
                     }
                 })
             };
+            let hub_revocations = {
+                let w = weak.clone();
+                Arc::new(
+                    move |entries: Vec<wire_mesh_wire::management::RevocationEntry>| {
+                        if let Some(i) = w.upgrade() {
+                            let node_handle = NativeMeshNode { inner: i };
+                            tokio::spawn(async move {
+                                for entry in entries {
+                                    if let Err(err) =
+                                        node_handle.record_revocation_entry(&entry).await
+                                    {
+                                        node_handle
+                                            .emit_error(&format!("record hub revocation: {err}"));
+                                    }
+                                }
+                            });
+                        }
+                    },
+                )
+            };
 
             let hub = HubSession::new(HubSessionDeps {
                 own_device: own_wire_device,
@@ -437,6 +475,7 @@ impl NativeMeshNode {
                 is_trusted: hub_is_trusted,
                 admit_directory: hub_admit,
                 on_error: hub_error,
+                on_revocations: hub_revocations,
             });
 
             let relay_adverts = {
@@ -517,10 +556,15 @@ impl NativeMeshNode {
                 hub,
                 relay,
                 discovery,
+                revocation_view: SharedRevocationView::default(),
             }
         });
 
         Ok(Self { inner })
+    }
+
+    pub(super) fn from_inner(inner: Arc<RuntimeInner>) -> Self {
+        Self { inner }
     }
 
     /// Starts the loopback data server, joins or binds the well-known coordinator port,
@@ -566,6 +610,14 @@ impl NativeMeshNode {
                 abort.abort();
             }
             state.data_dials.clear();
+            let pending_keys: Vec<String> = state
+                .pending_join_resolvers
+                .drain()
+                .map(|(k, _)| k)
+                .collect();
+            for key in pending_keys {
+                state.node.pending_room_joins.remove(&key);
+            }
             state.node.shutdown()
         };
         if let Err(err) = self.execute_effects(effects).await {
@@ -619,6 +671,52 @@ impl NativeMeshNode {
     #[must_use]
     pub fn coordinator_claim(&self) -> Option<CoordinatorClaimView> {
         self.lock_state().node.coordinator_claim()
+    }
+
+    /// Returns the configured localhost TCP port on which coordinator discovery runs.
+    #[must_use]
+    pub fn coordinator_port(&self) -> u16 {
+        self.inner.config.node_options.coordinator_port
+    }
+
+    /// Returns the configured relay hub URL option, if any, regardless of current connection state.
+    #[must_use]
+    pub fn configured_hub_url(&self) -> Option<String> {
+        self.inner.config.node_options.hub_url.clone()
+    }
+
+    /// Replaces the primary delivery callback and updates observer presence on [`MeshNode`].
+    pub fn set_on_delivery(&self, cb: Option<DeliveryCallback>) {
+        let has_cb = cb.is_some();
+        self.inner
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_delivery = cb;
+        self.lock_state().node.set_has_on_delivery(has_cb);
+    }
+
+    /// Replaces the coordinator-role transition callback.
+    pub fn set_on_coordinator_role_changed(&self, cb: Option<CoordinatorRoleCallback>) {
+        self.inner
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_coordinator_role_changed = cb;
+    }
+
+    /// Replaces the error reporting callback.
+    pub fn set_on_error(&self, cb: Option<ErrorCallback>) {
+        self.inner
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_error = cb;
+    }
+
+    /// Emits an internal/operational error through the active `on_error` callback or stderr.
+    pub fn report_error(&self, msg: &str) {
+        self.emit_error(msg);
     }
 
     /// Updates the group identity IDs recorded on `MeshNode` and registers proof visibility.
@@ -1124,11 +1222,11 @@ impl NativeMeshNode {
         Ok(room)
     }
 
-    /// Records a room message and broadcasts the `MessageAdd` patch.
+    /// Records and delivers a room message to room members via wire `room.send`.
     ///
     /// # Errors
     ///
-    /// Propagates room/membership/content errors from [`MeshNode::send_room_message`].
+    /// Propagates room/membership/content errors.
     pub async fn send_room_message(
         &self,
         room_id_or_name: &str,
@@ -1137,22 +1235,16 @@ impl NativeMeshNode {
         reply_to: Option<&str>,
         streaming_behavior: Option<StreamingBehavior>,
     ) -> Result<RoomMessage, CommsError> {
-        let (msg, _recipients, effects) = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            state.node.send_room_message(
-                &host,
+        let sent = self
+            .send_room_message_with_deliveries_impl(
                 room_id_or_name,
                 from,
                 content,
                 reply_to,
                 streaming_behavior,
-            )?
-        };
-        if let Err(err) = self.execute_effects(effects).await {
-            self.emit_error(&err);
-        }
-        Ok(msg)
+            )
+            .await?;
+        Ok(sent.message)
     }
 
     /// Reads messages recorded for `room_id_or_name`.
@@ -1170,11 +1262,27 @@ impl NativeMeshNode {
             .read_room_messages(room_id_or_name, since)
     }
 
-    /// Records a direct message and broadcasts `DmAdd`.
+    /// Records and delivers a direct message, returning the message and delivery state.
     ///
     /// # Errors
     ///
-    /// Propagates recipient validation errors from [`MeshNode::send_dm`].
+    /// Propagates recipient validation or transport errors.
+    pub async fn send_dm_with_delivery(
+        &self,
+        from: &str,
+        to: &str,
+        content: &str,
+        streaming_behavior: Option<StreamingBehavior>,
+    ) -> Result<SentDm, CommsError> {
+        self.send_dm_with_delivery_impl(from, to, content, streaming_behavior)
+            .await
+    }
+
+    /// Records and delivers a direct message.
+    ///
+    /// # Errors
+    ///
+    /// Propagates recipient validation or transport errors.
     pub async fn send_dm(
         &self,
         from: &str,
@@ -1182,17 +1290,9 @@ impl NativeMeshNode {
         content: &str,
         streaming_behavior: Option<StreamingBehavior>,
     ) -> Result<DmMessage, CommsError> {
-        let (msg, _route, effects) = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            state
-                .node
-                .send_dm(&host, from, to, content, streaming_behavior)?
-        };
-        if let Err(err) = self.execute_effects(effects).await {
-            self.emit_error(&err);
-        }
-        Ok(msg)
+        self.send_dm_with_delivery(from, to, content, streaming_behavior)
+            .await
+            .map(|sent| sent.message)
     }
 
     /// Drains queued delivery events for `agent_id`.
@@ -1316,69 +1416,102 @@ impl NativeMeshNode {
         }
     }
 
-    /// Joins a room held locally (owned or replicated), minting an owner `room:member` token if needed.
+    /// Joins a room locally or via wire `room.join` with the room's owner.
     ///
     /// # Errors
     ///
-    /// Propagates `ROOM_NOT_FOUND`, `NOT_INVITED`, `AMBIGUOUS_ROOM_NAME`, or `MINT_FAILED`.
+    /// Propagates `ROOM_NOT_FOUND`, `NOT_INVITED`, `AMBIGUOUS_ROOM_NAME`, `MINT_FAILED`, or
+    /// rejection / timeout errors from remote approval.
     pub async fn join_room(
         &self,
         room_id_or_name: &str,
         agent_id: &str,
     ) -> Result<Room, CommsError> {
-        let (room_id, existing, record_invited_leave) = {
+        let mint_owner_room_id = {
             let state = self.lock_state();
-            let room_id = state.node.resolve_room_id(room_id_or_name)?;
-            let existing = state.node.get_room(&room_id);
-            let record_invited_leave = existing.as_ref().is_some_and(|r| {
-                r.members.iter().any(|m| m == agent_id) || r.r#type != RoomType::Public
-            });
-            (room_id, existing, record_invited_leave)
-        };
-        if let Some(ref existing_room) = existing
-            && existing_room.owner == self.inner.peer_id
-            && agent_id == self.inner.peer_id
-        {
-            let has_token = {
-                let state = self.lock_state();
-                let slot = state.node.options.slot.clone().unwrap_or_else(|| {
-                    agent_comms_core::identity_store::IdentitySlot {
-                        harness: "mesh-node".to_owned(),
-                        cwd: state.node.peer_id.clone(),
-                        dir: None,
-                        data_dir: None,
-                    }
-                });
-                agent_comms_core::identity_store::load_room_tokens(
-                    &state.node.slot_store,
-                    &state.host,
-                    &slot,
-                )
-                .map(|entries| entries.iter().any(|(path, _)| path == &room_id))
-                .unwrap_or(false)
-            };
-            if !has_token {
-                let token = self.mint_room_member_token(&room_id, agent_id).await?;
-                self.store_room_token(&room_id, &token)
-                    .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
-            }
-        }
-        let (room, effects) = {
-            let mut state = self.lock_state();
             let host = state.host.clone();
             state
                 .node
-                .join_room_local(&host, &room_id, agent_id, record_invited_leave)?
+                .resolve_room_id(room_id_or_name)
+                .ok()
+                .and_then(|room_id| match state.node.get_room(&room_id) {
+                    Some(ref existing)
+                        if existing.owner == self.inner.peer_id
+                            && agent_id == self.inner.peer_id
+                            && state.node.load_room_token(&host, &room_id).is_none() =>
+                    {
+                        Some(room_id)
+                    }
+                    _ => None,
+                })
         };
-        if !effects.is_empty()
-            && let Err(err) = self.execute_effects(effects).await
-        {
-            self.emit_error(&err);
+        if let Some(room_id) = mint_owner_room_id {
+            let token = self.mint_room_member_token(&room_id, agent_id).await?;
+            self.store_room_token(&room_id, &token)
+                .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
         }
-        Ok(room)
+        enum ResolvedJoin {
+            Remote {
+                room_id: String,
+                owner: String,
+                local_name: String,
+            },
+            Local(Box<Room>, Vec<MeshEffect>),
+        }
+        let resolved = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            let has_room_token = state
+                .node
+                .resolve_room_id(room_id_or_name)
+                .ok()
+                .is_some_and(|rid| state.node.load_room_token(&host, &rid).is_some());
+            match state
+                .node
+                .plan_join_room(room_id_or_name, agent_id, has_room_token)?
+            {
+                JoinRoomStartPlan::Remote {
+                    room_id,
+                    owner,
+                    local_name,
+                } => ResolvedJoin::Remote {
+                    room_id,
+                    owner,
+                    local_name,
+                },
+                JoinRoomStartPlan::Local {
+                    room_id,
+                    record_invited_leave,
+                } => {
+                    let (room, effects) = state.node.join_room_local(
+                        &host,
+                        &room_id,
+                        agent_id,
+                        record_invited_leave,
+                    )?;
+                    ResolvedJoin::Local(Box::new(room), effects)
+                }
+            }
+        };
+        match resolved {
+            ResolvedJoin::Remote {
+                room_id,
+                owner,
+                local_name,
+            } => self.join_remote_room(&room_id, &owner, &local_name).await,
+            ResolvedJoin::Local(room, effects) => {
+                if !effects.is_empty()
+                    && let Err(err) = self.execute_effects(effects).await
+                {
+                    self.emit_error(&err);
+                }
+                Ok(*room)
+            }
+        }
     }
 
-    /// Leaves `room_id_or_name` for `agent_id`, broadcasting updates and destroying empty owner rooms.
+    /// Leaves `room_id_or_name` for `agent_id`, notifying remote owners via `room.leave`
+    /// or updating and revoking local owner rooms.
     ///
     /// # Errors
     ///
@@ -1388,50 +1521,85 @@ impl NativeMeshNode {
         room_id_or_name: &str,
         agent_id: &str,
     ) -> Result<(), CommsError> {
-        let effects = {
+        enum ResolvedLeave {
+            Remote {
+                room_id: String,
+                owner: String,
+            },
+            Local {
+                room_id: String,
+                is_owner: bool,
+                empty_room: bool,
+                effects: Vec<MeshEffect>,
+            },
+        }
+        let resolved = {
             let mut state = self.lock_state();
             let host = state.host.clone();
             match state.node.plan_leave_room(room_id_or_name, agent_id)? {
+                LeaveRoomPlan::Remote { room_id, owner } => {
+                    ResolvedLeave::Remote { room_id, owner }
+                }
                 LeaveRoomPlan::Local {
                     room_id,
                     broadcast_agent_upsert,
                     is_owner,
-                } => state.node.leave_room_local(
-                    &host,
-                    &room_id,
-                    agent_id,
-                    broadcast_agent_upsert,
-                    is_owner,
-                )?,
-                LeaveRoomPlan::Remote { room_id, .. } => state.node.leave_room_local(
-                    &host,
-                    &room_id,
-                    agent_id,
-                    agent_id == self.inner.peer_id,
-                    false,
-                )?,
+                } => {
+                    let effects = state.node.leave_room_local(
+                        &host,
+                        &room_id,
+                        agent_id,
+                        broadcast_agent_upsert,
+                        is_owner,
+                    )?;
+                    let empty_room = state
+                        .node
+                        .get_room(&room_id)
+                        .is_none_or(|room| room.members.is_empty());
+                    ResolvedLeave::Local {
+                        room_id,
+                        is_owner,
+                        empty_room,
+                        effects,
+                    }
+                }
             }
         };
-        if !effects.is_empty()
-            && let Err(err) = self.execute_effects(effects).await
-        {
-            self.emit_error(&err);
+        match resolved {
+            ResolvedLeave::Remote { room_id, owner } => {
+                self.leave_remote_room(&room_id, &owner, None).await
+            }
+            ResolvedLeave::Local {
+                room_id,
+                is_owner,
+                empty_room,
+                effects,
+            } => {
+                if is_owner && empty_room {
+                    self.revoke_member_grant(&room_id, agent_id).await;
+                }
+                if !effects.is_empty()
+                    && let Err(err) = self.execute_effects(effects).await
+                {
+                    self.emit_error(&err);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    /// Invites `target_id` to `room_id_or_name`, broadcasting `RoomUpsert` and delivering `RoomInvite`.
+    /// Invites `target_id` to `room_id_or_name`, delivering the invite locally or via wire `room.invite`.
     ///
     /// # Errors
     ///
-    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_OWNER`.
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, `NOT_OWNER`, or transport/mint errors.
     pub async fn invite_to_room(
         &self,
         room_id_or_name: &str,
         target_id: &str,
         inviter_id: &str,
     ) -> Result<(), CommsError> {
-        let effects = {
+        let (room, inviter_name, inviter_cwd, local_effects) = {
             let mut state = self.lock_state();
             let host = state.host.clone();
             let (plan, room) =
@@ -1439,101 +1607,77 @@ impl NativeMeshNode {
                     .node
                     .invite_to_room_local(room_id_or_name, target_id, inviter_id)?;
             let inviter = state.node.get_agent(&host, inviter_id);
-            let from_name = inviter
-                .as_ref()
-                .map_or_else(|| inviter_id.to_owned(), |a| a.name.clone());
-            let from_cwd = inviter.map_or_else(String::new, |a| a.cwd);
-            let room_description = room.description.clone();
-            let mut effects = Vec::new();
-            for dfx in state
-                .node
-                .delivery
-                .broadcast_patch(MeshStatePatch::RoomUpsert { room })
-            {
-                push_delivery_effect(dfx, &mut effects);
+            let inviter_name = inviter.as_ref().map(|a| a.name.clone());
+            let inviter_cwd = inviter.map(|a| a.cwd);
+            if target_id == self.inner.peer_id {
+                let from_name = inviter_name
+                    .clone()
+                    .unwrap_or_else(|| inviter_id.to_owned());
+                let from_cwd = inviter_cwd.clone().unwrap_or_default();
+                let room_description = room.description.clone();
+                let mut effects = Vec::new();
+                for dfx in state
+                    .node
+                    .delivery
+                    .broadcast_patch(MeshStatePatch::RoomUpsert { room: room.clone() })
+                {
+                    push_delivery_effect(dfx, &mut effects);
+                }
+                effects.extend(state.node.deliver(
+                    &host,
+                    target_id,
+                    DeliveryEvent::RoomInvite {
+                        room: plan.room_id,
+                        room_description,
+                        from: inviter_id.to_owned(),
+                        from_name,
+                        from_cwd,
+                    },
+                ));
+                (room, inviter_name, inviter_cwd, Some(effects))
+            } else {
+                (room, inviter_name, inviter_cwd, None)
             }
-            effects.extend(state.node.deliver(
-                &host,
-                target_id,
-                DeliveryEvent::RoomInvite {
-                    room: plan.room_id,
-                    room_description,
-                    from: inviter_id.to_owned(),
-                    from_name,
-                    from_cwd,
-                },
-            ));
-            effects
         };
-        if !effects.is_empty()
-            && let Err(err) = self.execute_effects(effects).await
-        {
-            self.emit_error(&err);
+        if let Some(effects) = local_effects {
+            if !effects.is_empty()
+                && let Err(err) = self.execute_effects(effects).await
+            {
+                self.emit_error(&err);
+            }
+            Ok(())
+        } else {
+            self.send_wire_room_invite(
+                &room,
+                target_id,
+                inviter_name.as_deref(),
+                inviter_cwd.as_deref(),
+            )
+            .await
         }
-        Ok(())
     }
 
-    /// Declines an invitation to `room_id_or_name`, broadcasting `RoomUpsert` and notifying owner.
+    /// Declines an invitation to `room_id_or_name` by sending wire `room.leave` with reason to owner.
     ///
     /// # Errors
     ///
-    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, or `NOT_INVITED`.
+    /// Propagates `AMBIGUOUS_ROOM_NAME`, `ROOM_NOT_FOUND`, `NOT_SELF`, or transport errors.
     pub async fn decline_invite(
         &self,
         room_id_or_name: &str,
         agent_id: &str,
         reason: &str,
     ) -> Result<(), CommsError> {
-        let effects = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
+        let (room_id, owner) = {
+            let state = self.lock_state();
             let room_id = state.node.resolve_room_id(room_id_or_name)?;
-            let mut room = state.node.get_room(&room_id).ok_or_else(|| {
-                CommsError::new(format!("Room {room_id} not found"), CODE_ROOM_NOT_FOUND)
-            })?;
-            if !room.invited.iter().any(|id| id == agent_id) {
-                return Err(CommsError::new(
-                    format!("Agent {agent_id} was not invited to {room_id}"),
-                    CODE_NOT_INVITED,
-                ));
-            }
-            room.version += 1.0;
-            room.invited_leaves.set(agent_id.to_owned(), room.version);
-            refresh_room_membership(&mut room);
-            let owner = room.owner.clone();
-            state.node.delivery.rooms.set(room_id.clone(), room.clone());
-
-            let decliner = state.node.get_agent(&host, agent_id);
-            let agent_name = decliner.map_or_else(|| agent_id.to_owned(), |a| a.name);
-            let mut effects = Vec::new();
-            for dfx in state
-                .node
-                .delivery
-                .broadcast_patch(MeshStatePatch::RoomUpsert { room })
-            {
-                push_delivery_effect(dfx, &mut effects);
-            }
-            effects.extend(state.node.deliver(
-                &host,
-                &owner,
-                DeliveryEvent::InviteDeclined {
-                    room: room_id,
-                    agent: agent_id.to_owned(),
-                    agent_name,
-                    reason: reason.to_owned(),
-                },
-            ));
-            effects
+            let owner = plan_decline_invite(&room_id, agent_id, &self.inner.peer_id)?;
+            (room_id, owner)
         };
-        if !effects.is_empty()
-            && let Err(err) = self.execute_effects(effects).await
-        {
-            self.emit_error(&err);
-        }
-        Ok(())
+        self.leave_remote_room(&room_id, &owner, Some(reason)).await
     }
 
-    /// Kicks `target_id` from `room_id_or_name`, broadcasting `RoomUpsert` and notifications.
+    /// Kicks `target_id` from `room_id_or_name`, revoking their grant and broadcasting `RoomUpsert`.
     ///
     /// # Errors
     ///
@@ -1544,14 +1688,26 @@ impl NativeMeshNode {
         target_id: &str,
         kicker_id: &str,
     ) -> Result<(), CommsError> {
+        let room_id = {
+            let state = self.lock_state();
+            let local_rooms: Vec<Room> = state
+                .node
+                .delivery
+                .rooms
+                .iter()
+                .map(|(_, r)| r.clone())
+                .collect();
+            let discovered = state.node.discovered_rooms();
+            plan_kick_from_room(room_id_or_name, kicker_id, &local_rooms, &discovered)?
+        };
+        self.revoke_member_grant(&room_id, target_id).await;
         let effects = {
             let mut state = self.lock_state();
             let host = state.host.clone();
-            let (room_id, mut effects) =
-                state
-                    .node
-                    .kick_from_room_local(&host, room_id_or_name, target_id, kicker_id)?;
-            if let Some(updated_room) = state.node.get_room(&room_id) {
+            let (resolved_id, mut effects) = state
+                .node
+                .kick_from_room_local(&host, &room_id, target_id, kicker_id)?;
+            if let Some(updated_room) = state.node.get_room(&resolved_id) {
                 for dfx in state
                     .node
                     .delivery
@@ -1570,7 +1726,7 @@ impl NativeMeshNode {
         Ok(())
     }
 
-    /// Destroys a room owned by `agent_id` and broadcasts `RoomDelete`.
+    /// Destroys a room owned by `agent_id`, revoking member grants and broadcasting `RoomDelete`.
     ///
     /// # Errors
     ///
@@ -1580,9 +1736,24 @@ impl NativeMeshNode {
         room_id_or_name: &str,
         agent_id: &str,
     ) -> Result<(), CommsError> {
+        let plan = {
+            let state = self.lock_state();
+            let local_rooms: Vec<Room> = state
+                .node
+                .delivery
+                .rooms
+                .iter()
+                .map(|(_, r)| r.clone())
+                .collect();
+            let discovered = state.node.discovered_rooms();
+            plan_destroy_room(room_id_or_name, agent_id, &local_rooms, &discovered)?
+        };
+        for member_id in &plan.member_ids {
+            self.revoke_member_grant(&plan.room_id, member_id).await;
+        }
         let effects = {
             let mut state = self.lock_state();
-            state.node.destroy_room(room_id_or_name, agent_id)?
+            state.node.destroy_room(&plan.room_id, agent_id)?
         };
         if !effects.is_empty()
             && let Err(err) = self.execute_effects(effects).await
@@ -1610,7 +1781,7 @@ impl NativeMeshNode {
     ///
     /// # Errors
     ///
-    /// Propagates [`MeshNode::send_room_message`] errors.
+    /// Propagates [`MeshNode::send_room_message`] and wire delivery errors.
     pub async fn send_room_message_with_deliveries(
         &self,
         room_id_or_name: &str,
@@ -1619,34 +1790,14 @@ impl NativeMeshNode {
         reply_to: Option<&str>,
         streaming_behavior: Option<StreamingBehavior>,
     ) -> Result<SentRoomMessage, CommsError> {
-        let (msg, recipients, effects) = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            state.node.send_room_message(
-                &host,
-                room_id_or_name,
-                from,
-                content,
-                reply_to,
-                streaming_behavior,
-            )?
-        };
-        if !effects.is_empty()
-            && let Err(err) = self.execute_effects(effects).await
-        {
-            self.emit_error(&err);
-        }
-        let deliveries = recipients
-            .into_iter()
-            .map(|member| MemberDelivery {
-                member,
-                delivery: MessageDelivery::Delivered,
-            })
-            .collect();
-        Ok(SentRoomMessage {
-            message: msg,
-            deliveries,
-        })
+        self.send_room_message_with_deliveries_impl(
+            room_id_or_name,
+            from,
+            content,
+            reply_to,
+            streaming_behavior,
+        )
+        .await
     }
 
     /// Computes the mesh connection topology graph from currently gossiped device adverts.
@@ -2277,11 +2428,11 @@ impl NativeMeshNode {
     // Internal transport, session, quarantine, election, and timer machinery
     // -----------------------------------------------------------------------
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoreState> {
+    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, CoreState> {
         lock_state_inner(&self.inner)
     }
 
-    fn emit_error(&self, msg: &str) {
+    pub(super) fn emit_error(&self, msg: &str) {
         emit_error_inner(&self.inner, msg);
     }
 
@@ -2308,7 +2459,6 @@ impl NativeMeshNode {
         };
 
         if !pending_verifications.is_empty() {
-            let revocation = RevocationView::new();
             let mut verdicts = Vec::with_capacity(pending_verifications.len());
             for pending in pending_verifications {
                 let issuers = match pending.kind {
@@ -2326,7 +2476,7 @@ impl NativeMeshNode {
                                     issuer_id,
                                     self.inner.wire_identity.as_ref(),
                                     self.inner.clock.as_ref(),
-                                    &revocation,
+                                    &self.inner.revocation_view,
                                 )
                                 .await
                         {
@@ -2768,21 +2918,32 @@ impl NativeMeshNode {
                         }
                     }
                     SessionEvent::RevocationAnnounced { entries } => {
+                        let mut verified_claims = Vec::new();
+                        for entry in entries {
+                            match me.record_revocation_entry(&entry).await {
+                                Ok(()) => {
+                                    if let Ok(claims) = entry.decode_claims() {
+                                        verified_claims.push(claims);
+                                    }
+                                }
+                                Err(err) => {
+                                    me.emit_error(&format!("verify revocation entry: {err}"));
+                                }
+                            }
+                        }
                         let mut fx = Vec::new();
                         {
                             let mut state = me.lock_state();
                             let host = state.host.clone();
-                            for entry in entries {
-                                if let Ok(claims) = entry.decode_claims() {
-                                    fx.extend(state.node.handle_transport_event(
-                                        &host,
-                                        TransportEvent::RevocationAnnounce {
-                                            token_id: claims.token_id,
-                                            issuer: claims.issuer.as_bytes().to_vec(),
-                                            revoked_at: claims.revoked_at,
-                                        },
-                                    ));
-                                }
+                            for claims in verified_claims {
+                                fx.extend(state.node.handle_transport_event(
+                                    &host,
+                                    TransportEvent::RevocationAnnounce {
+                                        token_id: claims.token_id,
+                                        issuer: claims.issuer.as_bytes().to_vec(),
+                                        revoked_at: claims.revoked_at,
+                                    },
+                                ));
                             }
                         }
                         if !fx.is_empty()
@@ -3178,7 +3339,7 @@ impl NativeMeshNode {
         }
     }
 
-    fn execute_effects<'a>(
+    pub(super) fn execute_effects<'a>(
         &'a self,
         effects: Vec<MeshEffect>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
@@ -3255,14 +3416,53 @@ impl NativeMeshNode {
                     MeshEffect::StopDiscovery => {
                         self.inner.discovery.stop().await;
                     }
+                    MeshEffect::FlushPendingRoomRequests { device_hex } => {
+                        let me = self.clone();
+                        let is_shut_down = self.lock_state().node.is_shut_down();
+                        if is_shut_down {
+                            me.flush_pending_room_requests(&device_hex).await;
+                        } else {
+                            tokio::spawn(async move {
+                                me.flush_pending_room_requests(&device_hex).await;
+                            });
+                        }
+                    }
+                    MeshEffect::SendRoomRequest {
+                        member_id,
+                        room_path,
+                        token,
+                        payload,
+                    } => match directed_payload_to_params(payload) {
+                        Ok(params) => {
+                            let cose = cose_sign1_from_token_data(&token);
+                            let me = self.clone();
+                            let is_shut_down = self.lock_state().node.is_shut_down();
+                            if is_shut_down {
+                                let _ = me
+                                    .send_room_request_to_member(
+                                        &member_id, &room_path, cose, params,
+                                    )
+                                    .await;
+                            } else {
+                                tokio::spawn(async move {
+                                    let _ = me
+                                        .send_room_request_to_member(
+                                            &member_id, &room_path, cose, params,
+                                        )
+                                        .await;
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.emit_error(&format!("encode directed room request: {err}"));
+                        }
+                    },
                     MeshEffect::UnrefListeners
                     | MeshEffect::StopMembershipProofs
                     | MeshEffect::StopLedgerRevocations
-                    | MeshEffect::FlushPendingRoomRequests { .. }
                     | MeshEffect::RecordRevocation { .. }
                     | MeshEffect::RespondManageRequest { .. }
-                    | MeshEffect::PromoteSession { .. }
-                    | MeshEffect::SendRoomRequest { .. } => {}
+                    | MeshEffect::PromoteSession { .. } => {}
                     MeshEffect::BeginCloseListeners => {
                         let guards = {
                             let mut state = self.lock_state();
@@ -3885,6 +4085,7 @@ impl ManageRequestHandler for SessionRequestHandler {
                             .room_verb_handlers
                             .get(&inner_verb)
                             .cloned();
+                        drop(_gate);
                         match handler {
                             Some(h) => {
                                 h.handle(
@@ -3982,7 +4183,7 @@ fn check_is_trusted(state: &mut CoreState, device_hex: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn push_delivery_effect(fx: DeliveryEffect, out: &mut Vec<MeshEffect>) {
+pub(super) fn push_delivery_effect(fx: DeliveryEffect, out: &mut Vec<MeshEffect>) {
     match fx {
         DeliveryEffect::DeliverLocally { agent_id, event } => {
             out.push(MeshEffect::DeliverLocally { agent_id, event });
@@ -4276,15 +4477,12 @@ impl AsyncCommsStore for NativeCommsStoreAdapter {
         let from = from.to_owned();
         let to = to.to_owned();
         let content = content.to_owned();
-        let msg = await_on_parent(&self.handle, async move {
-            node.send_dm(&from, &to, &content, streaming_behavior).await
+        await_on_parent(&self.handle, async move {
+            node.send_dm_with_delivery(&from, &to, &content, streaming_behavior)
+                .await
         })
         .await?
-        .map_err(StoreError::Comms)?;
-        Ok(SentDm {
-            message: msg,
-            delivery: MessageDelivery::Delivered,
-        })
+        .map_err(StoreError::Comms)
     }
 
     async fn deliver(&self, agent_id: &str, event: &DeliveryEvent) -> Result<(), StoreError> {
@@ -4502,6 +4700,31 @@ impl MeshOnlyFeatures for NativeMeshFeaturesAdapter {
                     requester_id: item.requester_id,
                 })
                 .collect(),
+        )
+    }
+
+    fn accept_room_join(
+        &self,
+        room_path: &str,
+        requester_id: &str,
+    ) -> Option<Result<(), StoreError>> {
+        Some(
+            self.node
+                .accept_room_join(room_path, requester_id)
+                .map_err(StoreError::Comms),
+        )
+    }
+
+    fn reject_room_join(
+        &self,
+        room_path: &str,
+        requester_id: &str,
+        reason: Option<&str>,
+    ) -> Option<Result<(), StoreError>> {
+        Some(
+            self.node
+                .reject_room_join(room_path, requester_id, reason)
+                .map_err(StoreError::Comms),
         )
     }
 

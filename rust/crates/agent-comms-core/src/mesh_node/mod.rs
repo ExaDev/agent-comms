@@ -47,7 +47,12 @@ use crate::gossip_directory::{
 use crate::gossip_extensions::hosted_room_adverts;
 use crate::group_proofs::{GroupAdvertFields, GroupProofsCore};
 use crate::host::Host;
-use crate::identity_store::{CapabilityTokenData, IdentitySlot, SlotStore, serialize_token};
+use crate::identity_store::{
+    CapabilityTokenData, IdentitySlot, IdentityStoreError, SlotStore,
+    delete_issued_room_grant_sync, delete_room_token_sync, deserialize_token,
+    load_issued_room_grant as load_slot_issued_room_grant, load_room_tokens,
+    save_issued_room_grant_sync, save_room_token_sync, serialize_token,
+};
 use crate::lan_web_uis::{LanWebUiEntry, LanWebUis};
 use crate::mesh_store_shared::COORDINATOR_HOST;
 use crate::peer_lifecycle::{
@@ -768,7 +773,8 @@ impl MeshNode {
         }
     }
 
-    fn effective_slot(&self) -> &IdentitySlot {
+    #[must_use]
+    pub fn effective_slot(&self) -> &IdentitySlot {
         self.options.slot.as_ref().unwrap_or(&self.fallback_slot)
     }
 
@@ -1779,6 +1785,22 @@ impl MeshNode {
     ///
     /// # Errors
     ///
+    /// Propagates slot storage or lock errors as [`IdentityStoreError`].
+    pub fn store_room_token_detailed(
+        &mut self,
+        host: &dyn Host,
+        room_path: &str,
+        token: &CapabilityTokenData,
+    ) -> Result<(), IdentityStoreError> {
+        let slot = self.effective_slot().clone();
+        let serialized = serialize_token(token);
+        save_room_token_sync(&mut self.slot_store, host, &slot, room_path, &serialized)
+    }
+
+    /// Saves a room capability token into the node's `SlotStore` / `host` storage.
+    ///
+    /// # Errors
+    ///
     /// Propagates slot storage errors.
     pub fn store_room_token(
         &mut self,
@@ -1786,16 +1808,81 @@ impl MeshNode {
         room_path: &str,
         token: &CapabilityTokenData,
     ) -> Result<(), String> {
+        self.store_room_token_detailed(host, room_path, token)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Loads and deserialises the stored `room:member` capability token for `room_path`, if any.
+    #[must_use]
+    pub fn load_room_token(&self, host: &dyn Host, room_path: &str) -> Option<CapabilityTokenData> {
+        let slot = self.effective_slot();
+        let entries = load_room_tokens(&self.slot_store, host, slot).ok()?;
+        let (_, serialized) = entries.into_iter().find(|(path, _)| path == room_path)?;
+        Some(deserialize_token(&serialized))
+    }
+
+    /// Removes a stored `room:member` capability token for `room_path`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot storage errors.
+    pub fn delete_room_token(&mut self, host: &dyn Host, room_path: &str) -> Result<(), String> {
         let slot = self.effective_slot().clone();
-        let serialized = serialize_token(token);
-        crate::identity_store::apply_save_room_token(
+        delete_room_token_sync(&mut self.slot_store, host, &slot, room_path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Loads the recorded `token-id` of an owner-issued `room:member` grant for `member_hex`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot path validation errors.
+    pub fn load_issued_room_grant(
+        &self,
+        host: &dyn Host,
+        room_path: &str,
+        member_hex: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let slot = self.effective_slot();
+        load_slot_issued_room_grant(&self.slot_store, host, slot, room_path, member_hex)
+    }
+
+    /// Records an owner-issued `room:member` grant `token_id` for `member_hex` under the slot lock.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot storage or write-lock errors.
+    pub fn save_issued_room_grant(
+        &mut self,
+        host: &dyn Host,
+        room_path: &str,
+        member_hex: &str,
+        token_id: &[u8],
+    ) -> Result<(), IdentityStoreError> {
+        let slot = self.effective_slot().clone();
+        save_issued_room_grant_sync(
             &mut self.slot_store,
             host,
             &slot,
             room_path,
-            &serialized,
+            member_hex,
+            token_id,
         )
-        .map_err(|e| e.to_string())
+    }
+
+    /// Removes the recorded `token-id` of an owner-issued `room:member` grant for `member_hex`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot storage or write-lock errors.
+    pub fn delete_issued_room_grant(
+        &mut self,
+        host: &dyn Host,
+        room_path: &str,
+        member_hex: &str,
+    ) -> Result<(), IdentityStoreError> {
+        let slot = self.effective_slot().clone();
+        delete_issued_room_grant_sync(&mut self.slot_store, host, &slot, room_path, member_hex)
     }
 
     // -----------------------------------------------------------------------

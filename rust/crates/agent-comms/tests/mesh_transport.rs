@@ -261,11 +261,11 @@ async fn three_peer_mesh_formation_and_state_sync_convergence() {
         .expect("bob message");
     wait_until(
         || {
-            c.read_room_messages(&lobby.id, None)
+            a.read_room_messages(&lobby.id, None)
                 .map(|msgs| msgs.iter().any(|m| m.content == "ping from bob"))
                 .unwrap_or(false)
         },
-        "C receives bob's room message via real-time state_update",
+        "A receives bob's room message via wire room.send",
     )
     .await;
 
@@ -822,4 +822,275 @@ async fn listener_registry_dial_dedup_device_mismatch_no_route_and_presence_dedu
 
     a.shutdown().await;
     b.shutdown().await;
+}
+
+#[tokio::test]
+async fn room_protocol_wire_join_send_read_members_invite_leave_kick_revocation_and_dm_consent() {
+    let coord_port = free_port().await;
+    let ev_a = Arc::new(RecordedEvents::default());
+    let ev_b = Arc::new(RecordedEvents::default());
+    let ev_c = Arc::new(RecordedEvents::default());
+
+    let (a, id_a) = make_node(coord_port, &ev_a);
+    let (b, id_b) = make_node(coord_port, &ev_b);
+    let (c, id_c) = make_node(coord_port, &ev_c);
+
+    a.init().await.expect("init a");
+    a.register_agent(&RegisterAgentInput {
+        name: "alice".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/a".to_owned(),
+        pid: 3001.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg a");
+
+    b.init().await.expect("init b");
+    b.register_agent(&RegisterAgentInput {
+        name: "bob".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/b".to_owned(),
+        pid: 3002.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg b");
+
+    c.init().await.expect("init c");
+    c.register_agent(&RegisterAgentInput {
+        name: "charlie".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/c".to_owned(),
+        pid: 3003.0,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("reg c");
+
+    wait_until(
+        || {
+            a.list_agents(&id_a).len() == 3
+                && b.list_agents(&id_b).len() == 3
+                && c.list_agents(&id_c).len() == 3
+        },
+        "all three nodes see all agents",
+    )
+    .await;
+
+    // 1. Remote join_room -> pending approval -> accept_room_join -> room.send + read_room_messages.
+    let wire_room = a
+        .create_room("wire-room", RoomType::Public, &id_a, "wire room")
+        .await
+        .expect("create wire-room");
+    wait_until(|| b.get_room(&wire_room.id).is_some(), "B sees wire-room").await;
+
+    let (join_res, ()) = tokio::join!(b.join_room(&wire_room.id, &id_b), async {
+        wait_until(
+            || {
+                a.list_pending_room_joins()
+                    .iter()
+                    .any(|j| j.room_path == wire_room.id && j.requester_id == id_b)
+            },
+            "A sees pending room.join from B",
+        )
+        .await;
+        a.accept_room_join(&wire_room.id, &id_b)
+            .expect("accept B join");
+    });
+    let joined_room = join_res.expect("B join_room");
+    assert!(joined_room.members.contains(&id_b));
+
+    ev_a.deliveries.lock().unwrap().clear();
+    ev_b.deliveries.lock().unwrap().clear();
+
+    let sent_a = a
+        .send_room_message_with_deliveries(
+            &wire_room.id,
+            &id_a,
+            "wire hello from alice",
+            None,
+            None,
+        )
+        .await
+        .expect("alice wire send");
+    assert_eq!(sent_a.deliveries.len(), 1);
+    assert_eq!(sent_a.deliveries[0].member, id_b);
+    assert!(matches!(
+        sent_a.deliveries[0].delivery,
+        agent_comms_types::MessageDelivery::Delivered
+    ));
+    wait_until(
+        || {
+            ev_b.deliveries.lock().unwrap().iter().any(|(_, ev)| {
+                matches!(ev, DeliveryEvent::RoomMessage { message } if message.room == wire_room.id && message.content == "wire hello from alice")
+            })
+        },
+        "B receives wire room.send delivery",
+    )
+    .await;
+    assert!(
+        b.read_room_messages(&wire_room.id, None)
+            .expect("b read")
+            .iter()
+            .any(|m| m.content == "wire hello from alice")
+    );
+
+    // 2. Remote invite_to_room + decline_invite, plus invite join.
+    let secret = a
+        .create_room("secret-room", RoomType::Private, &id_a, "private wire")
+        .await
+        .expect("create secret-room");
+    a.invite_to_room(&secret.id, &id_b, &id_a)
+        .await
+        .expect("invite B to secret-room");
+    wait_until(
+        || {
+            ev_b.deliveries.lock().unwrap().iter().any(|(_, ev)| {
+                matches!(ev, DeliveryEvent::RoomInvite { room, .. } if room == &secret.id)
+            })
+        },
+        "B receives RoomInvite",
+    )
+    .await;
+    let refreshed_secret = b
+        .refresh_room_members(&secret.id)
+        .await
+        .expect("B refreshes invited room via wire room.members");
+    assert!(refreshed_secret.members.contains(&id_a));
+    b.decline_invite(&secret.id, &id_b, "too busy")
+        .await
+        .expect("B declines invite");
+    wait_until(
+        || {
+            ev_a.deliveries.lock().unwrap().iter().any(|(_, ev)| {
+                matches!(ev, DeliveryEvent::InviteDeclined { room, agent, reason, .. } if room == &secret.id && agent == &id_b && reason == "too busy")
+            })
+        },
+        "A receives InviteDeclined",
+    )
+    .await;
+
+    let leave_room = a
+        .create_room("leave-room", RoomType::Public, &id_a, "leave room test")
+        .await
+        .expect("create leave-room");
+    wait_until(|| b.get_room(&leave_room.id).is_some(), "B sees leave-room").await;
+    let (join_leave_res, ()) = tokio::join!(b.join_room(&leave_room.id, &id_b), async {
+        wait_until(
+            || {
+                a.list_pending_room_joins()
+                    .iter()
+                    .any(|j| j.room_path == leave_room.id && j.requester_id == id_b)
+            },
+            "A sees pending room.join on leave-room",
+        )
+        .await;
+        a.accept_room_join(&leave_room.id, &id_b)
+            .expect("accept B leave-room");
+    });
+    assert!(
+        join_leave_res
+            .expect("B joined leave-room")
+            .members
+            .contains(&id_b)
+    );
+    let refreshed_leave = b
+        .refresh_room_members(&leave_room.id)
+        .await
+        .expect("B refreshes leave-room members via wire room.members");
+    assert!(refreshed_leave.members.contains(&id_a));
+    assert!(refreshed_leave.members.contains(&id_b));
+
+    // 3. leave_room + kick_from_room + post-kick send blocked.
+    b.leave_room(&leave_room.id, &id_b)
+        .await
+        .expect("B leaves leave-room");
+    wait_until(
+        || {
+            a.get_room(&leave_room.id)
+                .is_some_and(|r| !r.members.contains(&id_b))
+        },
+        "A sees B left leave-room",
+    )
+    .await;
+
+    a.kick_from_room(&wire_room.id, &id_b, &id_a)
+        .await
+        .expect("A kicks B");
+    wait_until(
+        || {
+            a.get_room(&wire_room.id)
+                .is_some_and(|r| !r.members.contains(&id_b))
+                && b.get_room(&wire_room.id)
+                    .is_some_and(|r| !r.members.contains(&id_b))
+        },
+        "A and B see B removed from wire-room",
+    )
+    .await;
+    assert!(
+        b.send_room_message(&wire_room.id, &id_b, "after kick", None, None)
+            .await
+            .is_err(),
+        "kicked member cannot send after kick"
+    );
+
+    // 4. First-contact DM consent (accept and reject).
+    let dm_ab = agent_comms_core::room_path::dm_room_path(&id_a, &id_b).expect("dm_ab");
+    let (dm_ok, ()) = tokio::join!(
+        a.send_dm_with_delivery(&id_a, &id_b, "hello dm ok", None),
+        async {
+            wait_until(
+                || {
+                    b.list_pending_room_joins()
+                        .iter()
+                        .any(|j| j.room_path == dm_ab && j.requester_id == id_a)
+                },
+                "B sees pending DM consent from A",
+            )
+            .await;
+            b.accept_room_join(&dm_ab, &id_a).expect("accept dm");
+        }
+    );
+    let dm_ok = dm_ok.expect("accepted DM succeeds");
+    assert_eq!(dm_ok.message.content, "hello dm ok");
+    assert!(matches!(
+        dm_ok.delivery,
+        agent_comms_types::MessageDelivery::Delivered
+    ));
+    wait_until(
+        || {
+            ev_b.deliveries.lock().unwrap().iter().any(|(_, ev)| {
+                matches!(ev, DeliveryEvent::Dm { message } if message.content == "hello dm ok")
+            })
+        },
+        "B receives DM delivery",
+    )
+    .await;
+
+    let dm_cb = agent_comms_core::room_path::dm_room_path(&id_c, &id_b).expect("dm_cb");
+    let (dm_rej, ()) = tokio::join!(
+        c.send_dm_with_delivery(&id_c, &id_b, "hello dm reject", None),
+        async {
+            wait_until(
+                || {
+                    b.list_pending_room_joins()
+                        .iter()
+                        .any(|j| j.room_path == dm_cb && j.requester_id == id_c)
+                },
+                "B sees pending DM consent from C",
+            )
+            .await;
+            b.reject_room_join(&dm_cb, &id_c, Some("no thanks"))
+                .expect("reject dm");
+        }
+    );
+    assert!(dm_rej.is_err(), "rejected DM consent must error");
+
+    c.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
 }

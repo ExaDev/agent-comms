@@ -26,7 +26,7 @@ use wire_mesh_core::domain::{
 };
 use wire_mesh_core::ports::{Clock, CoreError, Identity};
 use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageError, ManageOutcome};
+use wire_mesh_wire::management::{ManageCommand, ManageError, ManageOutcome, RevocationEntry};
 use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
 use wire_mesh_wire::value::CborValue;
 
@@ -44,6 +44,7 @@ pub type HubAddressesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type HubAdmitDirectoryFn = Arc<
     dyn Fn(Vec<DirectoryEntry>) -> Pin<Box<dyn Future<Output = Vec<String>> + Send>> + Send + Sync,
 >;
+pub type HubRevocationsFn = Arc<dyn Fn(Vec<RevocationEntry>) + Send + Sync>;
 
 /// Dependencies injected into [`HubSession`] by `NativeMeshNode`.
 pub struct HubSessionDeps {
@@ -56,6 +57,7 @@ pub struct HubSessionDeps {
     pub advertised_addresses: HubAddressesFn,
     pub is_trusted: HubTrustedFn,
     pub admit_directory: HubAdmitDirectoryFn,
+    pub on_revocations: HubRevocationsFn,
     pub on_error: HubErrorFn,
 }
 
@@ -333,11 +335,15 @@ impl HubSession {
                             hex_encode_lower(first.as_bytes())
                         ));
                     }
+                    SessionEvent::RevocationAnnounced { entries } => {
+                        if !entries.is_empty() {
+                            (me.deps.on_revocations)(entries);
+                        }
+                    }
                     SessionEvent::Disconnected { .. } => break,
                     SessionEvent::HandshakeNegotiated { .. }
                     | SessionEvent::HandshakeRejected { .. }
                     | SessionEvent::HandshakeUnanswered
-                    | SessionEvent::RevocationAnnounced { .. }
                     | SessionEvent::CoordinatorClaimed { .. }
                     | SessionEvent::Data { .. }
                     | SessionEvent::RelayedData { .. }
