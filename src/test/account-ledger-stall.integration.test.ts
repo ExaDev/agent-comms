@@ -57,12 +57,6 @@ it("reports a log held back on every path once, and recovers when a second path 
   // The gossiped revocation-announce never leaves A, so the replicated ledger is the only way a revocation reaches B.
   a.transport.broadcastRevocation = async () => {};
   const bearer = deviceIdToHex(Uint8Array.from(generateIdentity().deviceId));
-  const errors: Error[] = [];
-  const previousOnError = b.store.onError;
-  b.store.onError = (error) => {
-    errors.push(error);
-    previousOnError?.(error);
-  };
 
   await a.store.admitAgentForDm(bearer);
   const ledgerB = await ledgerOn(dirB);
@@ -81,6 +75,17 @@ it("reports a log held back on every path once, and recovers when a second path 
       ).length === 1,
     "C's ledger to hold the grant A minted",
   );
+  await waitFor(
+    async () => b.transport.dataFrames.stalledLogs().length === 0,
+    "B's ledger gap tracker to settle at entry 1",
+  );
+
+  const errors: Error[] = [];
+  const previousOnError = b.store.onError;
+  b.store.onError = (error) => {
+    errors.push(error);
+    previousOnError?.(error);
+  };
 
   // From here B accepts no entries from anyone except where `open` allows, which is how a path that drops or withholds them looks to B.
   const open = new Set<string>();
@@ -100,11 +105,18 @@ it("reports a log held back on every path once, and recovers when a second path 
 
   await a.store.revokeAgentDmAccess(bearer);
   await waitFor(
-    async () => b.transport.dataFrames.stalledLogs().length === 1,
+    async () =>
+      b.transport.dataFrames
+        .stalledLogs()
+        .some((entry) => entry.localHead === 1 && entry.announcedHead === 2),
     "B to notice its log of A's is behind",
   );
   const stalledErrors = (): Error[] =>
-    errors.filter((error) => error.message.includes("stayed behind"));
+    errors.filter(
+      (error) =>
+        error.message.includes("stayed behind") &&
+        error.message.includes("holds up to entry 1 and a peer announces 2"),
+    );
   await waitFor(
     async () => stalledErrors().length === 1,
     "the stall to be reported",
