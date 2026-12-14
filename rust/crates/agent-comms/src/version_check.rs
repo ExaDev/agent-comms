@@ -51,7 +51,7 @@ pub struct VersionDriftCheckerOptions {
 impl Default for VersionDriftCheckerOptions {
     fn default() -> Self {
         Self {
-            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            current_version: crate::OWN_PACKAGE_VERSION.to_owned(),
             interval_ms: DEFAULT_CHECK_INTERVAL_MS,
             fetcher: None,
             https_client: None,

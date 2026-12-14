@@ -122,12 +122,129 @@ struct EmbeddedPaths {
     assets: Vec<(String, String)>,
 }
 
+fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(esc as char),
+                }
+                i += 1;
+            }
+            _ => {
+                let s = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while let Some(b) = bytes.get(idx) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn extract_top_level_json_string(src: &str, key: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut expect_key = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                depth += 1;
+                expect_key = depth == 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                expect_key = false;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_key = depth == 1;
+                i += 1;
+            }
+            b'"' => {
+                let (s, next) = parse_json_string_at(bytes, i)?;
+                if depth == 1 && expect_key {
+                    let colon_idx = skip_json_ws(bytes, next);
+                    if bytes.get(colon_idx) == Some(&b':') {
+                        let val_idx = skip_json_ws(bytes, colon_idx + 1);
+                        if s == key && bytes.get(val_idx) == Some(&b'"') {
+                            return parse_json_string_at(bytes, val_idx).map(|(val, _)| val);
+                        }
+                    }
+                    expect_key = false;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn resolve_package_version(manifest_dir: &Path) -> String {
+    let pkg_json = manifest_dir.join("../../../package.json");
+    if pkg_json.exists() {
+        println!("cargo:rerun-if-changed={}", pkg_json.display());
+        if let Ok(raw) = fs::read_to_string(&pkg_json)
+            && let Some(ver) = extract_top_level_json_string(&raw, "version")
+        {
+            let trimmed = ver.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned())
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=AGENT_COMMS_WEB_DIST");
 
     let manifest_dir = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
     );
+    let package_version = resolve_package_version(&manifest_dir);
+    println!("cargo:rustc-env=AGENT_COMMS_PACKAGE_VERSION={package_version}");
     let dist_dir = env::var_os("AGENT_COMMS_WEB_DIST")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

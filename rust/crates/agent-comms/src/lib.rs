@@ -1,24 +1,59 @@
 //! Native `agent-comms` CLI crate (`setup`, `status`, `remove`, `account export`/`import`,
-//! and the native peer mesh runtime).
+//! `chat`, `send`/`dm`/`rooms`/`agents`/`read`, `pairing rotate`, and the native peer mesh runtime).
 
 pub mod account;
 pub mod args;
+pub mod bridge_mesh;
 pub mod cc_peer;
 pub mod chat_controller;
 pub mod https_client;
 pub mod mesh;
 pub mod setup;
+pub mod shutdown_signals;
 pub mod std_host;
+pub mod user_cli;
+pub mod user_tui;
 pub mod version_check;
 pub mod web;
 
 use std::io::{IsTerminal as _, Write};
 use std::process::ExitCode;
 
+/// Root package version read at compile time from `package.json` (`AGENT_COMMS_PACKAGE_VERSION`).
+pub const OWN_PACKAGE_VERSION: &str = env!("AGENT_COMMS_PACKAGE_VERSION");
+
+const PAIRING_ROTATED_MESSAGE: &str = "The pairing secret has been replaced. A running bridge ends the hosted dashboard's open connections within a second, and every browser paired with the hosted dashboard must pair again, from each running bridge's /pair page.";
+
 use crate::account::{read_hidden_line_tty, run_account_export, run_account_import};
-use crate::args::{ACCOUNT_USAGE, CLI_USAGE_LINES, CliCommand, parse_cli_args};
+use crate::args::{ACCOUNT_USAGE, CLI_USAGE_LINES, CliCommand, PAIRING_USAGE, parse_cli_args};
+use crate::chat_controller::ChatControllerOptions;
 use crate::setup::{SetupEnv, resolve_pkg_dir, run_remove, run_setup, run_status};
 use crate::std_host::{StdHost, write_file_exclusive_0600};
+
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to start async runtime: {err}"))
+}
+
+fn run_chat_command(user_name: String) -> ExitCode {
+    let options = match ChatControllerOptions::for_cli(user_name) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rt = match build_cli_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(crate::user_tui::run_chat_tui(options))
+}
 
 /// Executes the native CLI entrypoint against explicit streams and arguments.
 pub fn run_cli(
@@ -70,6 +105,41 @@ pub fn run_cli(
                 _ => unreachable!(),
             }
         }
+        CliCommand::Chat { user_name } => run_chat_command(user_name),
+        CliCommand::UserCli {
+            command,
+            args,
+            user_name,
+        } => {
+            if let Err(usage) = crate::user_cli::validate_user_cli_args(command, &args) {
+                let _ = writeln!(stderr, "{usage}");
+                return ExitCode::FAILURE;
+            }
+            let rt = match build_cli_runtime() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            rt.block_on(crate::user_cli::run_user_cli(
+                command, &args, user_name, stdout, stderr,
+            ))
+        }
+        CliCommand::PairingRotate => match crate::web::rotate_pairing_secret(None) {
+            Ok(()) => {
+                let _ = writeln!(stdout, "{PAIRING_ROTATED_MESSAGE}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::PairingUsageError => {
+            let _ = writeln!(stderr, "{PAIRING_USAGE}");
+            ExitCode::FAILURE
+        }
         CliCommand::AccountExport { file } => {
             let host = StdHost::new();
             let mut prompt = read_hidden_line_tty;
@@ -113,10 +183,15 @@ pub fn run_cli(
 pub fn run_process() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let stdin_is_terminal = std::io::stdin().is_terminal();
-    if parse_cli_args(&raw_args, stdin_is_terminal) == CliCommand::InternalCcPeerAliasWorker {
-        return crate::cc_peer::alias_worker::run_alias_worker_stdio();
+    match parse_cli_args(&raw_args, stdin_is_terminal) {
+        CliCommand::InternalCcPeerAliasWorker => {
+            crate::cc_peer::alias_worker::run_alias_worker_stdio()
+        }
+        CliCommand::Chat { user_name } => run_chat_command(user_name),
+        _ => {
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            run_cli(&raw_args, stdin_is_terminal, &mut stdout, &mut stderr)
+        }
     }
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    run_cli(&raw_args, stdin_is_terminal, &mut stdout, &mut stderr)
 }

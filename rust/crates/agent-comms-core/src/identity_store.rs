@@ -301,6 +301,15 @@ impl SlotStore {
             .or_default();
         Ok(())
     }
+
+    /// Returns `true` when `slot` has been marked ephemeral in this `SlotStore`.
+    #[must_use]
+    pub fn is_ephemeral(&self, host: &dyn Host, slot: &IdentitySlot) -> bool {
+        slot_paths(host, slot).is_ok_and(|paths| {
+            self.ephemeral_token_records
+                .contains_key(&paths.identity_file)
+        })
+    }
 }
 
 /// Failure during slot identity loading or token updates.

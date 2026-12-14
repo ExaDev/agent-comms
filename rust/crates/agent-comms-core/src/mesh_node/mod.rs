@@ -151,6 +151,7 @@ pub struct MeshNode {
     election_peers: HashSet<String>,
     pending_claim_timers: HashSet<u64>,
     claim_wait_timer_gen: Option<u64>,
+    state_sync_applied_count: u64,
 }
 
 impl MeshNode {
@@ -238,6 +239,7 @@ impl MeshNode {
             election_peers: HashSet::new(),
             pending_claim_timers: HashSet::new(),
             claim_wait_timer_gen: None,
+            state_sync_applied_count: 0,
         })
     }
 
@@ -1716,8 +1718,15 @@ impl MeshNode {
         effects
     }
 
+    /// Returns the number of `SerialisedState` sync snapshots applied by this node.
+    #[must_use]
+    pub const fn state_sync_applied_count(&self) -> u64 {
+        self.state_sync_applied_count
+    }
+
     /// Merges a peer's `SerialisedState` snapshot into local state and returns replay effects.
     pub fn apply_state_sync(&mut self, state: &SerialisedState) -> Vec<MeshEffect> {
+        self.state_sync_applied_count = self.state_sync_applied_count.saturating_add(1);
         let mut effects = Vec::new();
         Self::push_delivery_effects(self.delivery.apply_state_sync(state), &mut effects);
         effects

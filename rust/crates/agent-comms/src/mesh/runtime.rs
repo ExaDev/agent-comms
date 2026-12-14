@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -179,6 +180,8 @@ pub struct NativeMeshConfig {
     pub discovery: Option<Arc<DiscoveryManager>>,
     pub https_client: Option<Arc<HttpsClient>>,
     pub pgp_keyserver_base_url: Option<String>,
+    pub user_principal_id: Option<String>,
+    pub machine_id: Option<String>,
     pub version_checker: Option<Arc<VersionDriftChecker>>,
 }
 
@@ -192,7 +195,7 @@ impl NativeMeshConfig {
             node_options: MeshNodeOptions::default(),
             presence_readvertise_interval_ms: PRESENCE_READVERTISE_INTERVAL_MS,
             enable_gossip_interval: true,
-            agent_comms_version: env!("CARGO_PKG_VERSION").to_owned(),
+            agent_comms_version: crate::OWN_PACKAGE_VERSION.to_owned(),
             cc_peer_version: None,
             relay_listen_host: ALL_INTERFACES_HOST.to_owned(),
             hub_reconnect_initial_delay_ms: HUB_RECONNECT_INITIAL_DELAY_MS,
@@ -203,6 +206,8 @@ impl NativeMeshConfig {
             discovery: None,
             https_client: None,
             pgp_keyserver_base_url: None,
+            user_principal_id: None,
+            machine_id: None,
             version_checker: None,
         }
     }
@@ -295,6 +300,29 @@ pub(super) struct RuntimeInner {
     pub(super) hub: Arc<HubSession>,
     relay: Arc<RelayRole>,
     discovery: Arc<DiscoveryManager>,
+    inflight_outbound: AtomicUsize,
+    outbound_drained: Notify,
+}
+
+struct InflightOutboundGuard {
+    inner: Arc<RuntimeInner>,
+}
+
+impl InflightOutboundGuard {
+    fn new(inner: &Arc<RuntimeInner>) -> Self {
+        inner.inflight_outbound.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for InflightOutboundGuard {
+    fn drop(&mut self) {
+        if self.inner.inflight_outbound.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.outbound_drained.notify_waiters();
+        }
+    }
 }
 
 /// Live Tokio + mutual-TLS native peer mesh node wrapping `agent_comms_core::MeshNode`.
@@ -360,7 +388,11 @@ impl NativeMeshNode {
         let mut node = MeshNode::new(&host, config.node_options.clone())?;
         node.set_peer_id(peer_id.clone());
         node.set_transport_attached(true);
-        node.set_identity_attached(true, None, None);
+        node.set_identity_attached(
+            true,
+            config.user_principal_id.clone(),
+            config.machine_id.clone(),
+        );
         node.set_has_on_delivery(callbacks.on_delivery.is_some());
         node.set_has_on_patch(callbacks.on_patch.is_some());
 
@@ -557,6 +589,8 @@ impl NativeMeshNode {
                 relay,
                 discovery,
                 revocation_view: SharedRevocationView::default(),
+                inflight_outbound: AtomicUsize::new(0),
+                outbound_drained: Notify::new(),
             }
         });
 
@@ -584,6 +618,9 @@ impl NativeMeshNode {
         if effects.is_empty() {
             return Ok(());
         }
+        if let Some(checker) = &self.inner.config.version_checker {
+            checker.start();
+        }
         self.start_gossip_timer_if_enabled();
         self.execute_effects(effects).await
     }
@@ -592,6 +629,9 @@ impl NativeMeshNode {
     /// well-known coordinator port if held, rejecting pending requests with `shutting_down`,
     /// closing every session, and releasing all listeners and timers.
     pub async fn shutdown(&self) {
+        if let Some(checker) = &self.inner.config.version_checker {
+            checker.stop();
+        }
         let effects = {
             let mut state = self.lock_state();
             if let Some(abort) = state.gossip_timer.take() {
@@ -647,6 +687,54 @@ impl NativeMeshNode {
     #[must_use]
     pub fn has_coordinator_connection(&self) -> bool {
         self.lock_state().coordinator_session_id.is_some()
+    }
+
+    /// Returns how many `SerialisedState` sync snapshots this node has applied from peers.
+    #[must_use]
+    pub fn state_sync_applied_count(&self) -> u64 {
+        self.lock_state().node.state_sync_applied_count()
+    }
+
+    /// Waits for initial coordinator state sync to land (no-op when running as coordinator or with
+    /// no coordinator session).
+    pub async fn wait_for_initial_state_sync(&self, timeout: Duration) -> bool {
+        if self.is_coordinator() || !self.has_coordinator_connection() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.state_sync_applied_count() > 0 {
+                return true;
+            }
+            if self.is_coordinator() || !self.has_coordinator_connection() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = (deadline - now).min(Duration::from_millis(10));
+            tokio::time::sleep(step).await;
+        }
+    }
+
+    /// Waits until all background outbound mesh/room send tasks spawned by this node finish
+    /// (or `timeout` elapses).
+    pub async fn flush_outbound(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.inner.outbound_drained.notified();
+            if self.inner.inflight_outbound.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return;
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Returns the currently tracked coordinator peer ID when connected as a non-coordinator.
@@ -3092,24 +3180,10 @@ impl NativeMeshNode {
         };
 
         let machine_local = is_loopback_address(host);
-        let intro_cmd = build_frame_command(&MeshMessage::Introduce {
-            peer_id,
-            data_port: f64::from(data_port),
-        });
-        let session_for_intro = Arc::clone(&session);
-        if let Ok(cmd) = intro_cmd {
-            tokio::spawn(async move {
-                let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
-                let _ = session_for_intro
-                    .send_manage_request(cmd, frame_scope(), None, Some(deadline))
-                    .await;
-            });
-        }
-
-        let Some(enrolled_effects) = ({
+        let registered = {
             let mut state = self.lock_state();
             if state.node.is_shut_down() {
-                None
+                false
             } else {
                 state.coordinator_session_id = Some(session_id);
                 state.coordinator_device_hex = Some(coord_hex.clone());
@@ -3124,16 +3198,81 @@ impl NativeMeshNode {
                         refused: false,
                     },
                 );
-                state
-                    .peer_sessions
-                    .insert(coord_hex.clone(), (session_id, Arc::clone(&session)));
                 if machine_local {
                     state.election_sessions.enrol(session_id, &coord_hex);
+                }
+                true
+            }
+        };
+        if !registered {
+            let _ = session.close().await;
+            return false;
+        }
+
+        let _ = session_slot.set(Arc::clone(&session));
+        ready.notify_waiters();
+        self.spawn_session_watcher(
+            session_id,
+            coord_hex.clone(),
+            Arc::clone(&session),
+            events_rx,
+        );
+
+        let Ok(cmd) = build_frame_command(&MeshMessage::Introduce {
+            peer_id,
+            data_port: f64::from(data_port),
+        }) else {
+            let _ = session.close().await;
+            let mut state = self.lock_state();
+            if state.coordinator_session_id == Some(session_id) {
+                state.coordinator_session_id = None;
+            }
+            if state.coordinator_session_id.is_none()
+                && state.coordinator_device_hex.as_deref() == Some(coord_hex.as_str())
+            {
+                state.coordinator_device_hex = None;
+            }
+            return false;
+        };
+
+        let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
+        let intro_res = session
+            .send_manage_request(cmd, frame_scope(), None, Some(deadline))
+            .await;
+        if !matches!(intro_res, Ok(ManageOutcome::Ok(_))) {
+            let _ = session.close().await;
+            let mut state = self.lock_state();
+            if state.coordinator_session_id == Some(session_id) {
+                state.coordinator_session_id = None;
+            }
+            if state.coordinator_session_id.is_none()
+                && state.coordinator_device_hex.as_deref() == Some(coord_hex.as_str())
+            {
+                state.coordinator_device_hex = None;
+            }
+            return false;
+        }
+
+        let Some(enrolled_effects) = ({
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() || !state.all_sessions.contains_key(&session_id) {
+                if state.coordinator_session_id.is_none()
+                    && state.coordinator_device_hex.as_deref() == Some(coord_hex.as_str())
+                {
+                    state.coordinator_device_hex = None;
+                }
+                None
+            } else {
+                state
+                    .peer_sessions
+                    .entry(coord_hex.clone())
+                    .or_insert((session_id, Arc::clone(&session)));
+                if machine_local {
                     let host_ref = state.host.clone();
                     Some(state.node.handle_transport_event(
                         &host_ref,
                         TransportEvent::ElectionSessionEnrolled {
-                            connection_id: coord_hex.clone(),
+                            connection_id: coord_hex,
                         },
                     ))
                 } else {
@@ -3144,9 +3283,6 @@ impl NativeMeshNode {
             let _ = session.close().await;
             return false;
         };
-        let _ = session_slot.set(Arc::clone(&session));
-        ready.notify_waiters();
-        self.spawn_session_watcher(session_id, coord_hex, session, events_rx);
 
         if !enrolled_effects.is_empty()
             && let Err(err) = self.execute_effects(enrolled_effects).await
@@ -3422,7 +3558,9 @@ impl NativeMeshNode {
                         if is_shut_down {
                             me.flush_pending_room_requests(&device_hex).await;
                         } else {
+                            let guard = InflightOutboundGuard::new(&self.inner);
                             tokio::spawn(async move {
+                                let _guard = guard;
                                 me.flush_pending_room_requests(&device_hex).await;
                             });
                         }
@@ -3444,7 +3582,9 @@ impl NativeMeshNode {
                                     )
                                     .await;
                             } else {
+                                let guard = InflightOutboundGuard::new(&self.inner);
                                 tokio::spawn(async move {
+                                    let _guard = guard;
                                     let _ = me
                                         .send_room_request_to_member(
                                             &member_id, &room_path, cose, params,
@@ -3514,7 +3654,12 @@ impl NativeMeshNode {
                         tokio::task::yield_now().await;
                     }
                     MeshEffect::ConnectToPeer { peer, .. } => {
-                        self.execute_connect_to_peer(peer).await;
+                        if !self.lock_state().node.is_shut_down() {
+                            let me = self.clone();
+                            tokio::spawn(async move {
+                                me.execute_connect_to_peer(peer).await;
+                            });
+                        }
                     }
                     MeshEffect::SendMeshMessage { peer_id, message } => {
                         let shut_down = self.lock_state().node.is_shut_down();
@@ -3522,7 +3667,9 @@ impl NativeMeshNode {
                         if shut_down {
                             me.send_mesh_message(&peer_id, &message).await;
                         } else {
+                            let guard = InflightOutboundGuard::new(&self.inner);
                             tokio::spawn(async move {
+                                let _guard = guard;
                                 me.send_mesh_message(&peer_id, &message).await;
                             });
                         }
@@ -3535,7 +3682,9 @@ impl NativeMeshNode {
                         if await_after_transport_shutdown {
                             me.broadcast_mesh_message(&message).await;
                         } else {
+                            let guard = InflightOutboundGuard::new(&self.inner);
                             tokio::spawn(async move {
+                                let _guard = guard;
                                 me.broadcast_mesh_message(&message).await;
                             });
                         }
@@ -4026,6 +4175,8 @@ impl ManageRequestHandler for SessionRequestHandler {
                         extra: CanonicalMap::new(),
                     }),
                     RoomRouterDecision::LegacyRoute { action } => {
+                        let detach_effects =
+                            matches!(action, LegacyRouteAction::OnBecomeCoordinator { .. });
                         let event_opt = match action {
                             LegacyRouteAction::OnIntroduction {
                                 peer_id: intro_peer,
@@ -4067,8 +4218,17 @@ impl ManageRequestHandler for SessionRequestHandler {
                                 let host = state.host.clone();
                                 state.node.handle_transport_event(&host, ev)
                             };
-                            if let Err(err) = self.node.execute_effects(fx).await {
-                                self.node.emit_error(&err);
+                            if !fx.is_empty() {
+                                if detach_effects {
+                                    let node = self.node.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(err) = node.execute_effects(fx).await {
+                                            node.emit_error(&err);
+                                        }
+                                    });
+                                } else if let Err(err) = self.node.execute_effects(fx).await {
+                                    self.node.emit_error(&err);
+                                }
                             }
                         }
                         ManageOutcome::Ok(ManageOk {

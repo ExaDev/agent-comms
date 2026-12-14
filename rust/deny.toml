@@ -135,6 +135,7 @@ allow = [
     { crate = "sha1", reason = "Legacy SHA-1 hash used strictly in agent-comms-core X.509 SKI compat." },
     { crate = "sha2", reason = "SHA-256 hash used by agent-comms-core and wire-mesh-core." },
     { crate = "shlex", reason = "Shell word escaping helper used by cc build script." },
+    { crate = "signal-hook-registry", reason = "Unix signal notification (SIGTERM, SIGINT, SIGHUP) backing tokio's signal feature in the native agent-comms binary (#523)." },
     { crate = "signature", reason = "Signing and verifying traits used by ecdsa and ed25519." },
     { crate = "slab", reason = "Pre-allocated slab storage used by futures-util." },
     { crate = "smallvec", reason = "Small stack-allocated vector used by hyper HTTP/1.1." },

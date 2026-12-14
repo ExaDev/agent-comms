@@ -221,7 +221,7 @@ impl HttpsClient {
             let _ = conn.await;
         });
 
-        let user_agent = format!("agent-comms/{}", env!("CARGO_PKG_VERSION"));
+        let user_agent = format!("agent-comms/{}", crate::OWN_PACKAGE_VERSION);
         let mut builder = Request::builder()
             .method(http::Method::GET)
             .uri(parsed.path_and_query.as_str())

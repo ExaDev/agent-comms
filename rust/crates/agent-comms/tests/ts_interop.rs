@@ -751,19 +751,22 @@ async function handleCommand(cmd: string, params: Record<string, any>): Promise<
     }
     case "store_attach_delivery_log": {
       const handle = String(params.handle);
+      const autoAccept = params.autoAcceptRoomJoins === true;
       const store = getStore(handle);
       const log: unknown[] = [];
       storeDeliveries.set(handle, log);
       store.onDelivery = (_targetId, event) => {
         log.push(event);
+        if (autoAccept && event.type === "room_join_request") {
+          store.acceptRoomJoin(event.room, event.requesterId);
+        }
       };
       return { ok: true };
     }
     case "store_take_deliveries": {
       const handle = String(params.handle);
-      const log = storeDeliveries.get(handle) ?? [];
-      storeDeliveries.set(handle, []);
-      return log;
+      const log = storeDeliveries.get(handle);
+      return log ? log.splice(0, log.length) : [];
     }
     case "tool_dm_start": {
       const store = getStore(params.handle);
@@ -3686,4 +3689,391 @@ async fn rust_default_cc_peer_front_interops_with_ts_mesh_peer_and_node_cc_peer(
     let _ = driver.call("shutdown_all", json!({})).await;
     let errs = front_errors.lock().unwrap();
     assert!(errs.is_empty(), "unexpected front errors: {errs:?}");
+}
+
+#[tokio::test]
+async fn rust_bridge_mesh_user_cli_and_tui_interops_with_ts_mesh_store() {
+    use std::process::ExitCode;
+
+    use agent_comms::chat_controller::{ChatController, ChatControllerOptions};
+    use agent_comms::user_cli::{UserCliCommand, run_user_cli_with_options};
+    use agent_comms::user_tui::{format_for_terminal, run_chat_tui_io, tui_prompt};
+    use agent_comms_types::{DeliveryEvent, RoomMessage};
+    use tokio::io::{AsyncWriteExt as _, BufReader, duplex};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl SharedBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let Some((repo_root, tsx_bin)) = find_repo_and_tsx() else {
+        eprintln!("skipping user_cli_tui TS interop: node_modules/.bin/tsx not present");
+        return;
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "agent-comms-user-cli-tui-ts-interop-{}",
+        std::process::id()
+    ));
+    let cli_data = tmp_root.join("cli-data");
+    let cli_cwd = tmp_root.join("cli-cwd");
+    let tui_data = tmp_root.join("tui-data");
+    let tui_cwd = tmp_root.join("tui-cwd");
+    std::fs::create_dir_all(&cli_data).unwrap();
+    std::fs::create_dir_all(&cli_cwd).unwrap();
+    std::fs::create_dir_all(&tui_data).unwrap();
+    std::fs::create_dir_all(&tui_cwd).unwrap();
+    let _guard = TempDirGuard(tmp_root);
+
+    let coord_port = free_port().await;
+    let driver = TsDriver::spawn(&repo_root, &tsx_bin);
+    let ts_created = driver
+        .call("create_store", json!({ "coordinatorPort": coord_port }))
+        .await
+        .expect("create TS coordinator");
+    let ts_handle = ts_created["handle"].as_str().unwrap().to_owned();
+    let ts_peer_id = ts_created["peerId"].as_str().unwrap().to_owned();
+    driver
+        .call("init", json!({ "handle": ts_handle }))
+        .await
+        .expect("init TS coordinator");
+    driver
+        .call(
+            "store_attach_delivery_log",
+            json!({ "handle": ts_handle, "autoAcceptRoomJoins": true }),
+        )
+        .await
+        .expect("attach TS delivery log");
+    driver
+        .call(
+            "register_agent",
+            json!({
+                "handle": ts_handle,
+                "name": "ts-host",
+                "harness": "ts",
+                "cwd": "/tmp/ts-host",
+            }),
+        )
+        .await
+        .expect("register ts-host");
+    let room = driver
+        .call(
+            "create_room",
+            json!({
+                "handle": ts_handle,
+                "name": "ts-lobby",
+                "type": "public",
+                "description": "Shared TS/Rust user CLI & TUI room",
+            }),
+        )
+        .await
+        .expect("create ts-lobby");
+    let ts_room_id = room["id"].as_str().unwrap().to_owned();
+
+    let make_cli_opts = || ChatControllerOptions {
+        user_name: "RustCliJoe".to_owned(),
+        cwd: Some(cli_cwd.to_string_lossy().into_owned()),
+        data_dir: Some(cli_data.to_string_lossy().into_owned()),
+        coordinator_port: Some(coord_port),
+        ..ChatControllerOptions::default()
+    };
+
+    // 1. One-shot `agents`
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_user_cli_with_options(
+        UserCliCommand::Agents,
+        &[],
+        make_cli_opts(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8(out).unwrap().contains("ts-host"));
+
+    // 2. One-shot `rooms`
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_user_cli_with_options(
+        UserCliCommand::Rooms,
+        &[],
+        make_cli_opts(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8(out).unwrap().contains("ts-lobby"));
+
+    // 3. One-shot `send`
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_user_cli_with_options(
+        UserCliCommand::Send,
+        &[
+            "ts-lobby".to_owned(),
+            "hello".to_owned(),
+            "from".to_owned(),
+            "rust".to_owned(),
+            "cli".to_owned(),
+        ],
+        make_cli_opts(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+
+    let ts_deliveries: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let acc = Arc::clone(&ts_deliveries);
+            let rid = ts_room_id.clone();
+            async move {
+                if let Ok(Value::Array(batch)) = d
+                    .call("store_take_deliveries", json!({ "handle": h }))
+                    .await
+                {
+                    acc.lock().unwrap().extend(batch);
+                }
+                acc.lock().unwrap().iter().any(|ev| {
+                    ev["type"] == "room_message"
+                        && ev["message"]["room"] == rid
+                        && ev["message"]["content"] == "hello from rust cli"
+                })
+            }
+        },
+        "TS coordinator receives Rust CLI room message",
+    )
+    .await;
+
+    // 4. One-shot `dm`
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_user_cli_with_options(
+        UserCliCommand::Dm,
+        &[
+            ts_peer_id.clone(),
+            "dm".to_owned(),
+            "from".to_owned(),
+            "rust".to_owned(),
+            "cli".to_owned(),
+        ],
+        make_cli_opts(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    let dm_out = String::from_utf8(out).unwrap();
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        dm_out.contains("DM delivered to"),
+        "expected delivered DM result, got: {dm_out}"
+    );
+
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let acc = Arc::clone(&ts_deliveries);
+            let tid = ts_peer_id.clone();
+            async move {
+                if let Ok(Value::Array(batch)) = d
+                    .call("store_take_deliveries", json!({ "handle": h }))
+                    .await
+                {
+                    acc.lock().unwrap().extend(batch);
+                }
+                acc.lock().unwrap().iter().any(|ev| {
+                    ev["type"] == "dm"
+                        && ev["message"]["to"] == tid
+                        && ev["message"]["content"] == "dm from rust cli"
+                })
+            }
+        },
+        &format!(
+            "TS coordinator receives Rust CLI DM (cli_out={dm_out:?}, deliveries_before={:?})",
+            *ts_deliveries.lock().unwrap()
+        ),
+    )
+    .await;
+
+    // 5. One-shot `read`
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_user_cli_with_options(
+        UserCliCommand::Read,
+        &["ts-lobby".to_owned()],
+        make_cli_opts(),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("hello from rust cli")
+    );
+
+    // 6. Interactive Rust `chat` TUI against live TS coordinator
+    let tui_ctrl = ChatController::init(ChatControllerOptions {
+        user_name: "RustTuiAlice".to_owned(),
+        cwd: Some(tui_cwd.to_string_lossy().into_owned()),
+        data_dir: Some(tui_data.to_string_lossy().into_owned()),
+        coordinator_port: Some(coord_port),
+        ..ChatControllerOptions::default()
+    })
+    .await
+    .expect("init Rust TUI ChatController");
+    let tui_ctrl_ready = tui_ctrl.clone();
+    wait_until(
+        || {
+            let ctrl = tui_ctrl_ready.clone();
+            async move { ctrl.get_rooms().iter().any(|r| r.name == "ts-lobby") }
+        },
+        "Rust TUI receives ts-lobby from TS coordinator state sync",
+    )
+    .await;
+    let tui_agent_id = tui_ctrl.agent_id().to_owned();
+
+    let (client_in, server_in) = duplex(64 * 1024);
+    let tui_out = SharedBuf::default();
+    let tui_writer = Arc::new(Mutex::new(tui_out.clone()));
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+    let tui_handle = tokio::spawn(async move {
+        run_chat_tui_io(
+            tui_ctrl,
+            "RustTuiAlice",
+            BufReader::new(server_in),
+            tui_writer,
+            Some(shutdown_rx),
+        )
+        .await
+    });
+
+    wait_until(
+        || async {
+            tui_out.text().contains("Connected as") && tui_out.text().contains(&tui_prompt(None))
+        },
+        "Rust TUI initial greeting",
+    )
+    .await;
+
+    let mut input = client_in;
+    input.write_all(b"/join ts-lobby\n").await.unwrap();
+    wait_until(
+        || async {
+            let t = tui_out.text();
+            t.contains("Switched to ts-lobby.") && t.contains("hello from rust cli")
+        },
+        "Rust TUI /join ts-lobby loads existing history",
+    )
+    .await;
+
+    input.write_all(b"tui line to ts\n").await.unwrap();
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let acc = Arc::clone(&ts_deliveries);
+            let rid = ts_room_id.clone();
+            async move {
+                if let Ok(Value::Array(batch)) = d
+                    .call("store_take_deliveries", json!({ "handle": h }))
+                    .await
+                {
+                    acc.lock().unwrap().extend(batch);
+                }
+                acc.lock().unwrap().iter().any(|ev| {
+                    ev["type"] == "room_message"
+                        && ev["message"]["room"] == rid
+                        && ev["message"]["content"] == "tui line to ts"
+                })
+            }
+        },
+        "TS coordinator receives plain line from Rust TUI",
+    )
+    .await;
+
+    driver
+        .call(
+            "send_room_message",
+            json!({
+                "handle": ts_handle,
+                "roomId": ts_room_id,
+                "content": "live reply from ts",
+            }),
+        )
+        .await
+        .expect("TS sends live room reply");
+
+    let expected_ts_line = format_for_terminal(&DeliveryEvent::RoomMessage {
+        message: RoomMessage {
+            id: String::new(),
+            from: ts_peer_id.clone(),
+            room: ts_room_id.clone(),
+            content: "live reply from ts".to_owned(),
+            timestamp: String::new(),
+            reply_to: None,
+            read_by: vec![],
+            streaming_behavior: None,
+        },
+    });
+    wait_until(
+        || async { tui_out.text().contains(&expected_ts_line) },
+        "Rust TUI formats live room reply from TS",
+    )
+    .await;
+
+    input.write_all(b"/quit\n").await.unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(15), tui_handle)
+        .await
+        .expect("Rust TUI shutdown timed out")
+        .expect("Rust TUI task panicked");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(tui_out.text().contains("Goodbye!"));
+
+    wait_until(
+        || {
+            let d = &driver;
+            let h = ts_handle.clone();
+            let tid = tui_agent_id.clone();
+            async move {
+                let Ok(list) = d.call("list_agents", json!({ "handle": h })).await else {
+                    return false;
+                };
+                list.as_array().into_iter().flatten().any(|a| {
+                    a["id"].as_str() == Some(tid.as_str())
+                        && a["status"].as_str() == Some("offline")
+                })
+            }
+        },
+        "TS sees Rust TUI agent go offline after /quit",
+    )
+    .await;
+
+    let _ = driver.call("shutdown_all", json!({})).await;
 }

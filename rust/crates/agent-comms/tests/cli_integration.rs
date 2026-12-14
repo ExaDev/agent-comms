@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_comms::account::hidden_line_step;
 use agent_comms::account::{ACCOUNT_PASSPHRASE_ENV, HiddenLineStep};
-use agent_comms::args::{ACCOUNT_USAGE, CLI_USAGE_LINES};
+use agent_comms::args::{ACCOUNT_USAGE, CLI_USAGE_LINES, PAIRING_USAGE};
 use agent_comms::std_host::{StdHost, write_file_exclusive_0600};
+use agent_comms::web::pairing::PAIRING_SECRET_FILENAME;
 use agent_comms_core::host::{Host, HostErrorKind};
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::user_identity::load_or_create_user_identity;
@@ -459,4 +460,82 @@ fn hidden_line_step_matches_js_rules() {
         hidden_line_step("sec", '\x1b'),
         HiddenLineStep::Failed(_)
     ));
+}
+
+#[test]
+fn user_cli_missing_args_print_usage_to_stderr_without_touching_mesh() {
+    for (args, expected) in [
+        (vec!["send"], "Usage: agent-comms send <room> <message>"),
+        (
+            vec!["send", "only-room"],
+            "Usage: agent-comms send <room> <message>",
+        ),
+        (
+            vec!["send", "--name", "Alice", "only-room"],
+            "Usage: agent-comms send <room> <message>",
+        ),
+        (vec!["dm"], "Usage: agent-comms dm <agent-id> <message>"),
+        (
+            vec!["dm", "only-agent"],
+            "Usage: agent-comms dm <agent-id> <message>",
+        ),
+        (
+            vec!["read"],
+            "Usage: agent-comms read <room> [--since <iso>]",
+        ),
+    ] {
+        let out = Command::new(bin_path()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
+        assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), expected);
+    }
+}
+
+#[test]
+fn pairing_rotate_and_usage_errors_via_subprocess() {
+    let dir = TempDir::new("pairing-rotate");
+    let secret_path = dir.path.join(PAIRING_SECRET_FILENAME);
+
+    for args in [
+        vec!["pairing"],
+        vec!["pairing", "rotate", "extra"],
+        vec!["pairing", "unknown"],
+    ] {
+        let bad = Command::new(bin_path())
+            .args(&args)
+            .env("AGENT_COMMS_DATA_DIR", &dir.path)
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "expected failure for {args:?}");
+        assert_eq!(String::from_utf8(bad.stdout).unwrap(), "");
+        assert_eq!(String::from_utf8(bad.stderr).unwrap().trim(), PAIRING_USAGE);
+    }
+    assert!(!secret_path.exists());
+
+    let first = Command::new(bin_path())
+        .args(["pairing", "rotate"])
+        .env("AGENT_COMMS_DATA_DIR", &dir.path)
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(first.stdout).unwrap().trim(),
+        "The pairing secret has been replaced. A running bridge ends the hosted dashboard's open connections within a second, and every browser paired with the hosted dashboard must pair again, from each running bridge's /pair page."
+    );
+    assert_eq!(String::from_utf8(first.stderr).unwrap(), "");
+    let secret_1 = fs::read_to_string(&secret_path).unwrap();
+    assert!(!secret_1.trim().is_empty());
+
+    let second = Command::new(bin_path())
+        .args(["pairing", "rotate"])
+        .env("AGENT_COMMS_DATA_DIR", &dir.path)
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let secret_2 = fs::read_to_string(&secret_path).unwrap();
+    assert_ne!(secret_1, secret_2);
 }
