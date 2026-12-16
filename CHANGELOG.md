@@ -1,3 +1,14 @@
+## [11.2.0](https://github.com/ExaDev/agent-comms/compare/v11.1.1...v11.2.0) (2026-12-16)
+
+### Features
+
+* **core:** add x-agent-comms extension manifest, protocol crate, and redaction bundle ([#643](https://github.com/ExaDev/agent-comms/issues/643)) ([bb6c5a8](https://github.com/ExaDev/agent-comms/commit/bb6c5a80c188ea0af624b6b60c2038dedfa2830d))
+
+### Build
+
+* **deps:** bump @earendil-works/pi-coding-agent to 1.8.0 and eslint to 10.16.0 ([cdaaf39](https://github.com/ExaDev/agent-comms/commit/cdaaf39734de1b6ef215e64765426ae62f76553c)), references [#557](https://github.com/ExaDev/agent-comms/issues/557) [#559](https://github.com/ExaDev/agent-comms/issues/559)
+* **deps:** update serde_json/serde_core lockfile and bump cargo-deny to 0.22.2 ([ae10d20](https://github.com/ExaDev/agent-comms/commit/ae10d2040f6e15453e6d92cca21dad4585d321b9))
+
 ## [11.1.1](https://github.com/ExaDev/agent-comms/compare/v11.1.0...v11.1.1) (2026-12-09)
 
 ### Build
