@@ -10,6 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-comms-protocol"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_derive",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,68 @@
+[
+  {
+    "description": "Redact single-use ConnectionCode signing payload `<32-char nanoid>:<ISO-8601>:<hex deviceId>`.",
+    "id": "agent_comms_connection_code_message",
+    "pattern": "[A-Za-z0-9_-]{32}:\\d{4}-\\d{2}-\\d{2}T[0-9:.]+(?:Z|[+-]\\d{2}:\\d{2}):[0-9a-fA-F]{16,130}",
+    "replacement": "[REDACTED:AGENT_COMMS_CONNECTION_CODE]",
+    "target_fields": [
+      "content",
+      "code",
+      "message",
+      "annotations"
+    ]
+  },
+  {
+    "description": "Redact ConnectionCode JSON `code` tokens inside peer pairing payloads.",
+    "id": "agent_comms_connection_code_field",
+    "pattern": "(?i)(\"(?:connection_?code|code)\"\\s*:\\s*\")([A-Za-z0-9_-]{21,64})(\")",
+    "replacement": "$1[REDACTED:CONNECTION_CODE]$3",
+    "target_fields": [
+      "content",
+      "raw_json",
+      "extra_fields"
+    ]
+  },
+  {
+    "description": "Redact loopback web-pairing secrets passed via URL fragments or pairing files.",
+    "id": "agent_comms_web_pairing_secret",
+    "pattern": "(?i)(?:web[-_]?pairing[-_]?secret[#:= ]+|#pairingSecret=|#secret=)([A-Za-z0-9_+/=-]{16,})",
+    "replacement": "[REDACTED:AGENT_COMMS_PAIRING_SECRET]",
+    "target_fields": [
+      "content",
+      "url",
+      "annotations"
+    ]
+  },
+  {
+    "description": "Redact ASCII-armored PGP private key blocks referenced during ConnectionCode signing.",
+    "id": "agent_comms_pgp_private_key",
+    "pattern": "-----BEGIN PGP PRIVATE KEY BLOCK-----[\\s\\S]*?-----END PGP PRIVATE KEY BLOCK-----",
+    "replacement": "[REDACTED:PGP_PRIVATE_KEY]",
+    "target_fields": [
+      "content",
+      "raw_json",
+      "extra_fields"
+    ]
+  },
+  {
+    "description": "Redact PGP private key passphrase fields or arguments.",
+    "id": "agent_comms_passphrase_field",
+    "pattern": "(?i)(\"(?:passphrase|keyPassphrase)\"\\s*:\\s*\")([^\"]+)(\")",
+    "replacement": "$1[REDACTED:PASSPHRASE]$3",
+    "target_fields": [
+      "content",
+      "arguments",
+      "extra_fields"
+    ]
+  },
+  {
+    "description": "Redact serialized COSE_Sign1 capability tokens (`roomTokens`/`groupTokens`).",
+    "id": "agent_comms_cose_capability_token",
+    "pattern": "(?i)(\"(?:roomTokens|groupTokens)\"\\s*:\\s*\\{[^}]*?\\[\\s*\")([A-Za-z0-9+/=_-]{24,})(\")",
+    "replacement": "$1[REDACTED:COSE_CAPABILITY_TOKEN]$3",
+    "target_fields": [
+      "extra_fields",
+      "harness_state"
+    ]
+  }
+]
