@@ -1,0 +1,259 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ExaDev/agent-session/main/schema/agent-session-extension.schema.json",
+  "capabilities": {
+    "destructive_compaction": false,
+    "supports_append_only_tail": true,
+    "supports_checkpoints": false,
+    "supports_reasoning_blocks": false,
+    "supports_subagents": false,
+    "supports_tunneling": false,
+    "topology": "linear",
+    "tunnel_mechanism": null
+  },
+  "degradation_codes": [
+    {
+      "code": "X_AGENT_COMMS_EPHEMERAL_PRESENCE_DROPPED",
+      "default_severity": "warning",
+      "description": "Ephemeral mesh presence and typing beacons were omitted during session archival."
+    },
+    {
+      "code": "X_AGENT_COMMS_DELIVERY_LEDGER_SUMMARIZED",
+      "default_severity": "info",
+      "description": "Intermediate transient retry attempts were summarized into final delivery receipt status."
+    }
+  ],
+  "description": "User-defined Agent Session extension for agent-comms TCP mesh room/DM messages, delivery receipts, handoff pointers, and secret redaction rules.",
+  "display_name": "Agent Comms Mesh",
+  "harness_id": "x-agent-comms",
+  "homepage": "https://github.com/ExaDev/agent-comms",
+  "manifest_version": "1.0.0",
+  "schemas": {
+    "custom_entries": {
+      "x-agent-comms.delivery_event.v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "agent_session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "timeout",
+                  "not_connected",
+                  "connection_lost",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "delivered",
+                  "read",
+                  "queued",
+                  "refused",
+                  "dropped",
+                  "expired"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          "message_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "room": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stream_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "room_message",
+              "dm",
+              "room_invite",
+              "member_joined",
+              "member_left",
+              "room_members",
+              "member_status",
+              "delivery_status",
+              "invite_declined",
+              "name_changed",
+              "connection_request",
+              "room_join_request",
+              "capability_request"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message_id",
+          "agent",
+          "delivery"
+        ],
+        "title": "Agent Comms Delivery Event",
+        "type": "object"
+      },
+      "x-agent-comms.handoff_pointer.v1": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agent_session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stream_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_peer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent_session_id",
+          "created_at"
+        ],
+        "title": "Agent Comms Session Handoff Pointer",
+        "type": "object"
+      }
+    },
+    "harness_state": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "certificate_fingerprint": {
+          "description": "Peer transport certificate fingerprint.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "device_id": {
+          "description": "Peer SEC1 hex device identifier.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "identity_slot": {
+          "additionalProperties": false,
+          "description": "Active identity slot bound to an optional canonical agent-session handoff pointer.",
+          "properties": {
+            "agent_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "harness": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stream_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "harness",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        "peer_fingerprints": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "petnames": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Local peer petname table keyed by peer device ID.",
+          "type": "object"
+        },
+        "rooms": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "device_id",
+        "certificate_fingerprint"
+      ],
+      "title": "Agent Comms Mesh Harness State",
+      "type": "object"
+    }
+  },
+  "spec_version": "1.0.0",
+  "storage": {
+    "discovery_paths": [
+      "~/.local/share/agent-comms",
+      "~/.config/agent-comms"
+    ],
+    "file_extensions": [
+      ".json"
+    ],
+    "kind": "multi_file"
+  },
+  "version": "1.0.0"
+}

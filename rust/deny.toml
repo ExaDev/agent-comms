@@ -22,7 +22,7 @@ ignore = []
 # Only permissive licences, so nothing in the graph restricts how the crates are redistributed. A licence that no
 # crate in the graph uses fails the check, so this list is the set in use.
 unused-allowed-license = "deny"
-allow = ["MIT"]
+allow = ["MIT", "Unicode-3.0"]
 
 [bans]
 multiple-versions = "deny"
@@ -45,8 +45,15 @@ deny = [
 
 allow = [
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
-    { crate = "serde_json", reason = "Reads the JSON the corpus and its manifest are written in." },
+    { crate = "agent-comms-protocol", reason = "Sans-I/O protocol envelopes, session handoff pointers, and redaction bundle." },
+    { crate = "proc-macro2", reason = "Macro token support required by serde_derive." },
+    { crate = "quote", reason = "Quasi-quoting required by serde_derive." },
+    { crate = "serde", reason = "Serialization derive support for protocol envelopes and rules." },
     { crate = "serde_core", reason = "The serialisation traits serde_json is written against." },
+    { crate = "serde_derive", reason = "Derive macros for Serialize and Deserialize." },
+    { crate = "serde_json", reason = "Reads the JSON the corpus and its manifest are written in." },
+    { crate = "syn", reason = "Rust syntax parsing required by serde_derive." },
+    { crate = "unicode-ident", reason = "Identifier validation required by proc-macro2 and syn." },
     { crate = "itoa", reason = "serde_json formats integers with it." },
     { crate = "memchr", reason = "serde_json scans strings with it." },
     { crate = "zmij", reason = "serde_json formats floating point numbers with it." },
