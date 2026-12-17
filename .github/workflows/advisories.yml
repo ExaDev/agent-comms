@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         working-directory: rust
         run: rustup toolchain install
@@ -39,15 +41,5 @@ jobs:
         with:
           tool: cargo-deny@0.22.2
       - name: Check the lock file against the advisory database
-        run: sh scripts/rust.sh advisories
-
-  # Dependabot reads Cargo.lock and the toolchain file, and no tool installed by name in a workflow, so this fails when the cargo-deny pin is behind a release older than the cooldown the check names.
-  tool-pins:
-    name: Tool pins are current
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - run: python3 -I scripts/test_check_tool_pins.py
-      - run: python3 -I scripts/check-tool-pins.py
+        working-directory: rust
+        run: cargo deny --locked check advisories

@@ -4,7 +4,7 @@
  * The worker's own upstream needs no mapping: it posts the flat object to the bridge's `POST /api/action`, whose dispatcher does this same mapping on the server.
  */
 
-import type { ActionResult } from "../contract.js";
+import type { ActionResult } from "./client/contract.js";
 
 type RoomType = "public" | "private" | "secret";
 

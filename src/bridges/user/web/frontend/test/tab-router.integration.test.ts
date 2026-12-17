@@ -16,7 +16,7 @@ import {
 } from "../mesh-worker.js";
 import type { StreamedEvent } from "../event-pump.js";
 import type { TabContract } from "../tab-contract.js";
-import type { MeshEvent } from "../../contract.js";
+import type { MeshEvent } from "../client/contract.js";
 
 type TabClient = ContractRouterClient<TabContract>;
 

@@ -11,9 +11,9 @@ import type {
   ActionResult,
   DisplayNamePartsWire,
   MeshEvent,
-} from "../contract.js";
-import type { MeshGraph, MeshTraceResult } from "../../../../core/transport.js";
-import type { RoomMessage } from "../../../../core/types.js";
+} from "./client/contract.js";
+import type { MeshGraph, MeshTraceResult } from "./types.js";
+import type { RoomMessage } from "../../../../../generated/schemas.js";
 import type { StreamedEvent } from "./event-pump.js";
 
 type RoomType = "public" | "private" | "secret";

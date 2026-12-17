@@ -12,205 +12,100 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
-  contents: write
-  id-token: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 env:
-  # pnpm/action-setup bootstraps pnpm with `npm install`, which also runs `npm audit` against the registry's legacy audit endpoint. That endpoint is being retired ("This endpoint is being retired. Use the bulk advisory endpoint instead"), and on 2026-10-22 it stalled the bootstrap for five minutes in every job (a green run earlier completed the same step in seven seconds), pushing the Test job past its timeout. The audit of a one-package bootstrap install tells nothing, so it is switched off for every job.
+  # pnpm/action-setup bootstraps pnpm with `npm install`; disable audit to avoid legacy audit stalls.
   NPM_CONFIG_AUDIT: "false"
 
 jobs:
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-      - run: pnpm install --frozen-lockfile
-      # No remote cache configured (would need a TURBO_TOKEN/TURBO_TEAM), so actions/cache is the fallback: it persists turbo's own per-task content hashes across runs so an unchanged task can still skip re-execution here, not just on a developer's machine.
-      - uses: actions/cache@v6
-        with:
-          path: .turbo
-          key: turbo-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
-          restore-keys: |
-            turbo-${{ runner.os }}-${{ github.job }}-
-      - run: pnpm run lint
-
-  typecheck:
-    name: Typecheck
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-      - run: pnpm install --frozen-lockfile
-      - uses: actions/cache@v6
-        with:
-          path: .turbo
-          key: turbo-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
-          restore-keys: |
-            turbo-${{ runner.os }}-${{ github.job }}-
-      - run: pnpm run typecheck
-
-  test:
-    name: Test
-    needs: [native-binaries]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      AGENT_COMMS_USE_PREBUILT_BIN: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-      - run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v7
-        with:
-          name: agent-comms-bin-linux-x64
-          path: bin
-      - run: chmod +x bin/linux-x64/agent-comms
-      - uses: actions/cache@v6
-        with:
-          path: .turbo
-          key: turbo-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
-          restore-keys: |
-            turbo-${{ runner.os }}-${{ github.job }}-
-      - run: pnpm run build
-      - run: pnpm test
-      - run: pnpm test:delivery
-      - run: pnpm test:smoke
-      - run: pnpm test:package
-
-  e2e:
-    name: E2E
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-      - run: pnpm install --frozen-lockfile
-      - name: Resolve Playwright version
-        id: playwright
-        run: echo "version=$(pnpm exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
-      # Browser binaries are versioned by Playwright itself, so the version is the whole cache key.
-      - uses: actions/cache@v6
-        id: playwright-browsers
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
-      - name: Install Playwright browser and system dependencies
-        if: steps.playwright-browsers.outputs.cache-hit != 'true'
-        run: pnpm exec playwright install --with-deps chromium
-      # The cache holds only the browser download; the OS libraries it needs live outside it and are not restored, so they are installed on every run.
-      - name: Install Playwright system dependencies
-        if: steps.playwright-browsers.outputs.cache-hit == 'true'
-        run: pnpm exec playwright install-deps chromium
-      - run: pnpm test:e2e
-
-  mutation:
-    name: Mutation Testing (${{ matrix.file }})
-    # A dispatch that only names a registry_ref is publishing a missed version to the MCP registry, which mutation testing has no part in and which takes hours of runner time, so the matrix is skipped for it.
-    if: github.event_name == 'workflow_dispatch' && inputs.registry_ref == ''
-    runs-on: ubuntu-latest
-    # One job per file instead of one job for all of them: each gets its own runner (its own 4 vCPUs, not shared with the others), so every file's mutants run genuinely in parallel across separate machines rather than sequentially through a single job's own worker pool. The prior single-job run took over an hour and was still going when a too-short timeout cancelled it -- this is the actual fix for that, not just a bigger number. The list grew from the original three files once mesh-store.ts's own logic was split across ten collaborator files -- each now gets its own matrix entry and its own mutation score, matching stryker.config.ts's own mutate list.
-    strategy:
-      fail-fast: false
-      matrix:
-        file:
-          [
-            identity,
-            mesh-store,
-            wire-mesh-transport,
-            agent-registry,
-            connection-approval,
-            delivery-engine,
-            federation-bridge,
-            mesh-store-shared,
-            peer-lifecycle,
-            room-lifecycle,
-            room-messaging,
-            room-protocol,
-            room-wire-extensions,
-            stale-agent-checker,
-          ]
-    # 120 minutes wasn't enough for mesh-store.ts specifically -- it was still running (identity.ts finished in 20 minutes, wire-mesh-transport.ts's own dry run failed in under 2) when that ceiling cancelled it on the first real matrix dispatch. Raised back to the same generous budget the prior single-job run used; a shorter-lived file finishing early costs the other matrix entries nothing, since each runs on its own independent runner.
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      - run: pnpm exec stryker run stryker.config.ts --mutate "src/core/${{ matrix.file }}.ts"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: mutation-report-${{ matrix.file }}
-          path: reports/mutation/mutation.html
-          retention-days: 30
-
-  # The Rust workspace under rust/ is built and tested by cargo, not turbo, so these jobs sit beside the turbo-driven ones and need no pnpm install. The toolchain is whatever rust/rust-toolchain.toml pins, so the file stays the one place that names a version, and every cargo command runs against the committed Cargo.lock. The commands live in scripts/rust-checks.sh so the pre-push hook runs the same ones.
   rust:
     name: Rust
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         working-directory: rust
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Guards, their tests, format, clippy (warnings denied) and tests
-        run: sh scripts/rust-checks.sh
+      - name: Hygiene, workspace invariants, format, clippy, tests, and wasm32 check
+        working-directory: rust
+        run: |
+          cargo run --locked -p xtask -- hygiene
+          cargo run --locked -p xtask -- check-workspace
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
+          cargo check --locked --target wasm32-unknown-unknown -p agent-comms-protocol -p agent-comms-types -p agent-comms-core -p agent-comms-wasm
 
-  # The deny check (bans, licences and sources) fails on any crate not allowlisted in rust/deny.toml, on a licence outside its list and on a source outside crates.io and the sibling repositories deny.toml names. Advisories are left out on purpose: the database changes without any change here, so a required check that read it would turn every open pull request red at once; .github/workflows/advisories.yml runs them on a schedule and when the lock file changes. The job name contains cargo-deny on purpose: it is how a check on main's head is recognised as the one enforcing the allowlist. The tool is pinned to an exact release and installed as a prebuilt binary, so a new cargo-deny cannot change what passes without a change here. It runs from rust/ so the pinned toolchain resolves the graph, against the committed Cargo.lock.
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         working-directory: rust
         run: rustup toolchain install
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.22.2
-      - name: Check the dependency allowlist
-        run: sh scripts/rust.sh deny
-      # cargo-deny cannot fail on an allowed crate nothing uses, so the allowlist is compared with the graph cargo-deny itself reports, separately.
-      - name: Check the allowlist lists exactly the dependency graph
-        run: python3 -I scripts/check-deny-allowlist.py
-      - name: Test that check against a platform-gated crate
-        run: python3 -I scripts/test_check_deny_allowlist.py
+      - name: Check dependency bans, boundaries, licenses, sources, and allowlist parity
+        working-directory: rust
+        run: |
+          cargo deny --locked check bans licenses sources
+          cargo deny --locked --config deny-boundaries.toml check bans
+          cargo run --locked -p xtask -- check-deny-allowlist
+
+  frontend-spa:
+    name: Frontend SPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+      - run: pnpm install --frozen-lockfile
+      - name: Generate isomorphic WASM bindings for SPA
+        working-directory: rust
+        run: cargo run --locked -p xtask -- npm agent-comms
+      - run: pnpm run typecheck
+      - run: pnpm run build:frontend
+      - name: Verify built SPA assets
+        run: |
+          for asset in index.html bundle.js mesh-worker.js sw.js manifest.json; do
+            test -s "src/bridges/user/web/dist/$asset"
+          done
 
   native-binaries:
     name: Native binaries (${{ matrix.platform }})
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 30
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -241,6 +136,8 @@ jobs:
             native_test: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install musl linker tools on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -257,26 +154,161 @@ jobs:
           key: ${{ matrix.platform }}-${{ matrix.target }}
       - name: Test native binary crate
         if: matrix.native_test
+        working-directory: rust
         shell: bash
-        run: sh scripts/rust.sh test-bin "${{ matrix.target }}"
+        run: cargo test --locked -p agent-comms --target "${{ matrix.target }}"
       - name: Build stripped release binary
+        working-directory: rust
         shell: bash
-        run: sh scripts/rust.sh build-bin "${{ matrix.target }}"
+        run: cargo run --locked -p xtask -- build-bin "${{ matrix.target }}"
       - uses: actions/upload-artifact@v7
         with:
           name: agent-comms-bin-${{ matrix.platform }}
           path: bin
           if-no-files-found: error
 
-  # The single stable target for the main ruleset: it aggregates every job that runs on a pull request, so the required check never needs updating when a job is added, renamed or split. It runs even when a needed job fails or is cancelled, because a skipped aggregate would read as passing. A needed job that finishes as skipped counts as passing. Jobs that run only on a push or a dispatch are not needed, and src/test/ci-required-checks.unit.test.ts holds that to the exact conditions it recognises.
+  npm-and-host-plugins:
+    name: npm & Host Plugins
+    needs: [native-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v7
+        with:
+          name: agent-comms-bin-linux-x64
+          path: bin
+      - run: chmod +x bin/linux-x64/agent-comms
+      - run: pnpm install --frozen-lockfile
+      - name: Stage unified agent-comms npm package and check size budget
+        working-directory: rust
+        run: |
+          cargo run --locked -p xtask -- npm build --skip-bin
+          cargo run --locked -p xtask -- package-size
+      - name: Verify package exports and TypeScript definitions
+        run: |
+          pnpm dlx publint --strict dist/npm/agent-comms
+          pnpm dlx @arethetypeswrong/cli --pack dist/npm/agent-comms --ignore-rules no-resolution cjs-resolves-to-esm
+      - name: Verify Node 22+ host plugins, panic containment, and isomorphic ./protocol
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from "node:assert/strict";
+          import { createRequire } from "node:module";
+          const require = createRequire(import.meta.url);
+          const beforeSigint = process.listenerCount("SIGINT");
+          const beforeSigterm = process.listenerCount("SIGTERM");
+          const rootMod = await import("./dist/npm/agent-comms/native/index.mjs");
+          const piMod = await import("./dist/npm/agent-comms/native/pi.mjs");
+          const ocMod = await import("./dist/npm/agent-comms/native/opencode.mjs");
+          const cjsRoot = require("./dist/npm/agent-comms/native/index.cjs");
+          const cjsPi = require("./dist/npm/agent-comms/native/pi.cjs");
+          const cjsOc = require("./dist/npm/agent-comms/native/opencode.cjs");
+          assert.equal(typeof rootMod.default, "function");
+          assert.equal(typeof piMod.default, "function");
+          assert.equal(typeof ocMod.AgentCommsPlugin, "function");
+          assert.equal(typeof cjsRoot, "function");
+          assert.equal(typeof cjsPi, "function");
+          assert.equal(typeof cjsOc.AgentCommsPlugin, "function");
+          const ts = rootMod.commsToolSchema();
+          assert.ok(Array.isArray(ts.actions) && ts.actions.length > 0);
+          assert.throws(() => rootMod.triggerTestPanic(), (e) => e instanceof rootMod.AgentCommsError && e.code === "INTERNAL_PANIC");
+          const registered = { events: new Map(), tools: [], cmds: [] };
+          const piHandle = piMod.default({
+            on: (ev, fn) => registered.events.set(ev, fn),
+            registerTool: (t) => registered.tools.push(t),
+            registerCommand: (n, c) => registered.cmds.push({ n, c }),
+            sendMessage: () => {},
+          }, { enableWebServer: false, enableCcPeerFront: false, enableProjectRoom: false, enableGossipInterval: false, enableVersionCheck: false });
+          assert.equal(registered.tools[0].name, "agent_comms");
+          await registered.events.get("session_start")?.({}, { ui: { setStatus() {}, notify() {} } });
+          const toolRes = await registered.tools[0].execute("tc-1", { action: "status" });
+          assert.equal(typeof toolRes.content?.[0]?.text, "string");
+          await registered.events.get("session_shutdown")?.();
+          await piHandle.dispose();
+          const oc = await ocMod.AgentCommsPlugin({
+            client: { tui: { appendPrompt: async () => {}, submitPrompt: async () => {} }, session: { list: async () => ({ data: [] }), prompt: async () => {} } },
+            options: { enableWebServer: false, enableCcPeerFront: false, enableProjectRoom: false, enableGossipInterval: false, enableVersionCheck: false },
+          });
+          await oc.event({ event: { type: "session.idle" } });
+          await oc.dispose();
+          assert.equal(process.listenerCount("SIGINT"), beforeSigint);
+          assert.equal(process.listenerCount("SIGTERM"), beforeSigterm);
+          const proto = await import("./dist/npm/agent-comms/protocol/protocol.js");
+          assert.equal(typeof proto.protocolConstants(), "object");
+          const bundle = proto.redactionRuleBundle();
+          assert.ok(Array.isArray(bundle) && bundle.length > 0);
+          const roomEnv = { id: "m1", from: "agent-a", room: "r1", content: "hi", timestamp: "2026-12-17T00:00:00Z", readBy: [] };
+          const parsedRoom = proto.parseRoomMessageEnvelope(roomEnv);
+          assert.equal(parsedRoom.room, "r1");
+          const roomProj = proto.roomMessageToProjection(parsedRoom, false);
+          const backRoom = proto.projectionToRoomMessage(roomProj);
+          assert.equal(backRoom.content, "hi");
+          assert.equal(backRoom.room, "r1");
+          const dmEnv = { id: "d1", from: "agent-a", to: "agent-b", content: "ping", timestamp: "2026-12-17T00:00:00Z", readBy: [] };
+          const parsedDm = proto.parseDmMessageEnvelope(dmEnv);
+          assert.equal(parsedDm.id, "d1");
+          const dmProj = proto.dmMessageToProjection(parsedDm, false);
+          const backDm = proto.projectionToDmMessage(dmProj);
+          assert.equal(backDm.content, "ping");
+          assert.equal(backDm.to, "agent-b");
+          EOF
+      - name: Verify Bun host plugins and isomorphic ./protocol
+        run: |
+          bun --eval '
+          import assert from "node:assert/strict";
+          const rootMod = await import("./dist/npm/agent-comms/native/index.mjs");
+          assert.ok(rootMod.commsToolSchema().actions.length > 0);
+          assert.throws(() => rootMod.triggerTestPanic(), (e) => e instanceof rootMod.AgentCommsError && e.code === "INTERNAL_PANIC");
+          const events = new Map();
+          const tools = [];
+          const piHandle = rootMod.default({
+            on: (ev, fn) => events.set(ev, fn),
+            registerTool: (t) => tools.push(t),
+            registerCommand: () => {},
+            sendMessage: () => {},
+          }, { enableWebServer: false, enableCcPeerFront: false, enableProjectRoom: false, enableGossipInterval: false, enableVersionCheck: false });
+          await events.get("session_start")?.({}, { ui: { setStatus() {}, notify() {} } });
+          await tools[0].execute("tc-bun", { action: "status" });
+          await events.get("session_shutdown")?.();
+          await piHandle.dispose();
+          const oc = await rootMod.AgentCommsPlugin({
+            client: { tui: { appendPrompt: async () => {}, submitPrompt: async () => {} }, session: { list: async () => ({ data: [] }), prompt: async () => {} } },
+            options: { enableWebServer: false, enableCcPeerFront: false, enableProjectRoom: false, enableGossipInterval: false, enableVersionCheck: false },
+          });
+          await oc.event({ event: { type: "session.idle" } });
+          await oc.dispose();
+          const proto = await import("./dist/npm/agent-comms/protocol/protocol.js");
+          const roomEnv = { id: "m1", from: "agent-a", room: "r1", content: "hi", timestamp: "2026-12-17T00:00:00Z", readBy: [] };
+          const backRoom = proto.projectionToRoomMessage(proto.roomMessageToProjection(proto.parseRoomMessageEnvelope(roomEnv), false));
+          assert.equal(backRoom.room, "r1");
+          const dmEnv = { id: "d1", from: "agent-a", to: "agent-b", content: "ping", timestamp: "2026-12-17T00:00:00Z", readBy: [] };
+          const backDm = proto.projectionToDmMessage(proto.dmMessageToProjection(proto.parseDmMessageEnvelope(dmEnv), false));
+          assert.equal(backDm.to, "agent-b");
+          assert.ok(Array.isArray(proto.redactionRuleBundle()) && proto.redactionRuleBundle().length > 0);
+          '
+
   required-checks:
     name: Required Checks
     if: always()
-    needs: [lint, typecheck, test, e2e, rust, cargo-deny, native-binaries]
+    needs: [rust, cargo-deny, frontend-spa, npm-and-host-plugins, native-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     steps:
       - name: Every required job succeeded or was skipped
         env:
@@ -295,7 +327,7 @@ jobs:
   pages:
     name: GitHub Pages
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [lint, typecheck, test]
+    needs: [rust, frontend-spa]
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -305,12 +337,26 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: wasm-bindgen-cli@0.2.130
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version-file: .tool-versions
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:frontend
+      - name: Generate isomorphic WASM bindings and build SPA
+        run: |
+          cargo run --locked --manifest-path rust/Cargo.toml -p xtask -- npm agent-comms
+          pnpm run build:frontend
       - name: Assemble static site
         run: |
           mkdir -p github-pages
@@ -325,21 +371,27 @@ jobs:
   release:
     name: Release
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [lint, typecheck, test, e2e, rust, cargo-deny, native-binaries]
+    needs: [rust, cargo-deny, frontend-spa, npm-and-host-plugins, native-binaries]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      issues: write
+      pull-requests: write
     steps:
-      # The release commit is a direct push to main, and main's ruleset requires status checks on every change unless the actor is a bypass actor. The default GITHUB_TOKEN is not one, so the push authenticates as the org-wide "exadev" GitHub App instead, which is an Integration bypass actor on this repository's ruleset. GITHUB_TOKEN stays in the semantic-release env below for creating the GitHub release and commenting on issues and pull requests.
       - name: Generate a token for the release push
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
           client-id: Iv23liLMzahHqi38Qo4c
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-      # The token is left persisted in the checkout's git config: semantic-release first tries the repository URL as it stands and only falls back to token-derived URLs when that push is refused, so persisted App credentials are what its push to main authenticates with.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cocogitto@6.5.0,wasm-bindgen-cli@0.2.130
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -356,25 +408,45 @@ jobs:
           path: bin
       - name: Mark downloaded Unix binaries executable
         run: chmod +x bin/linux-*/* bin/darwin-*/*
-      - run: pnpm run build
-      - name: Check packed package size budget
-        run: sh scripts/rust.sh xtask package-size
-      - run: HUSKY=0 pnpm exec semantic-release
+      - name: Compute Cocogitto release bump and sync manifests
+        id: bump
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! cog bump --auto --dry-run >/dev/null 2>&1; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cog bump --auto --skip-ci
+          next_ver=$(jq -r .version package.json)
+          git push --follow-tags
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "tag=v${next_ver}" >> "$GITHUB_OUTPUT"
+      - name: Build unified npm package and check size budget
+        if: steps.bump.outputs.released == 'true'
+        working-directory: rust
+        run: |
+          cargo run --locked -p xtask -- npm build --skip-bin
+          cargo run --locked -p xtask -- package-size
+      - name: Publish npm package via OIDC and create GitHub release
+        if: steps.bump.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          npm publish ./dist/npm/agent-comms --provenance --access public
+          gh release create "$RELEASE_TAG" --generate-notes
 
-  # The registry publish is separate from the release job so that an outage of the MCP registry fails only this job, never the release: semantic-release stops at the first failing publish step, and a publish step here once left a version on npm and tagged without its GitHub release (run 39670379457, v8.15.4). It is re-runnable and skips a version the registry already lists, so a failed run is fixed by re-running it, and a version missed by an outage is published by dispatching this workflow with `registry_ref` set to that version's tag (a dispatch runs the workflow file of the ref it is dispatched on, and a tag carries the older file without this job, so it is dispatched on main).
+  # The registry publish is separate from the release job so that an outage of the MCP registry fails only this job, never the release.
   registry:
     name: MCP registry
     if: ${{ !cancelled() && needs.release.result != 'failure' && ((github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch') }}
     needs: [release]
     runs-on: ubuntu-latest
-    # The workflow-level permissions are broad enough for the release job (contents, issues and pull requests, all write). This job runs a third-party-shaped action with the OIDC token that publishes under this repository's registry namespace, so it gets only what the action's own README asks for: a read checkout and the OIDC token. A moved tag on that action then cannot write to this repository.
     permissions:
       contents: read
       id-token: write
     steps:
-      # A push to main publishes what the release job just committed, which is main's new tip and not the commit this run started from. The publisher is the pinned `ExaDev/mcp-registry-publish` action, never code from a release tag, so a backfill of an old version runs today's retry handling; a dispatch naming a `registry_ref` takes only that tag's server.json from it.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref == 'refs/heads/main' && 'main' || github.ref }}
@@ -387,4 +459,3 @@ jobs:
           git show FETCH_HEAD:server.json > server.json
       # Pinned to the commit of the release, not the moving major tag: GitHub's secure use guidance is a full-length SHA, since a tag can be moved, and this step holds the registry publishing identity. Dependabot's github-actions updates keep the pin current.
       - uses: ExaDev/mcp-registry-publish@e52a7b1fb0c466bddb416fa3aeb7fd745ff0c2e3 # v1.0.8
-

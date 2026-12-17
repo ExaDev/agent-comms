@@ -25,8 +25,8 @@ import type {
   RoomMessage,
 } from "./types.js";
 import type { TabContract } from "./tab-contract.js";
-import type { DisplayNamePartsWire, MeshEvent } from "../contract.js";
-import { probeForBridge } from "../bridge-port-range.js";
+import type { DisplayNamePartsWire, MeshEvent } from "./client/contract.js";
+import { probeForBridge } from "./client/bridge-port-range.js";
 import { pumpEvents } from "./event-pump.js";
 import { dispatchAction } from "./dispatch-action.js";
 import { isServedByBridge } from "./served-by-bridge.js";

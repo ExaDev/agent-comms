@@ -1,0 +1,30 @@
+[package]
+name = "agent-comms-napi"
+description = "Pure-Rust Node-API (napi-rs) in-process host-plugin bindings for Pi ExtensionAPI and OpenCode AgentCommsPlugin."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+agent-comms.workspace = true
+agent-comms-core.workspace = true
+agent-comms-types.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[build-dependencies]
+napi-build.workspace = true
+
+[lints]
+workspace = true

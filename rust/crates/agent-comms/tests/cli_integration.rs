@@ -180,7 +180,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     // Seed pre-existing settings/configs to verify preservation and trimming.
     fs::write(
         home.join(".pi/agent/settings.json"),
-        "{\n  \"theme\": \"dark\",\n  \"extensions\": [\n    \"/unrelated/Bridges/pi/agent-comms-extra\",\n    \"/other/plugin\"\n  ]\n}\n",
+        "{\n  \"theme\": \"dark\",\n  \"extensions\": [\n    \"/unrelated/Bridges/pi/agent-comms-extra\",\n    \"/legacy/agent-comms/src/bridges/pi\",\n    \"/other/plugin\"\n  ]\n}\n",
     )
     .unwrap();
     fs::write(
@@ -191,7 +191,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     fs::write(home.join(".codex/config.toml"), "model = \"gpt-5\"\n\n\n").unwrap();
     fs::write(
         cwd.join("opencode.json"),
-        "{\n  \"theme\": \"nord\",\n  \"plugin\": [\"/other/plugin.ts\"]\n}\n",
+        "{\n  \"theme\": \"nord\",\n  \"plugin\": [\n    \"/legacy/agent-comms/src/bridges/opencode/plugin.ts\",\n    \"/other/plugin.ts\"\n  ]\n}\n",
     )
     .unwrap();
 
@@ -231,17 +231,13 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     assert!(setup_stdout.contains("✓ Done! 4 harnesses configured."));
     assert!(setup_stdout.contains("Bridges run via: npx agent-comms bridge <id>"));
 
-    let pi_expected = pkg.join("src").join("bridges").join("pi");
-    let opencode_expected = pkg
-        .join("src")
-        .join("bridges")
-        .join("opencode")
-        .join("plugin.ts");
+    let pi_expected = pkg.join("native").join("pi.mjs");
+    let opencode_expected = pkg.join("native").join("opencode.mjs");
 
     assert_eq!(
         fs::read_to_string(home.join(".pi/agent/settings.json")).unwrap(),
         format!(
-            "{{\n  \"theme\": \"dark\",\n  \"extensions\": [\n    \"/unrelated/Bridges/pi/agent-comms-extra\",\n    \"/other/plugin\",\n    \"{}\"\n  ]\n}}\n",
+            "{{\n  \"theme\": \"dark\",\n  \"extensions\": [\n    \"/unrelated/Bridges/pi/agent-comms-extra\",\n    \"/legacy/agent-comms/src/bridges/pi\",\n    \"/other/plugin\",\n    \"{}\"\n  ]\n}}\n",
             pi_expected.display()
         )
     );
@@ -256,7 +252,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     assert_eq!(
         fs::read_to_string(cwd.join("opencode.json")).unwrap(),
         format!(
-            "{{\n  \"theme\": \"nord\",\n  \"plugin\": [\n    \"/other/plugin.ts\",\n    \"{}\"\n  ]\n}}\n",
+            "{{\n  \"theme\": \"nord\",\n  \"plugin\": [\n    \"/legacy/agent-comms/src/bridges/opencode/plugin.ts\",\n    \"/other/plugin.ts\",\n    \"{}\"\n  ]\n}}\n",
             opencode_expected.display()
         )
     );

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "bindings/agent-comms-napi",
     "bindings/agent-comms-wasm",
     "crates/agent-comms",
     "crates/agent-comms-cc-peer",
@@ -22,6 +23,7 @@ repository = "https://github.com/ExaDev/agent-comms"
 [workspace.dependencies]
 aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+agent-comms = { path = "crates/agent-comms" }
 agent-comms-types = { path = "crates/agent-comms-types" }
 agent-comms-cc-peer = { path = "crates/agent-comms-cc-peer" }
 agent-comms-core = { path = "crates/agent-comms-core" }
@@ -40,6 +42,9 @@ http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
 js-sys = { version = "0.3.107", default-features = false }
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
+napi = { version = "3.17", default-features = false, features = ["napi8", "serde-json", "dyn-symbols"] }
+napi-build = { version = "2.7", default-features = false }
+napi-derive = { version = "3.8", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
 rustix = { version = "1", default-features = false, features = ["std", "process", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -5,7 +5,7 @@
 import {
   BRIDGE_PORT_BASE,
   bridgePairingPageUrl,
-} from "../../bridge-port-range.js";
+} from "../client/bridge-port-range.js";
 import { Burger, Button, Group, Stack, Text } from "@mantine/core";
 import { SubmitRow } from "web-ui-primitives";
 import type { DisplayMessage, Room } from "../types.js";

@@ -7,7 +7,7 @@ all-features = true
 # A crate listed here is refused unless one of its wrappers depends on it directly. The async runtime and the
 # HTTP stack belong to the native binary alone; the wasm-bindgen family belongs to the binding and web crates.
 deny = [
-    { crate = "tokio", wrappers = ["agent-comms", "hyper", "tokio-rustls", "wire-mesh-core"], reason = "The async runtime is enabled only for the native agent-comms binary and its wire-mesh-core TLS session runtime; library crates are sans-IO and do no I/O." },
+    { crate = "tokio", wrappers = ["agent-comms", "agent-comms-napi", "hyper", "tokio-rustls", "wire-mesh-core"], reason = "The async runtime is enabled only for the native agent-comms binary, its agent-comms-napi host plugin runtime, and wire-mesh-core TLS session runtime; library crates are sans-IO and do no I/O." },
     { crate = "socket2", wrappers = ["agent-comms", "tokio"], reason = "Shared-port UDP socket configuration (SO_REUSEADDR/SO_REUSEPORT) belongs to the native agent-comms binary (and tokio's own networking backend)." },
     { crate = "hyper", wrappers = ["agent-comms"], reason = "The HTTP server and client are the native binary's." },
     { crate = "webpki-roots", wrappers = ["agent-comms", "wire-mesh-core"], reason = "Mozilla WebPKI root certificates belong only to the native agent-comms HTTPS client (#520) and wire-mesh-core's wss:// TLS transport; library crates are sans-IO." },

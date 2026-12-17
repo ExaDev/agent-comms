@@ -3,7 +3,7 @@
 # crates are listed too, since cargo-deny applies the allowlist to every crate in the graph.
 #
 # The list is exactly the crates in the dependency graph: cargo-deny has no option to fail on an allowed crate that
-# nothing uses, so scripts/check-deny-allowlist.py compares the two in CI. A crate is added in the change that
+# nothing uses, so `cargo run -p xtask -- check-deny-allowlist` compares the two in CI. A crate is added in the change that
 # first depends on it, and removed in the change that drops it.
 #
 # Library crates use std, serde and serde_json, and the git dependencies on wire-mesh and trilean the sources table
@@ -44,6 +44,7 @@ allow = [
     { crate = "agent-comms-conformance", reason = "Loads the conformance corpus and checks it against its format." },
     { crate = "agent-comms-core", reason = "Sans-IO core protocol logic and pure helpers for agent-comms." },
     { crate = "agent-comms-mcp", reason = "Transport-agnostic newline-delimited JSON-RPC handler for MCP stdio servers shared with agent-permissions." },
+    { crate = "agent-comms-napi", reason = "Pure-Rust napi-rs native addon exporting in-process Pi ExtensionAPI and OpenCode AgentCommsPlugin entrypoints (N25)." },
     { crate = "agent-comms-protocol", reason = "Sans-IO protocol envelopes, InterAgentMessageEntry projections, session handoff pointers, and redaction bundle (N07)." },
     { crate = "agent-comms-types", reason = "Protocol entities, action unions, wire messages, errors, and schema definitions." },
     { crate = "agent-comms-wasm", reason = "WebAssembly binding crate exposing schemas and core logic to JS and browsers." },
@@ -73,6 +74,7 @@ allow = [
     { crate = "cipher", reason = "Block and stream cipher traits used by aes and aes-gcm." },
     { crate = "cmov", reason = "Constant-time conditional moves used by crypto-bigint." },
     { crate = "const-oid", reason = "Compile-time ASN.1 OID constants used by p256, sec1, and spki." },
+    { crate = "convert_case", reason = "Identifier case conversion used internally by napi-derive." },
     { crate = "cpubits", reason = "Target pointer-width constants used by ctutils." },
     { crate = "cpufeatures", reason = "Runtime SIMD feature detection used by aes and polyval." },
     { crate = "crc32fast", reason = "CRC-32 checksum used by flate2 in agent-session-codecs." },
@@ -80,6 +82,7 @@ allow = [
     { crate = "crypto-bigint", reason = "Fixed-width big integers used by p256 and elliptic-curve." },
     { crate = "crypto-common", reason = "Common traits shared across RustCrypto digest and cipher crates." },
     { crate = "ctr", reason = "CTR block mode used by aes-gcm." },
+    { crate = "ctor", reason = "Static constructor registration used internally by napi." },
     { crate = "ctutils", reason = "Constant-time helper traits used by digest 0.11 and sec1." },
     { crate = "curve25519-dalek", reason = "Curve25519 arithmetic used by ed25519-dalek in wire-mesh-core." },
     { crate = "curve25519-dalek-derive", reason = "SIMD backend selector proc-macro used by curve25519-dalek." },
@@ -100,7 +103,13 @@ allow = [
     { crate = "flate2", reason = "Pure-Rust DEFLATE/zlib codec used by agent-session-codecs." },
     { crate = "fluent-uri", reason = "RFC 3986 URI parser used by referencing in jsonschema." },
     { crate = "foldhash", reason = "Fast non-cryptographic hasher used by hashbrown." },
+    { crate = "futures", reason = "Async stream and sink traits used by napi." },
+    { crate = "futures-channel", reason = "Async channels used by futures." },
     { crate = "futures-core", reason = "Core async stream traits used by wire-mesh-core." },
+    { crate = "futures-executor", reason = "Blocking/local executor helpers used by futures." },
+    { crate = "futures-io", reason = "Async I/O traits used by futures." },
+    { crate = "futures-macro", reason = "Async procedural macros used by futures." },
+    { crate = "futures-sink", reason = "Async sink traits used by futures." },
     { crate = "futures-task", reason = "Future task waker utilities used by futures-util." },
     { crate = "futures-util", reason = "Async combinators used by js-sys on Wasm targets." },
     { crate = "generic-array", reason = "Type-level fixed arrays used by digest 0.10 and aead." },
@@ -126,6 +135,8 @@ allow = [
     { crate = "jsonschema-regex", reason = "ECMA-262 regex dialect adapter used by jsonschema." },
     { crate = "jsonschema-value", reason = "Typed JSON Schema AST value representation used by jsonschema." },
     { crate = "libc", reason = "Platform C bindings used by getrandom on Unix targets." },
+    { crate = "libloading", reason = "Dynamic shared library loader used by napi-sys." },
+    { crate = "link-section", reason = "ELF/Mach-O/PE linker section macro used by ctor." },
     { crate = "linux-raw-sys", reason = "Linux raw syscall definitions used by rustix without libc." },
     { crate = "lock_api", reason = "Locking trait abstractions used by parking_lot." },
     { crate = "memchr", reason = "serde_json scans strings with it." },
@@ -133,6 +144,12 @@ allow = [
     { crate = "minicbor", reason = "Canonical CBOR codec used by wire-mesh-wire and wire-mesh-core." },
     { crate = "miniz_oxide", reason = "Pure-Rust DEFLATE compression core backing flate2." },
     { crate = "mio", reason = "Non-blocking OS I/O event poller backing tokio networking." },
+    { crate = "napi", reason = "Pure-Rust Node-API (N-API) binding runtime for agent-comms-napi." },
+    { crate = "napi-build", reason = "Build-script cdylib linker setup for agent-comms-napi." },
+    { crate = "napi-derive", reason = "Procedural macros generating Node-API exports in agent-comms-napi." },
+    { crate = "napi-derive-backend", reason = "Codegen backend for napi-derive." },
+    { crate = "napi-sys", reason = "Raw Node-API C FFI declarations used by napi." },
+    { crate = "nohash-hasher", reason = "Identity hasher for integer keys used internally by napi." },
     { crate = "num-bigint", reason = "Arbitrary-precision integers used by jsonschema numeric validation." },
     { crate = "num-integer", reason = "Integer math helpers used by num-bigint." },
     { crate = "num-traits", reason = "Numeric traits used by crypto-bigint in wasm/crypto dependencies." },
@@ -164,6 +181,7 @@ allow = [
     { crate = "regex-syntax", reason = "Regex AST parser backing regex and regex-automata." },
     { crate = "rfc6979", reason = "Deterministic ECDSA nonce generation used by ecdsa and p256." },
     { crate = "ring", reason = "Cryptographic primitives powering rustls mutual-TLS handshakes." },
+    { crate = "rustc-hash", reason = "Fast deterministic hash map used internally by napi." },
     { crate = "rustix", reason = "Safe Rust Unix process liveness and raw-mode terminal wrappers for agent-comms CLI." },
     { crate = "rustc_version", reason = "Rustc version probe used by curve25519-dalek build script." },
     { crate = "rustls", reason = "Mutual-TLS protocol implementation used by wire-mesh-core net/tls adapters." },
@@ -207,6 +225,7 @@ allow = [
     { crate = "typenum", reason = "Type-level integers used by generic-array and hybrid-array." },
     { crate = "unicode-general-category", reason = "Unicode character category lookup used by fancy-regex." },
     { crate = "unicode-ident", reason = "Unicode identifier validation used by syn and proc-macro2." },
+    { crate = "unicode-segmentation", reason = "Grapheme segmentation used by convert_case in napi-derive." },
     { crate = "universal-hash", reason = "Universal hash traits used by ghash and polyval." },
     { crate = "untrusted", reason = "Safe byte-slice reader used by ring and rustls-webpki." },
     { crate = "uuid-simd", reason = "Fast UUID parser used by jsonschema format validators." },

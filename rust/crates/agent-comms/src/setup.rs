@@ -279,9 +279,8 @@ fn pi_settings_path(env: &SetupEnv) -> PathBuf {
 
 fn pi_bridge_dir(env: &SetupEnv) -> String {
     env.pkg_dir
-        .join("src")
-        .join("bridges")
-        .join("pi")
+        .join("native")
+        .join("pi.mjs")
         .to_string_lossy()
         .into_owned()
 }
@@ -322,17 +321,39 @@ fn remove_pi(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     let settings_path = pi_settings_path(env);
     let mut settings = read_json_object_or_empty(&settings_path).unwrap_or_default();
     if let Some(extensions) = string_list_field(&settings, "extensions") {
+        let bridge_entry = pi_bridge_dir(env);
+        let legacy_bridge_entry = env
+            .pkg_dir
+            .join("src")
+            .join("bridges")
+            .join("pi")
+            .to_string_lossy()
+            .into_owned();
         let filtered: Vec<String> = extensions
             .into_iter()
             .filter(|entry| {
-                let lower = entry.to_lowercase();
-                let segments: Vec<&str> = lower.split('/').collect();
-                let matches_pi_bridge = segments
+                let normalized = entry.to_lowercase().replace('\\', "/");
+                let segments: Vec<&str> = normalized.split('/').collect();
+                let matches_legacy_pi = segments
                     .iter()
                     .position(|&s| s == "bridges")
                     .is_some_and(|idx| segments.get(idx + 1) == Some(&"pi"))
-                    && lower.contains("agent-comms");
-                !matches_pi_bridge
+                    && normalized.contains("agent-comms");
+                let matches_native_pi =
+                    segments
+                        .iter()
+                        .position(|&s| s == "native")
+                        .is_some_and(|idx| {
+                            matches!(
+                                segments.get(idx + 1).copied(),
+                                Some("pi" | "pi.mjs" | "pi.cjs")
+                            )
+                        })
+                        && normalized.contains("agent-comms");
+                !(matches_legacy_pi
+                    || matches_native_pi
+                    || entry == &bridge_entry
+                    || entry == &legacy_bridge_entry)
             })
             .collect();
         set_string_list_field(&mut settings, "extensions", filtered);
@@ -523,10 +544,8 @@ fn opencode_config_path(env: &SetupEnv) -> PathBuf {
 
 fn opencode_plugin_path(env: &SetupEnv) -> String {
     env.pkg_dir
-        .join("src")
-        .join("bridges")
-        .join("opencode")
-        .join("plugin.ts")
+        .join("native")
+        .join("opencode.mjs")
         .to_string_lossy()
         .into_owned()
 }
@@ -553,8 +572,28 @@ fn remove_opencode(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
         return Ok(());
     };
     let bridge_dir = opencode_plugin_path(env);
+    let legacy_bridge_path = env
+        .pkg_dir
+        .join("src")
+        .join("bridges")
+        .join("opencode")
+        .join("plugin.ts")
+        .to_string_lossy()
+        .into_owned();
     if let Some(plugins) = string_list_field(&config, "plugin") {
-        let filtered: Vec<String> = plugins.into_iter().filter(|p| p != &bridge_dir).collect();
+        let filtered: Vec<String> = plugins
+            .into_iter()
+            .filter(|p| {
+                let normalized = p.to_lowercase().replace('\\', "/");
+                let is_agent_comms = normalized.contains("agent-comms");
+                let matches_legacy =
+                    is_agent_comms && normalized.ends_with("/src/bridges/opencode/plugin.ts");
+                let matches_native = is_agent_comms
+                    && (normalized.ends_with("/native/opencode.mjs")
+                        || normalized.ends_with("/native/opencode.cjs"));
+                p != &bridge_dir && p != &legacy_bridge_path && !matches_legacy && !matches_native
+            })
+            .collect();
         set_string_list_field(&mut config, "plugin", filtered);
         write_json_file(&config_path, &config, out)?;
         writeln!(out, "  Removed agent-comms from {}", config_path.display())

@@ -7,7 +7,7 @@
 import {
   PAIRING_FRAGMENT_PARAM,
   PAIRING_SECRET_PATTERN,
-} from "../pairing-protocol.js";
+} from "./client/pairing-protocol.js";
 
 /** The storage key the secret is kept under. */
 export const PAIRING_STORAGE_KEY = "agent-comms-pairing-secret";

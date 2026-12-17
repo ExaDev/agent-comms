@@ -10,7 +10,7 @@ import { useState } from "react";
 import type { MeshClient } from "../mesh-client.js";
 import { MeshGraphView } from "./MeshGraphView.js";
 import { MeshTraceView } from "./MeshTraceView.js";
-import { formatDisplayName } from "../../../../../core/display-name.js";
+import { formatDisplayName } from "../../../../../../generated/core.js";
 
 interface MeshPanelProps {
   /** Narrowed to just the two utils this component actually uses, the same Pick-based narrowing dispatch-action.ts's ActionDispatchClient already established for the same "component/function only needs a slice of the full client" shape. */

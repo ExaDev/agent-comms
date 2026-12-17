@@ -1,7 +1,10 @@
-//! Build and release tasks (`npm agent-comms`, `sync-release-metadata`, `package-size`),
-//! run via `sh scripts/rust.sh xtask <subcommand>`.
+//! Build, packaging, and governance tasks (`npm agent-comms`, `npm build`, `hygiene`,
+//! `check-workspace`, `check-deny-allowlist`, `build-bin`, `sync-release-metadata`, `package-size`).
 
 mod companion;
+mod guards;
+mod hygiene;
+mod npm_pkg;
 mod package_size;
 mod release_metadata;
 
@@ -42,7 +45,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
             let layout = Layout {
                 rust: &rust,
                 package_directory: root,
-                install_command: "sh scripts/rust.sh install-wasm-bindgen",
+                install_command: "cargo install --locked --version 0.2.130 wasm-bindgen-cli",
             };
             build_npm_package(
                 &AGENT_COMMS_PACKAGE,
@@ -50,42 +53,62 @@ fn run(arguments: &[String]) -> Result<(), String> {
                 &layout,
                 Some(&companion::AgentCommsCompanion),
             )?;
-            let init_node = root.join(AGENT_COMMS_PACKAGE.out_dir).join("init.node.js");
-            let fast_loader = concat!(
-                "import { existsSync, readFileSync } from \"node:fs\";\n",
-                "import { join } from \"node:path\";\n",
-                "import { initSync } from \"./agent_comms_wasm.js\";\n\n",
-                "function loadWasm() {\n",
-                "  const url = new URL(\"./agent_comms_wasm_bg.wasm\", import.meta.url);\n",
-                "  if (url.protocol === \"file:\") return readFileSync(url);\n",
-                "  const raw = decodeURIComponent(url.pathname);\n",
-                "  const fsPath = raw.startsWith(\"/@fs/\") ? raw.slice(4) : join(process.cwd(), raw.replace(/^\\/+/, \"\"));\n",
-                "  if (existsSync(fsPath)) return readFileSync(fsPath);\n",
-                "  return readFileSync(join(process.cwd(), \"generated\", \"agent_comms_wasm_bg.wasm\"));\n",
-                "}\n\n",
-                "initSync({ module: loadWasm() });\n",
-            );
-            std::fs::write(&init_node, fast_loader)
-                .map_err(|err| format!("failed to write {}: {err}", init_node.display()))?;
-            Ok(())
+            npm_pkg::assert_zero_node_builtins(&root.join(AGENT_COMMS_PACKAGE.out_dir))
+        }
+        [command, sub, rest @ ..] if command == "npm" && sub == "build" => {
+            let mut skip_native = false;
+            let mut skip_bin = false;
+            for flag in rest {
+                match flag.as_str() {
+                    "--skip-native" => skip_native = true,
+                    "--skip-bin" => skip_bin = true,
+                    other => {
+                        return Err(format!("unknown flag for xtask npm build: {other}"));
+                    }
+                }
+            }
+            npm_pkg::build_unified_package(
+                &rust,
+                root,
+                &AGENT_COMMS_PACKAGE,
+                &companion::AgentCommsCompanion,
+                skip_native,
+                skip_bin,
+            )
+        }
+        [command, rest @ ..] if command == "hygiene" => hygiene::run(rest),
+        [command] if command == "check-workspace" => guards::check_workspace(&rust),
+        [command, rest @ ..] if command == "check-deny-allowlist" => {
+            guards::check_deny_allowlist(&rust, rest)
+        }
+        [command, rest @ ..] if command == "build-bin" => {
+            guards::build_bin(&rust, root, rest).map(|_| ())
         }
         [command] if command == "sync-release-metadata" => {
             release_metadata::sync_release_metadata(root)
         }
-        [command] if command == "package-size" => {
-            package_size::check_package_size(root, package_size::MAX_PACKED_TARBALL_BYTES)
-        }
+        [command] if command == "package-size" => npm_package_size(root, package_size::MAX_PACKED_TARBALL_BYTES),
         [command, flag, raw_budget] if command == "package-size" && flag == "--max-bytes" => {
             let max_bytes: u64 = raw_budget
                 .parse()
                 .map_err(|_| format!("invalid --max-bytes value: {raw_budget}"))?;
-            package_size::check_package_size(root, max_bytes)
+            npm_package_size(root, max_bytes)
         }
         _ => Err(
-            "usage: sh scripts/rust.sh xtask <npm agent-comms | sync-release-metadata | package-size [--max-bytes <bytes>]>"
+            "usage: cargo run --manifest-path rust/Cargo.toml -p xtask -- <npm agent-comms | npm build [--skip-native] [--skip-bin] | hygiene | check-workspace | check-deny-allowlist | build-bin [target] | sync-release-metadata | package-size [--max-bytes <bytes>]>"
                 .to_owned(),
         ),
     }
+}
+
+fn npm_package_size(root: &Path, max_bytes: u64) -> Result<(), String> {
+    let staged = root.join("dist").join("npm").join("agent-comms");
+    let target = if staged.is_dir() {
+        staged
+    } else {
+        root.to_path_buf()
+    };
+    package_size::check_package_size(&target, max_bytes)
 }
 
 fn rust_directory() -> PathBuf {

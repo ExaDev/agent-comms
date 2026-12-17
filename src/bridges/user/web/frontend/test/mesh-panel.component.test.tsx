@@ -13,7 +13,7 @@ import { MeshPanel } from "../components/MeshPanel.js";
 import type { MeshGraph, MeshTraceResult } from "../types.js";
 import { stubMantineJsdomGlobals } from "./jsdom-mantine-polyfills.js";
 import { renderWithMantine } from "./render-with-mantine.js";
-import { shortId } from "../../../../../core/display-name.js";
+import { shortId } from "../../../../../../generated/core.js";
 
 const getMeshGraphMock = vi.fn<() => Promise<MeshGraph>>();
 const getDisplayNamesMock =

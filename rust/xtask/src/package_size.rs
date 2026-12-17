@@ -5,15 +5,17 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// Packed tarball budget for Wave 7 (`#515`):
-/// - Stripped `linux-x64` binary (`649,128` B raw, `329,624` B gzipped): `agent_comms::mesh`
-///   (`tokio`/`rustls`) is unrouted from `main.rs` until switchover (`#525`/`#526`) and is
-///   stripped by release LTO in `#515`.
-/// - Measured package tarball (`npm pack --dry-run`): `4,613,239` packed bytes
-///   (`14,516,699` unpacked bytes, 864 files).
-/// - 8 MiB (`8_388_608` bytes) leaves headroom for 6-platform variance while catching bloat;
-///   this budget will be re-measured and revised when `#525`/`#526` link `agent_comms::mesh`.
-pub const MAX_PACKED_TARBALL_BYTES: u64 = 8 * 1024 * 1024;
+/// Packed tarball budget for Wave N25 (`agent-comms` unified npm package):
+/// - Stripped `linux-x64` native `agent-comms` binary (`8.7 MB` raw: full mesh + `tokio` +
+///   `rustls` + `hyper` + `agent-session` IR/codecs): `cli` + `bridge` + `web` + `tui`.
+/// - Stripped `linux-x64` `native/agent_comms_napi.node` addon (`8.7 MB` raw).
+/// - Isomorphic `./protocol` WASM + inline JS + wrapper bundle (`4.9 MB` raw).
+/// - Measured single-platform tarball (`npm pack --dry-run`): `9,741,455` packed bytes
+///   (`23,412,068` B unpacked, 54 files). With all 6 release platform binaries (`bin/*`)
+///   bundled in CI release (~`3.3 MiB` packed per additional platform), total packed size is
+///   ~`26-28 MiB`; `32 MiB` (`33_554_432` bytes) leaves headroom across target toolchains
+///   while catching unintended bloat.
+pub const MAX_PACKED_TARBALL_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackMetrics {

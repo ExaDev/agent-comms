@@ -1,5 +1,6 @@
 //! WebAssembly bindings exposing `agent-comms-types` schemas and `agent-comms-core` pure logic.
 
+mod protocol;
 mod wave2a;
 mod wave2b;
 mod wave3a;
@@ -10,6 +11,7 @@ mod wave4c;
 mod wave4d;
 mod wave5a;
 mod wave5b;
+pub use protocol::*;
 pub use wave2a::*;
 pub use wave2b::*;
 pub use wave3a::*;

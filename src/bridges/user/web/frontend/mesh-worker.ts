@@ -8,20 +8,20 @@
 
 import { implement } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/message-port";
-import { acquireTicket } from "../pairing-handshake.js";
-import { MeshEventPublisher } from "../event-publisher.js";
+import { acquireTicket } from "./client/pairing-handshake.js";
+import { MeshEventPublisher } from "./client/event-publisher.js";
 import {
   EVENTS_PATH,
   SESSION_HEADER,
   TICKET_HEADER,
   openEventStream,
-} from "../event-stream.js";
+} from "./client/event-stream.js";
 import type {
   ActionResult,
   DisplayNamePartsWire,
   MeshEvent,
   SerialisedState,
-} from "../contract.js";
+} from "./client/contract.js";
 import { tabContract } from "./tab-contract.js";
 import { pumpEvents, type StreamedEvent } from "./event-pump.js";
 import type {
@@ -29,7 +29,7 @@ import type {
   MeshGraphEdge,
   MeshTraceLocal,
   MeshTraceResult,
-} from "../../../../core/transport.js";
+} from "./types.js";
 import type {
   AgentIdentity as CoreAgentIdentity,
   DmMessage as CoreDmMessage,
@@ -37,7 +37,7 @@ import type {
   Room as CoreRoom,
   RoomMessage as CoreRoomMessage,
   StreamingBehavior,
-} from "../../../../core/types.js";
+} from "../../../../../generated/schemas.js";
 
 // ---------------------------------------------------------------------------
 // SharedWorker environment types

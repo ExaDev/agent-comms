@@ -49,6 +49,8 @@ impl Companion for AgentCommsCompanion {
             ("schemas.d.ts", schemas_dts()),
             ("core.js", core_js(package)),
             ("core.d.ts", core_dts()),
+            ("protocol.js", protocol_js(package)),
+            ("protocol.d.ts", protocol_dts()),
         ] {
             fs::write(dist.join(name), contents).map_err(|error| format!("{name}: {error}"))?;
         }
@@ -6465,4 +6467,168 @@ export declare function createTransportEvents<
 ): TransportEventsDispatch<THandle, TRevocation, TFrame>;
 "#
         .to_owned()
+}
+
+fn protocol_js(package: &Package<'_>) -> String {
+    let glue = package.glue;
+    format!(
+        r##"import "#init";
+import * as wasm from "./{glue}.js";
+
+export * from "./schemas.js";
+export * from "./core.js";
+
+export function protocolConstants() {{
+  return wasm.protocolConstants();
+}}
+
+export function parseRoomMessageEnvelope(value) {{
+  return wasm.parseRoomMessageEnvelope(value);
+}}
+
+export function parseDmMessageEnvelope(value) {{
+  return wasm.parseDmMessageEnvelope(value);
+}}
+
+export function parseSessionHandoffPointer(value) {{
+  return wasm.parseSessionHandoffPointer(value);
+}}
+
+export function parseIdentitySlotRef(value) {{
+  return wasm.parseIdentitySlotRef(value);
+}}
+
+export function parseDeliveryEventEnvelope(value) {{
+  return wasm.parseDeliveryEventEnvelope(value);
+}}
+
+export function roomMessageToProjection(msg, read = false) {{
+  return wasm.roomMessageToProjection(msg, read);
+}}
+
+export function projectionToRoomMessage(projection) {{
+  return wasm.projectionToRoomMessage(projection);
+}}
+
+export function dmMessageToProjection(msg, read = false) {{
+  return wasm.dmMessageToProjection(msg, read);
+}}
+
+export function projectionToDmMessage(projection) {{
+  return wasm.projectionToDmMessage(projection);
+}}
+
+export function redactionRuleBundle() {{
+  return wasm.redactionRuleBundle();
+}}
+"##
+    )
+}
+
+fn protocol_dts() -> String {
+    r#"import type { MessageDelivery, StreamingBehavior } from "./schemas.js";
+
+export * from "./schemas.js";
+export * from "./core.js";
+
+export interface ProtocolConstants {
+  readonly extensionSchemaUrl: string;
+  readonly harnessExtensionId: string;
+  readonly deliveryEventCustomType: string;
+  readonly handoffPointerCustomType: string;
+}
+
+export interface SessionHandoffPointer {
+  agent_session_id: string;
+  stream_id?: string | undefined;
+  harness?: string | undefined;
+  target_peer_id?: string | undefined;
+  room?: string | undefined;
+  created_at: string;
+}
+
+export interface IdentitySlotRef {
+  harness: string;
+  cwd: string;
+  agent_session_id?: string | undefined;
+  stream_id?: string | undefined;
+}
+
+export interface RoomMessageEnvelope {
+  id: string;
+  from: string;
+  room: string;
+  content: string;
+  timestamp: string;
+  replyTo?: string | undefined;
+  readBy: string[];
+  streamingBehavior?: StreamingBehavior | undefined;
+  agentSessionId?: string | undefined;
+  streamId?: string | undefined;
+}
+
+export interface DmMessageEnvelope {
+  id: string;
+  from: string;
+  to: string;
+  content: string;
+  timestamp: string;
+  readBy: string[];
+  streamingBehavior?: StreamingBehavior | undefined;
+  agentSessionId?: string | undefined;
+  streamId?: string | undefined;
+}
+
+export interface DeliveryEventEnvelope {
+  type: string;
+  message_id: string;
+  agent: string;
+  room?: string | undefined;
+  delivery: MessageDelivery;
+  agent_session_id?: string | undefined;
+  stream_id?: string | undefined;
+}
+
+export interface InterAgentMessageProjection {
+  kind: string;
+  from_stream_id: string | null;
+  to_stream_id: string | null;
+  priority: string | null;
+  trigger_turn: boolean;
+  content: string;
+  read: boolean;
+  annotations: Record<string, string>;
+}
+
+export interface RedactionRuleSpec {
+  id: string;
+  description: string;
+  pattern: string;
+  replacement: string;
+  target_fields: string[];
+}
+
+export declare function protocolConstants(): ProtocolConstants;
+export declare function parseRoomMessageEnvelope(value: unknown): RoomMessageEnvelope;
+export declare function parseDmMessageEnvelope(value: unknown): DmMessageEnvelope;
+export declare function parseSessionHandoffPointer(value: unknown): SessionHandoffPointer;
+export declare function parseIdentitySlotRef(value: unknown): IdentitySlotRef;
+export declare function parseDeliveryEventEnvelope(value: unknown): DeliveryEventEnvelope;
+export declare function roomMessageToProjection(
+  msg: Readonly<RoomMessageEnvelope>,
+  read?: boolean,
+): InterAgentMessageProjection;
+export declare function projectionToRoomMessage(
+  projection: Readonly<InterAgentMessageProjection>,
+): RoomMessageEnvelope;
+export declare function dmMessageToProjection(
+  msg: Readonly<DmMessageEnvelope>,
+  read?: boolean,
+): InterAgentMessageProjection;
+export declare function projectionToDmMessage(
+  projection: Readonly<InterAgentMessageProjection>,
+): DmMessageEnvelope;
+export declare function redactionRuleBundle(): RedactionRuleSpec[];
+"#
+    .to_owned()
 }

@@ -1,0 +1,27 @@
+# Cocogitto (pure-Rust conventional commits & changelog automation)
+from_latest_tag = true
+ignore_merge_commits = true
+tag_prefix = "v"
+
+pre_bump_hooks = [
+  "jq --arg v '{{version}}' '.version = $v' package.json > package.json.tmp && mv package.json.tmp package.json",
+  "cargo run --locked --manifest-path rust/Cargo.toml -p xtask -- sync-release-metadata",
+  "git add package.json server.json .claude-plugin/plugin.json .claude-plugin/marketplace.json",
+]
+
+[commit_types]
+feat = { changelog_title = "Features" }
+fix = { changelog_title = "Bug Fixes" }
+perf = { changelog_title = "Performance Improvements" }
+refactor = { changelog_title = "Code Refactoring", omit_from_changelog = true }
+docs = { changelog_title = "Documentation", omit_from_changelog = true }
+style = { changelog_title = "Styles", omit_from_changelog = true }
+test = { changelog_title = "Tests", omit_from_changelog = true }
+build = { changelog_title = "Build System", omit_from_changelog = true }
+ci = { changelog_title = "Continuous Integration", omit_from_changelog = true }
+chore = { changelog_title = "Miscellaneous Chores", omit_from_changelog = true }
+revert = { changelog_title = "Reverts" }
+
+[changelog]
+path = "CHANGELOG.md"
+authors = [{ signature = "Joseph Mearman", username = "Mearman" }]

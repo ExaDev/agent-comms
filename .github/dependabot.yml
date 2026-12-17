@@ -23,7 +23,7 @@ updates:
     labels:
       - dependencies
 
-  # The Rust workspace's lock file and its toolchain pin. The cargo-deny version the workflows install is outside both ecosystems, and scripts/check-tool-pins.py checks it on a schedule.
+  # The Rust workspace's lock file and its toolchain pin.
   - package-ecosystem: cargo
     directory: /rust
     schedule:

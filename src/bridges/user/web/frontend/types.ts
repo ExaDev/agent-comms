@@ -7,11 +7,7 @@
 import type {
   MessageDelivery,
   RoomMessage as CoreRoomMessage,
-} from "../../../../core/types.js";
-import type {
-  MeshGraph as CoreMeshGraph,
-  MeshTraceResult as CoreMeshTraceResult,
-} from "../../../../core/transport.js";
+} from "../../../../../generated/schemas.js";
 
 // ---------------------------------------------------------------------------
 // Agent & Room
@@ -41,7 +37,7 @@ export interface Room {
   invited: string[];
 }
 
-/** A type-only alias onto core/types.ts's real Zod-inferred RoomMessage -- a hand-duplicated interface here previously drifted from it under exactOptionalPropertyTypes (an optional field typed `x?: T` here vs Zod's own `x?: T | undefined`), surfaced when agent-comms#206 first passed a real oRPC-sourced RoomMessage[] through this type. A type-only import is erased entirely at build time, so this costs nothing in the browser bundle despite core/types.ts importing Zod at runtime. */
+/** Alias onto the generated Rust schema RoomMessage type. */
 export type RoomMessage = CoreRoomMessage;
 
 export interface DmMessage {
@@ -147,9 +143,38 @@ export type DisplayMessage =
 // Mesh connection graph & path trace (agent-comms#199/#201)
 // ---------------------------------------------------------------------------
 
-/** Type-only aliases onto core/transport.ts's own interfaces, matching the plain JSON the bridge serves. */
-export type MeshGraph = CoreMeshGraph;
-export type MeshTraceResult = CoreMeshTraceResult;
+export type ManageOutcome =
+  | { result: "ok"; [key: string]: unknown }
+  | { result: "error"; code: string; message?: string | undefined };
+
+export interface MeshGraphEdge {
+  kind: "direct" | "relay";
+  from: string;
+  to: string;
+  via?: string | undefined;
+}
+
+export interface MeshGraph {
+  nodes: string[];
+  edges: MeshGraphEdge[];
+}
+
+export interface MeshTraceLocal {
+  relayed: boolean;
+  hubAddress?: string | undefined;
+}
+
+export interface MeshTraceRemote {
+  relayed: boolean;
+  hubAddress?: string | undefined;
+}
+
+export interface MeshTraceResult {
+  rttMs: number;
+  local: MeshTraceLocal;
+  remote?: MeshTraceRemote | undefined;
+  outcome: ManageOutcome;
+}
 
 // ---------------------------------------------------------------------------
 // Project tree (sidebar directory tree)

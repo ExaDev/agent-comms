@@ -1,2 +1,0 @@
-# eslint --fix on the staged files through lint-staged, which stages what the fix changed and restores the tree if the hook fails.
-pnpm exec lint-staged
