@@ -161,12 +161,16 @@ async fn bridge_mesh_loads_identities_persists_device_id_and_reports_version_dri
         cwd: "/tmp/project-a".to_owned(),
         dir: Some(dir_a.path_str()),
         data_dir: Some(dir_a.path_str()),
+        agent_session_id: None,
+        stream_id: None,
     };
     let slot_b = IdentitySlot {
         harness: "test-harness-b".to_owned(),
         cwd: "/tmp/project-b".to_owned(),
         dir: Some(dir_b.path_str()),
         data_dir: Some(dir_b.path_str()),
+        agent_session_id: None,
+        stream_id: None,
     };
 
     let mesh_a = create_bridge_mesh(
@@ -203,6 +207,8 @@ async fn bridge_mesh_loads_identities_persists_device_id_and_reports_version_dri
             cwd: "/tmp/project-ephemeral".to_owned(),
             dir: Some(ephemeral_dir.path_str()),
             data_dir: Some(ephemeral_dir.path_str()),
+            agent_session_id: None,
+            stream_id: None,
         };
         let initial_ephemeral = create_bridge_mesh(
             &ephemeral_slot,
@@ -271,6 +277,8 @@ async fn bridge_mesh_loads_identities_persists_device_id_and_reports_version_dri
         cwd: "/tmp/front-project".to_owned(),
         dir: Some(front_dir.path_str()),
         data_dir: Some(front_dir.path_str()),
+        agent_session_id: None,
+        stream_id: None,
     };
     let mut front_store = SlotStore::new();
     let front_identity = load_identity_for_front(&mut front_store, &host, &front_slot)
@@ -485,12 +493,16 @@ async fn bridge_mesh_forms_over_first_contact_without_coordinator() {
         cwd: "/tmp/fc-a".to_owned(),
         dir: Some(dir_a.path_str()),
         data_dir: Some(dir_a.path_str()),
+        agent_session_id: None,
+        stream_id: None,
     };
     let slot_b = IdentitySlot {
         harness: "fc-b".to_owned(),
         cwd: "/tmp/fc-b".to_owned(),
         dir: Some(dir_b.path_str()),
         data_dir: Some(dir_b.path_str()),
+        agent_session_id: None,
+        stream_id: None,
     };
 
     let mesh_a = create_bridge_mesh(
@@ -620,6 +632,8 @@ async fn one_shot_user_cli_send_dm_rooms_agents_read_and_usage() {
             cwd: "/tmp/cli-coord".to_owned(),
             dir: Some(coord_data.path_str()),
             data_dir: Some(coord_data.path_str()),
+            agent_session_id: None,
+            stream_id: None,
         },
         BridgeMeshOptions {
             coordinator_port: Some(coord_port),
@@ -829,6 +843,8 @@ async fn chat_tui_cooked_mode_slash_commands_plain_send_live_deliveries_and_quit
             cwd: "/tmp/tui-coord".to_owned(),
             dir: Some(coord_data.path_str()),
             data_dir: Some(coord_data.path_str()),
+            agent_session_id: None,
+            stream_id: None,
         },
         BridgeMeshOptions {
             coordinator_port: Some(coord_port),
@@ -1223,6 +1239,8 @@ fn signal_handover_child_helper() {
             cwd: cwd.clone(),
             dir: Some(data_dir.clone()),
             data_dir: Some(data_dir),
+            agent_session_id: None,
+            stream_id: None,
         };
         let bridge = create_bridge_mesh(
             &slot,
@@ -1341,6 +1359,8 @@ async fn shutdown_signals_hand_over_coordinator_port_and_release_lock() {
             cwd: child_cwd.to_string_lossy().into_owned(),
             dir: Some(child_data.to_string_lossy().into_owned()),
             data_dir: Some(child_data.to_string_lossy().into_owned()),
+            agent_session_id: None,
+            stream_id: None,
         };
 
         let mut child = ChildKillGuard(Some(
@@ -1373,6 +1393,8 @@ async fn shutdown_signals_hand_over_coordinator_port_and_release_lock() {
                 cwd: "/tmp/survivor".to_owned(),
                 dir: Some(std::mem::take(&mut survivor_slot_dir)),
                 data_dir: Some(survivor_data.to_string_lossy().into_owned()),
+                agent_session_id: None,
+                stream_id: None,
             },
             BridgeMeshOptions {
                 coordinator_port: Some(coord_port),

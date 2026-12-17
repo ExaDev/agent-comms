@@ -33,6 +33,8 @@ fn slot(dir: &str) -> IdentitySlot {
         cwd: "/repo".to_owned(),
         dir: Some(dir.to_owned()),
         data_dir: None,
+        agent_session_id: None,
+        stream_id: None,
     }
 }
 

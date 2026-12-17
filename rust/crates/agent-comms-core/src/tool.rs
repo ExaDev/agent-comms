@@ -44,12 +44,12 @@ use crate::tool_format::{
     format_mesh_listen_result, format_mesh_listeners_result, format_mesh_pending_result,
     format_mesh_reject_result, format_mesh_set_visibility_result, format_mesh_trace_result,
     format_mesh_unadvertise_result, format_mesh_unlisten_result, format_pgp_fetch_error,
-    format_read_room_result, format_redeem_connection_code_result, format_register_result,
-    format_room_accept_result, format_room_pending_result, format_room_reject_result,
-    format_send_room_result, format_unknown_action_error, format_update_result,
-    format_web_url_status, format_whoami_result, gateway_trust_unavailable, not_mesh_backed,
-    validate_gateway_trust_input, validate_gateway_untrust_input, validate_listener_policy,
-    visibility_unavailable, whoami_not_registered,
+    format_read_room_result, format_redeem_connection_code_result, format_redeem_refusal,
+    format_register_result, format_room_accept_result, format_room_pending_result,
+    format_room_reject_result, format_send_room_result, format_unknown_action_error,
+    format_update_result, format_web_url_status, format_whoami_result, gateway_trust_unavailable,
+    not_mesh_backed, validate_gateway_trust_input, validate_gateway_untrust_input,
+    validate_listener_policy, visibility_unavailable, whoami_not_registered,
 };
 use crate::version_report::{PeerVersions, handle_query_version};
 
@@ -1170,6 +1170,16 @@ impl<'a, S: AsyncCommsStore + ?Sized> CommsTool<'a, S> {
                 if !self.features.has_redeem_connection_code() {
                     return Ok(connection_codes_unavailable());
                 }
+                if signature.is_none() {
+                    return Ok(format_redeem_refusal(
+                        "This connection code is not signed. An unsigned code names whatever device its text says, whoever wrote it, so this tool does not redeem one.",
+                    ));
+                }
+                if public_key.is_none() && fingerprint.is_none() {
+                    return Ok(format_redeem_refusal(
+                        "This connection code is signed, but no publicKey or fingerprint was supplied to say whose signature to accept, and a signature checked against no one proves nothing.",
+                    ));
+                }
                 let candidate = ConnectionCode {
                     code,
                     expires_at,
@@ -1460,8 +1470,8 @@ mod tests {
             CommsResult::err("Failed to add listener: only coordinator can add listeners")
         );
 
-        // Unsigned code with fingerprint does NOT fetch keyserver before calling redeem
-        let _ = block_on_ready(tool.handle(
+        // Unsigned code is refused without fetching keyserver or redeeming
+        let unsigned_res = block_on_ready(tool.handle(
             &ctx,
             CommsAction::GatewayRedeemConnectionCode {
                 code: "code-1".to_owned(),
@@ -1473,6 +1483,25 @@ mod tests {
             },
         ))
         .expect("ready");
+        assert!(unsigned_res.is_error);
+        assert!(unsigned_res.content.contains("agent-comms gateway redeem"));
+        assert!(tool_host.fetched_fp.borrow().is_empty());
+
+        // Signed code without publicKey or fingerprint is refused without redeeming
+        let unpinned_res = block_on_ready(tool.handle(
+            &ctx,
+            CommsAction::GatewayRedeemConnectionCode {
+                code: "code-1b".to_owned(),
+                expires_at: "2026-02-02T01:00:00.000Z".to_owned(),
+                device: "aa".repeat(32),
+                signature: Some("SIG".to_owned()),
+                public_key: None,
+                fingerprint: None,
+            },
+        ))
+        .expect("ready");
+        assert!(unpinned_res.is_error);
+        assert!(unpinned_res.content.contains("agent-comms gateway redeem"));
         assert!(tool_host.fetched_fp.borrow().is_empty());
 
         // Signed code with fingerprint and no public_key fetches PGP key first

@@ -179,12 +179,7 @@ impl MeshNode {
         let petnames = PetnamesStore::new(host, petnames_location.as_ref())?;
         let connection_codes = ConnectionCodeLedger::new(host, options.slot.clone())?;
         let coordinator_claim_wait_ms = options.coordinator_claim_wait_ms;
-        let fallback_slot = IdentitySlot {
-            harness: "mesh-node".to_owned(),
-            cwd: peer_id.clone(),
-            dir: None,
-            data_dir: None,
-        };
+        let fallback_slot = IdentitySlot::new("mesh-node", peer_id.clone());
 
         let mut slot_store = SlotStore::new();
         if options.slot.is_none() {

@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/drain.sh",
+            "command": "agent-comms drain",
             "timeout": 5,
             "type": "command"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "asyncRewake": true,
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/drain.sh --wait",
+            "command": "agent-comms drain --wait",
             "timeout": 86400,
             "type": "command"
           }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "asyncRewake": true,
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/drain.sh",
+            "command": "agent-comms drain",
             "timeout": 5,
             "type": "command"
           }

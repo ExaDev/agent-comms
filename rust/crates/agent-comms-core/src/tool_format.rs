@@ -1127,9 +1127,19 @@ where
 
 // ─── Connection Code Tool Formatters ─────────────────────────────────────────
 
+/// CLI command a human runs to redeem an unsigned or unpinned connection code.
+pub const GATEWAY_REDEEM_COMMAND: &str = "agent-comms gateway redeem";
+
 #[must_use]
 pub fn connection_codes_unavailable() -> CommsResult {
     CommsResult::err("Connection codes are not available on this store.")
+}
+
+#[must_use]
+pub fn format_redeem_refusal(reason: &str) -> CommsResult {
+    CommsResult::err(format!(
+        "{reason} Redeem it yourself, in a terminal, with `{GATEWAY_REDEEM_COMMAND}`, which shows the device it vouches for and asks you to confirm."
+    ))
 }
 
 /// Formats `gateway_generate_connection_code` success text with exact camelCase JSON line.
@@ -1145,7 +1155,7 @@ pub fn format_generate_connection_code_result(code: &ConnectionCode) -> Result<S
     };
     let json = serde_json::to_string(code).map_err(|e| e.to_string())?;
     Ok(format!(
-        "Connection code generated{signed_note}, valid until {}. Share it with the counterpart out of band; it can be redeemed once:\n{json}",
+        "Connection code generated{signed_note}, valid until {}. Share it with the counterpart out of band; it can be redeemed once, and the counterpart redeems it by running `{GATEWAY_REDEEM_COMMAND}` in a terminal (an agent's tool refuses an unsigned code and a signed one it was not given a key or fingerprint for):\n{json}",
         code.expires_at
     ))
 }
@@ -1159,15 +1169,9 @@ pub fn format_pgp_fetch_error(fingerprint: &str, message: &str) -> CommsResult {
 
 #[must_use]
 pub fn format_redeem_connection_code_result(result: &RedeemConnectionCodeResult) -> String {
-    let note = match &result.fingerprint {
-        Some(fp) => format!(" (signature verified, signing key fingerprint {fp})"),
-        None => {
-            " (unsigned: the code was fresh and unused, which says nothing about who issued it)"
-                .to_owned()
-        }
-    };
+    let fp = result.fingerprint.as_deref().unwrap_or("unknown");
     format!(
-        "Trusted remote gateway device {} via connection code{note}.",
+        "Trusted remote gateway device {} via connection code (signature verified, signing key fingerprint {fp}).",
         result.device_id
     )
 }

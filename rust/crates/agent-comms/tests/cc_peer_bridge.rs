@@ -357,6 +357,8 @@ async fn start_mesh_node(
         cwd: cwd.to_owned(),
         dir: None,
         data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        agent_session_id: None,
+        stream_id: None,
     };
     let slot_clone = slot.clone();
     let mut cfg = NativeMeshConfig::new(identity);

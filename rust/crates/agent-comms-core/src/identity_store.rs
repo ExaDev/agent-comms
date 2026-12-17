@@ -38,6 +38,50 @@ pub struct IdentitySlot {
     pub cwd: String,
     pub dir: Option<String>,
     pub data_dir: Option<String>,
+    pub agent_session_id: Option<String>,
+    pub stream_id: Option<String>,
+}
+
+impl IdentitySlot {
+    /// Creates an [`IdentitySlot`] scoped to `(harness, cwd)` with optional fields unset.
+    #[must_use]
+    pub fn new(harness: impl Into<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            harness: harness.into(),
+            cwd: cwd.into(),
+            dir: None,
+            data_dir: None,
+            agent_session_id: None,
+            stream_id: None,
+        }
+    }
+
+    /// Creates an [`IdentitySlot`] populated with optional `AGENT_SESSION_ID` and
+    /// `AGENT_SESSION_STREAM_ID` environment correlation values from `host`.
+    #[must_use]
+    pub fn from_env(host: &dyn Host, harness: impl Into<String>, cwd: impl Into<String>) -> Self {
+        let read_opt = |name: &str| {
+            host.env_var(name)
+                .map(|val| val.trim().to_owned())
+                .filter(|val| !val.is_empty())
+        };
+        Self {
+            agent_session_id: read_opt("AGENT_SESSION_ID"),
+            stream_id: read_opt("AGENT_SESSION_STREAM_ID"),
+            ..Self::new(harness, cwd)
+        }
+    }
+
+    /// Projects this slot onto the protocol-level [`agent_comms_protocol::IdentitySlotRef`].
+    #[must_use]
+    pub fn to_protocol_ref(&self) -> agent_comms_protocol::IdentitySlotRef {
+        agent_comms_protocol::IdentitySlotRef {
+            harness: self.harness.clone(),
+            cwd: self.cwd.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            stream_id: self.stream_id.clone(),
+        }
+    }
 }
 
 /// Binary-byte-preserving representation of a `wire-mesh` `CapabilityToken` (COSE_Sign1).
@@ -1215,6 +1259,8 @@ mod tests {
             cwd: "/tmp/project".to_owned(),
             dir: Some("/data/slot".to_owned()),
             data_dir: None,
+            agent_session_id: None,
+            stream_id: None,
         }
     }
 
@@ -1255,6 +1301,8 @@ mod tests {
             cwd: "/tmp/src".to_owned(),
             dir: Some("/src".to_owned()),
             data_dir: None,
+            agent_session_id: None,
+            stream_id: None,
         };
         let mut store = SlotStore::new();
         load_or_create_identity(&mut store, &host, &src_slot).unwrap();
@@ -1265,6 +1313,8 @@ mod tests {
             cwd: "/tmp/target".to_owned(),
             dir: Some("/target".to_owned()),
             data_dir: None,
+            agent_session_id: None,
+            stream_id: None,
         };
         host.mkdir_p("/target", Some(0o700)).unwrap();
         // Dead pid 999 wrote lock; on reading lock, simulate creator finishing identity file.

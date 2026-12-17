@@ -306,6 +306,8 @@ pub async fn run_cc_peer_bridge(
         cwd: cwd.clone(),
         dir: None,
         data_dir: options.data_dir.clone(),
+        agent_session_id: None,
+        stream_id: None,
     };
 
     let mut slot_store = SlotStore::new();

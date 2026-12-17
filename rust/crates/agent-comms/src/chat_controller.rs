@@ -204,6 +204,8 @@ impl ChatController {
             cwd: cwd.clone(),
             dir: None,
             data_dir: options.data_dir.clone(),
+            agent_session_id: None,
+            stream_id: None,
         };
 
         let message_listeners: Arc<StdMutex<Vec<(u64, ChatMessageCallback)>>> =

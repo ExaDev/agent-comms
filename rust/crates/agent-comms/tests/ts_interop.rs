@@ -3431,6 +3431,8 @@ async fn rust_default_cc_peer_front_interops_with_ts_mesh_peer_and_node_cc_peer(
         cwd: coord_cwd.to_string_lossy().into_owned(),
         dir: None,
         data_dir: Some(data_str.clone()),
+        agent_session_id: None,
+        stream_id: None,
     };
     let mut cfg = NativeMeshConfig::new(coord_id);
     cfg.node_options = MeshNodeOptions {

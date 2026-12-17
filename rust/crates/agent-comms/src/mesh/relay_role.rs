@@ -20,6 +20,7 @@ pub type KnownAdvertsFn = Arc<dyn Fn() -> Vec<(String, Value)> + Send + Sync>;
 pub type PeerPredicateFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type NotifyFn = Arc<dyn Fn() + Send + Sync>;
 pub type ErrorCallbackFn = Arc<dyn Fn(&str) + Send + Sync>;
+pub type LocalNetworksFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Dependencies and timings injected into [`RelayRole`].
 pub struct RelayRoleDeps {
@@ -31,6 +32,7 @@ pub struct RelayRoleDeps {
     pub is_reachable: PeerPredicateFn,
     pub readvertise: NotifyFn,
     pub on_error: ErrorCallbackFn,
+    pub local_networks: Option<LocalNetworksFn>,
     pub hub_reconnect_initial_delay_ms: u64,
     pub hub_reconnect_max_delay_ms: u64,
     pub hub_link_poll_interval_ms: u64,
@@ -209,8 +211,8 @@ impl RelayRole {
         }
     }
 
-    /// Computes the next dial URL across `machine` -> `lan` -> `trusted` -> `public`, skipping
-    /// any offer that includes an excluded URL; an eligible coordinator always returns `public_hub_url`.
+    /// Computes the next dial URL across `machine` -> `lan` -> `trusted` -> `public`, omitting
+    /// any excluded URL per-address; an eligible coordinator always returns `public_hub_url`.
     #[must_use]
     pub fn select_url(&self, public_hub_url: &str, excluded: &HashSet<String>) -> String {
         if self
@@ -224,18 +226,31 @@ impl RelayRole {
         let all_offers = self.collect_offers();
         let filtered_offers: Vec<RelayOffer> = all_offers
             .into_iter()
-            .filter(|offer| offer.addresses.iter().all(|addr| !excluded.contains(addr)))
+            .filter_map(|mut offer| {
+                offer.addresses.retain(|addr| !excluded.contains(addr));
+                if offer.addresses.is_empty() {
+                    None
+                } else {
+                    Some(offer)
+                }
+            })
             .collect();
         let trusted: Vec<String> = filtered_offers
             .iter()
             .filter(|offer| (self.deps.is_reachable)(&offer.device_hex))
             .map(|offer| offer.device_hex.clone())
             .collect();
+        let local_networks = self
+            .deps
+            .local_networks
+            .as_ref()
+            .map_or_else(default_local_network_cidrs, |f| Some(f()));
         select_relay(&SelectRelayInput {
             offers: filtered_offers,
             own: self.deps.own_device_hex.clone(),
             public_hub: public_hub_url.to_owned(),
             trusted,
+            local_networks,
         })
         .url
     }
@@ -382,4 +397,186 @@ fn read_relay_offer(raw_advert: &Value) -> Option<Vec<String>> {
         urls.push(s.to_owned());
     }
     Some(urls)
+}
+
+/// Discovers non-internal local interface CIDRs on Linux from `/proc/net/fib_trie`.
+/// Returns `None` when netmask information is unavailable on the host OS so `select_relay`
+/// preserves pre-filter LAN eligibility instead of falsely demoting local peers.
+#[must_use]
+pub fn default_local_network_cidrs() -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let trie = std::fs::read_to_string("/proc/net/fib_trie").ok()?;
+        Some(parse_linux_fib_trie_cidrs(&trie))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_fib_trie_cidrs(trie: &str) -> Vec<String> {
+    use std::net::Ipv4Addr;
+
+    let mut cidrs = Vec::new();
+    let mut stack: Vec<(u32, u8)> = Vec::new();
+    let mut pending_ip: Option<Ipv4Addr> = None;
+
+    for raw_line in trie.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "Local:" {
+            break;
+        }
+        if trimmed == "Main:" {
+            continue;
+        }
+        let indent = raw_line.len().saturating_sub(raw_line.trim_start().len());
+        if let Some(after_branch) = trimmed.strip_prefix("+-- ") {
+            let cidr_part = after_branch.split_whitespace().next().unwrap_or("");
+            if let Some((ip_s, p_s)) = cidr_part.split_once('/')
+                && let (Ok(ip), Ok(prefix)) = (ip_s.parse::<Ipv4Addr>(), p_s.parse::<u8>())
+                && prefix <= 32
+            {
+                let depth = indent / 3;
+                stack.truncate(depth);
+                stack.push((u32::from(ip), prefix));
+            }
+            pending_ip = None;
+        } else if let Some(after_leaf) = trimmed.strip_prefix("|-- ") {
+            pending_ip = after_leaf.trim().parse::<Ipv4Addr>().ok();
+        } else if trimmed == "/32 host LOCAL"
+            && let Some(local_ip) = pending_ip.take()
+            && !local_ip.is_loopback()
+            && let Some((_, prefix)) = stack.last().copied()
+        {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32 - u32::from(prefix))
+            };
+            let net = Ipv4Addr::from(u32::from(local_ip) & mask);
+            let formatted = format!("{net}/{prefix}");
+            if !cidrs.contains(&formatted) {
+                cidrs.push(formatted);
+            }
+        } else {
+            pending_ip = None;
+        }
+    }
+    cidrs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyIdentity {
+        device: wire_mesh_wire::identity::DeviceId,
+        key: wire_mesh_wire::identity::IdentityKey,
+    }
+
+    impl DummyIdentity {
+        fn new() -> Self {
+            Self {
+                device: wire_mesh_wire::identity::DeviceId([0u8; 32]),
+                key: wire_mesh_wire::identity::IdentityKey {
+                    alg: wire_mesh_wire::identity::IdentityKey::ALG_ED25519,
+                    public_key: vec![0u8; 32],
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl wire_mesh_core::ports::Identity for DummyIdentity {
+        fn device_id(&self) -> &wire_mesh_wire::identity::DeviceId {
+            &self.device
+        }
+
+        fn identity_key(&self) -> &wire_mesh_wire::identity::IdentityKey {
+            &self.key
+        }
+
+        async fn sign(&self, _data: &[u8]) -> Result<Vec<u8>, wire_mesh_core::ports::CoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn verify(
+            &self,
+            _key: &wire_mesh_wire::identity::IdentityKey,
+            _message: &[u8],
+            _signature: &[u8],
+        ) -> Result<bool, wire_mesh_core::ports::CoreError> {
+            Ok(false)
+        }
+
+        fn derive_device_id(&self, _public_key: &[u8]) -> wire_mesh_wire::identity::DeviceId {
+            wire_mesh_wire::identity::DeviceId([0u8; 32])
+        }
+    }
+
+    #[test]
+    fn select_url_excludes_per_address_and_applies_local_networks() {
+        let peer_hex = "11".repeat(32);
+        let offer_val = serde_json::json!({
+            agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY: [
+                "ws://192.168.1.39:36937/",
+                "ws://100.123.240.67:36937/"
+            ]
+        });
+        let role = RelayRole::new(RelayRoleDeps {
+            listen_host: "127.0.0.1".to_owned(),
+            own_device_hex: "00".repeat(32),
+            wire_identity: Arc::new(DummyIdentity::new()),
+            known_adverts: Arc::new(move || vec![(peer_hex.clone(), offer_val.clone())]),
+            is_machine_local: Arc::new(|_| false),
+            is_reachable: Arc::new(|_| true),
+            readvertise: Arc::new(|| {}),
+            on_error: Arc::new(|_| {}),
+            local_networks: Some(Arc::new(|| vec!["10.34.16.10/23".to_owned()])),
+            hub_reconnect_initial_delay_ms: 50,
+            hub_reconnect_max_delay_ms: 500,
+            hub_link_poll_interval_ms: 50,
+            relay_request_timeout_ms: 500,
+            relay_admission_timeout_ms: 500,
+        });
+
+        let public_hub = "wss://mesh.example.com/";
+        assert_eq!(
+            role.select_url(public_hub, &HashSet::new()),
+            "ws://100.123.240.67:36937/"
+        );
+
+        let mut excluded = HashSet::new();
+        excluded.insert("ws://100.123.240.67:36937/".to_owned());
+        assert_eq!(
+            role.select_url(public_hub, &excluded),
+            "ws://192.168.1.39:36937/"
+        );
+
+        excluded.insert("ws://192.168.1.39:36937/".to_owned());
+        assert_eq!(role.select_url(public_hub, &excluded), public_hub);
+    }
+
+    #[test]
+    fn parses_linux_fib_trie_local_subnets() {
+        let sample = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     +-- 127.0.0.0/8 2 0 2
+        |-- 127.0.0.1
+           /32 host LOCAL
+     +-- 192.168.0.0/24 2 0 1
+        |-- 192.168.0.0
+           /24 link UNICAST
+        |-- 192.168.0.25
+           /32 host LOCAL
+Local:
+  +-- 192.168.0.0/24 2 0 1
+     |-- 192.168.0.25
+        /32 host LOCAL
+";
+        assert_eq!(parse_linux_fib_trie_cidrs(sample), vec!["192.168.0.0/24"]);
+    }
 }

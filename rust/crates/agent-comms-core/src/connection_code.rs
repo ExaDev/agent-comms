@@ -5,7 +5,10 @@
 
 use std::fmt;
 
-use agent_comms_types::{ConnectionCode, format_iso_timestamp_ms, parse_iso_timestamp_ms};
+use agent_comms_types::{
+    ConnectionCode, format_iso_timestamp_ms, parse_iso_timestamp_ms, parse_typed,
+};
+use trilean_json_shape::Value as ShapeValue;
 
 use crate::host::Host;
 use crate::identity_store::{
@@ -537,6 +540,13 @@ impl ConnectionCodeLedger {
     }
 }
 
+/// Parses a serialized JSON [`ConnectionCode`] payload and validates it against `ConnectionCodeSchema`.
+#[must_use]
+pub fn parse_connection_code_str(raw: &str) -> Option<ConnectionCode> {
+    let val = serde_json::from_str::<ShapeValue>(raw).ok()?;
+    parse_typed::<ConnectionCode>("ConnectionCodeSchema", &val).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +586,8 @@ mod tests {
             cwd: "/tmp/p".to_owned(),
             dir: Some("/codes".to_owned()),
             data_dir: None,
+            agent_session_id: None,
+            stream_id: None,
         };
         let t0 = 1_770_000_000_000i64;
         let mut issuer = ConnectionCodeLedger::new(&host, Some(slot.clone())).unwrap();

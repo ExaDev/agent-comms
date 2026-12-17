@@ -143,6 +143,8 @@ pub fn compute_front_slot(cwd: &str, data_dir: Option<&str>) -> IdentitySlot {
         cwd: cwd.to_owned(),
         dir: None,
         data_dir: data_dir.map(str::to_owned),
+        agent_session_id: None,
+        stream_id: None,
     }
 }
 

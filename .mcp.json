@@ -2,13 +2,10 @@
   "mcpServers": {
     "agent-comms": {
       "args": [
-        "exec",
-        "tsx",
-        "src/cli.ts",
         "bridge",
         "claude-code"
       ],
-      "command": "pnpm"
+      "command": "agent-comms"
     }
   }
 }

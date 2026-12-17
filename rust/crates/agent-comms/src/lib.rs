@@ -1,13 +1,20 @@
-//! Native `agent-comms` CLI crate (`setup`, `status`, `remove`, `account export`/`import`,
-//! `chat`, `send`/`dm`/`rooms`/`agents`/`read`, `pairing rotate`, and the native peer mesh runtime).
+//! Native `agent-comms` CLI crate (`setup`, `status`, `remove`, `bridge`, `account`,
+//! `gateway`, `drain`, `chat`, `send`/`dm`/`rooms`/`agents`/`read`, `pairing rotate`, and the
+//! native peer mesh runtime).
 
 pub mod account;
+pub mod account_join_cli;
 pub mod args;
 pub mod bridge_mesh;
+pub mod bridges;
 pub mod cc_peer;
 pub mod chat_controller;
+pub mod drain;
+pub mod gateway_cli;
 pub mod https_client;
 pub mod mesh;
+pub mod pgp_cli;
+pub mod session_archive;
 pub mod setup;
 pub mod shutdown_signals;
 pub mod std_host;
@@ -17,6 +24,7 @@ pub mod version_check;
 pub mod web;
 
 use std::io::{IsTerminal as _, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 /// Root package version read at compile time from `package.json` (`AGENT_COMMS_PACKAGE_VERSION`).
@@ -105,6 +113,26 @@ pub fn run_cli(
                 _ => unreachable!(),
             }
         }
+        CliCommand::Bridge { id, args } => {
+            let rt = match build_cli_runtime() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match rt.block_on(crate::bridges::run_bridge_cli(&id, &args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::BridgeUsageError => {
+            let _ = writeln!(stderr, "{}", crate::bridges::BRIDGE_USAGE);
+            ExitCode::FAILURE
+        }
         CliCommand::Chat { user_name } => run_chat_command(user_name),
         CliCommand::UserCli {
             command,
@@ -162,6 +190,57 @@ pub fn run_cli(
                     ExitCode::FAILURE
                 }
             }
+        }
+        CliCommand::AccountInvite { args } => {
+            let rt = match build_cli_runtime() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match rt.block_on(crate::account_join_cli::run_account_invite(&args, stdout)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::AccountJoin { args } => {
+            let rt = match build_cli_runtime() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match rt.block_on(crate::account_join_cli::run_account_join(&args, stdout)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Gateway { args } => {
+            let code = crate::gateway_cli::run_gateway_cli(&args);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        CliCommand::Drain { wait } => {
+            let Ok(home) = agent_comms_core::host::Host::home_dir(&StdHost::new()) else {
+                let _ = writeln!(stderr, "cannot determine home directory");
+                return ExitCode::FAILURE;
+            };
+            let Ok(cwd) = std::env::current_dir() else {
+                let _ = writeln!(stderr, "cannot determine current working directory");
+                return ExitCode::FAILURE;
+            };
+            let cwd_str = cwd.to_string_lossy();
+            let claude_pid = crate::drain::find_claude_pid();
+            let code =
+                crate::drain::run_drain(wait, &cwd_str, claude_pid, Path::new(&home), stderr);
+            ExitCode::from(code)
         }
         CliCommand::InternalCcPeerAliasWorker => {
             crate::cc_peer::alias_worker::run_alias_worker_stdio()

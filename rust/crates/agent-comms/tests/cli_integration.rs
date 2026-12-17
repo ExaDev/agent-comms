@@ -78,18 +78,57 @@ fn std_host_pid_liveness_and_exclusive_write() {
 }
 
 #[test]
-fn unknown_command_and_piped_default_print_usage_to_stdout() {
-    for args in [vec!["not-a-command"], Vec::new()] {
-        let out = Command::new(bin_path()).args(&args).output().unwrap();
-        assert!(!out.status.success());
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(
-            stdout,
-            format!("{}\n{}\n", CLI_USAGE_LINES[0], CLI_USAGE_LINES[1])
-        );
-        assert_eq!(stderr, "");
+fn unknown_command_prints_usage_and_piped_default_serves_mcp_stdio() {
+    let out = Command::new(bin_path())
+        .arg("not-a-command")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        stdout,
+        format!("{}\n{}\n", CLI_USAGE_LINES[0], CLI_USAGE_LINES[1])
+    );
+    assert_eq!(stderr, "");
+
+    let root = TempDir::new("piped-mcp-default");
+    let home = root.path.join("home");
+    let data = root.path.join("data");
+    let cwd = root.path.join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let mut child = Command::new(bin_path())
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("AGENT_COMMS_DATA_DIR", &data)
+        .env("AGENT_COMMS_HUB_URL", "ws://127.0.0.1:1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"cli-test","version":"0"}}}}}}"#
+        )
+        .unwrap();
     }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let mcp_stdout = String::from_utf8(mcp_out.stdout).unwrap();
+    let first_line = mcp_stdout.lines().next().expect("MCP initialize reply");
+    assert!(first_line.contains("\"serverInfo\""), "{mcp_stdout}");
 }
 
 #[test]

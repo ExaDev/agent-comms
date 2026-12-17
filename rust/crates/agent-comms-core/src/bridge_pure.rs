@@ -257,6 +257,47 @@ pub fn build_action(params: &Value) -> Result<CommsAction, BuildActionError> {
     Ok(action)
 }
 
+/// Validates and converts a `serde_json::Value` MCP parameter object into a [`CommsAction`].
+///
+/// # Errors
+///
+/// Returns [`BuildActionError`] if JSON conversion, schema validation, or required field checks fail.
+pub fn build_action_from_serde_value(
+    val: &serde_json::Value,
+) -> Result<CommsAction, BuildActionError> {
+    let serialized = serde_json::to_string(val).map_err(|err| {
+        BuildActionError::InvalidParams(InvalidToolParamsError::new(vec![
+            agent_comms_types::SchemaIssue {
+                path: Vec::new(),
+                code: "invalid_type".to_owned(),
+                message: err.to_string(),
+            },
+        ]))
+    })?;
+    let shape_val = serde_json::from_str::<Value>(&serialized).map_err(|err| {
+        BuildActionError::InvalidParams(InvalidToolParamsError::new(vec![
+            agent_comms_types::SchemaIssue {
+                path: Vec::new(),
+                code: "invalid_type".to_owned(),
+                message: err.to_string(),
+            },
+        ]))
+    })?;
+    build_action(&shape_val)
+}
+
+/// Returns the JSON Schema for `MCP_TOOL_PARAMS` as a [`serde_json::Value`].
+#[must_use]
+pub fn mcp_tool_input_schema_json() -> serde_json::Value {
+    let Some(doc) = agent_comms_types::json_schema_of("MCP_TOOL_PARAMS") else {
+        return serde_json::json!({ "type": "object" });
+    };
+    serde_json::to_string(&doc)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({ "type": "object" }))
+}
+
 /// Extracts optional streaming behaviour from an inbound room/DM delivery event.
 #[must_use]
 pub fn extract_streaming_behavior(event: &DeliveryEvent) -> Option<StreamingBehavior> {

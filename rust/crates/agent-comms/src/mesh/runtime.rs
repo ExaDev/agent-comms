@@ -86,6 +86,8 @@ use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::CanonicalMap;
 
+use agent_comms_core::tool_format::WebUrlStatus;
+
 use crate::https_client::{HttpsClient, fetch_pgp_public_key_by_fingerprint_from};
 use crate::std_host::StdHost;
 use crate::version_check::VersionDriftChecker;
@@ -286,6 +288,37 @@ pub(super) struct CoreState {
     first_contact: Option<FirstContact>,
 }
 
+/// Settled outcome of an issued account invite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountInviteOutcome {
+    Redeemed,
+    Expired,
+}
+
+/// Issued account invite code paired with a one-shot settlement receiver.
+#[derive(Debug)]
+pub struct AccountInviteHandle {
+    pub code: agent_comms_types::ConnectionCode,
+    pub settled: oneshot::Receiver<AccountInviteOutcome>,
+}
+
+/// Options accepted by [`NativeMeshNode::join_account`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountJoinOptions {
+    pub public_key_armored: Option<String>,
+    pub expected_fingerprint: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Result returned by [`NativeMeshNode::join_account`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountJoinResult {
+    pub principal: String,
+    pub replaced_file: Option<String>,
+}
+
+type WebUrlStatusProvider = Arc<dyn Fn() -> WebUrlStatus + Send + Sync>;
+
 pub(super) struct RuntimeInner {
     pub(super) peer_id: String,
     wire_transport: Arc<TlsTransport>,
@@ -295,6 +328,9 @@ pub(super) struct RuntimeInner {
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     extra_delivery_listeners: StdMutex<Vec<(u64, DeliveryCallback)>>,
     extra_patch_listeners: StdMutex<Vec<(u64, PatchCallback)>>,
+    web_url_status_provider: StdMutex<Option<WebUrlStatusProvider>>,
+    pub(super) account_invite_settlers:
+        StdMutex<HashMap<String, oneshot::Sender<AccountInviteOutcome>>>,
     state: StdMutex<CoreState>,
     pub(super) revocation_view: SharedRevocationView,
     pub(super) hub: Arc<HubSession>,
@@ -563,6 +599,7 @@ impl NativeMeshNode {
                 is_reachable: relay_reachable,
                 readvertise: relay_readvertise,
                 on_error: relay_error,
+                local_networks: None,
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
                 hub_reconnect_max_delay_ms: config.hub_reconnect_max_delay_ms,
                 hub_link_poll_interval_ms: config.hub_link_poll_interval_ms,
@@ -591,6 +628,8 @@ impl NativeMeshNode {
                 revocation_view: SharedRevocationView::default(),
                 inflight_outbound: AtomicUsize::new(0),
                 outbound_drained: Notify::new(),
+                web_url_status_provider: StdMutex::new(None),
+                account_invite_settlers: StdMutex::new(HashMap::new()),
             }
         });
 
@@ -660,6 +699,17 @@ impl NativeMeshNode {
             }
             state.node.shutdown()
         };
+        let expired_invites: Vec<oneshot::Sender<AccountInviteOutcome>> = self
+            .inner
+            .account_invite_settlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in expired_invites {
+            let _ = tx.send(AccountInviteOutcome::Expired);
+        }
         if let Err(err) = self.execute_effects(effects).await {
             self.emit_error(&err);
         }
@@ -816,6 +866,511 @@ impl NativeMeshNode {
         self.lock_state()
             .node
             .set_identity_attached(true, user_principal_id, machine_id);
+    }
+
+    /// Installs or clears the callback used by the `comms` MCP `web_url` action to report
+    /// the live web-dashboard status (`not_running` / `pending` / `ready`).
+    pub fn set_web_url_status_provider(
+        &self,
+        provider: Option<
+            Arc<dyn Fn() -> agent_comms_core::tool_format::WebUrlStatus + Send + Sync>,
+        >,
+    ) {
+        *self
+            .inner
+            .web_url_status_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    pub(super) fn prune_expired_account_invites(&self) {
+        let expired_codes = {
+            let mut state = self.lock_state();
+            let now_ms = state.host.now_ms();
+            state.node.account_invites.prune_expired(now_ms)
+        };
+        if !expired_codes.is_empty() {
+            let mut settlers = self
+                .inner
+                .account_invite_settlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for code in expired_codes {
+                if let Some(tx) = settlers.remove(&code) {
+                    let _ = tx.send(AccountInviteOutcome::Expired);
+                }
+            }
+        }
+    }
+
+    /// Generates a single-use connection code vouching for this node's device ID, optionally
+    /// signed with an armored OpenPGP private key off the runtime state mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node has shut down, OpenPGP signing fails, or persistence fails.
+    pub async fn generate_connection_code(
+        &self,
+        ttl_ms: Option<u64>,
+        private_key_armored: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Result<agent_comms_types::ConnectionCode, String> {
+        let ttl_i64 = ttl_ms
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| "connection code TTL exceeds supported integer range".to_owned())?;
+        let pending = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Err("NativeMeshNode has shut down".to_owned());
+            }
+            let host = state.host.clone();
+            state
+                .node
+                .connection_codes
+                .begin_generate(&host, &self.inner.peer_id, ttl_i64, None)?
+        };
+        let signature = match private_key_armored {
+            None => None,
+            Some(priv_key) => {
+                let message = pending.message.clone();
+                let priv_key = priv_key.to_owned();
+                let passphrase = passphrase.map(str::to_owned);
+                let sig = tokio::task::spawn_blocking(move || {
+                    use agent_comms_core::connection_code::OpenPgpSigner as _;
+                    crate::pgp_cli::GpgOpenPgpSigner.sign_detached(
+                        &message,
+                        &priv_key,
+                        passphrase.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|err| format!("connection code signing task failed: {err}"))??;
+                Some(sig)
+            }
+        };
+        let mut state = self.lock_state();
+        if state.node.is_shut_down() {
+            return Err("NativeMeshNode has shut down".to_owned());
+        }
+        let host = state.host.clone();
+        state
+            .node
+            .connection_codes
+            .finish_generate(&host, pending, signature)
+    }
+
+    /// Validates and redeems `candidate`, trusts the issuer device in `gateway-trust.json`,
+    /// and reconsiders hub connectivity and queued requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if validation, OpenPGP verification, or trust persistence fails.
+    pub async fn redeem_connection_code(
+        &self,
+        candidate: &agent_comms_types::ConnectionCode,
+        public_key_armored: Option<&str>,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<agent_comms_core::connection_code::RedeemConnectionCodeResult, String> {
+        let mut resolved_key = public_key_armored.map(str::to_owned);
+        if candidate.signature.is_some()
+            && resolved_key.is_none()
+            && let Some(fp) = expected_fingerprint
+        {
+            resolved_key = Some(self.fetch_pgp_public_key_by_fingerprint(fp).await?);
+        }
+
+        let step = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Err("NativeMeshNode has shut down".to_owned());
+            }
+            let host = state.host.clone();
+            state
+                .node
+                .connection_codes
+                .begin_redeem(
+                    &host,
+                    candidate,
+                    resolved_key.as_deref(),
+                    expected_fingerprint,
+                    None,
+                )
+                .map_err(|e| e.to_string())?
+        };
+
+        let result = match step {
+            agent_comms_core::connection_code::RedeemStep::Done(res) => res,
+            agent_comms_core::connection_code::RedeemStep::NeedVerify { message } => {
+                let sig = candidate.signature.clone().unwrap_or_default();
+                let pub_key = resolved_key.unwrap_or_default();
+                let verification = tokio::task::spawn_blocking(move || {
+                    use agent_comms_core::connection_code::OpenPgpSigner as _;
+                    crate::pgp_cli::GpgOpenPgpSigner.verify_detached(&message, &sig, &pub_key)
+                })
+                .await
+                .map_err(|err| format!("connection code verification task failed: {err}"))??;
+
+                let mut state = self.lock_state();
+                if state.node.is_shut_down() {
+                    return Err("NativeMeshNode has shut down".to_owned());
+                }
+                let host = state.host.clone();
+                state
+                    .node
+                    .connection_codes
+                    .finish_redeem_verified(&host, candidate, expected_fingerprint, verification)
+                    .map_err(|e| e.to_string())?
+            }
+        };
+
+        let trust_effects = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                Vec::new()
+            } else {
+                let host = state.host.clone();
+                state.node.add_trusted_gateway(&host, &result.device_id)?
+            }
+        };
+        if !trust_effects.is_empty() {
+            self.execute_effects(trust_effects).await?;
+        }
+        Ok(result)
+    }
+
+    /// Creates a short-lived one-time account invite backed by a signed or unsigned
+    /// connection code, trusting this machine's user principal so the joining device can
+    /// authenticate over the hub once enrolled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommsError`] if TTL validation, user identity lookup, signing, or trust persistence fails.
+    pub async fn invite_to_account(
+        &self,
+        ttl_ms: Option<u64>,
+        private_key_armored: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Result<AccountInviteHandle, CommsError> {
+        let ttl = agent_comms_core::account_join::validate_invite_ttl(ttl_ms)?;
+
+        let (principal_hex, principal_effects) = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Err(CommsError::new(
+                    "NativeMeshNode has shut down",
+                    "SHUTTING_DOWN",
+                ));
+            }
+            let host = state.host.clone();
+            let existing = state.node.get_user_principal_id().map(str::to_owned);
+            let principal_hex = match existing {
+                Some(id) => id,
+                None => {
+                    let user_opts = agent_comms_core::user_identity::UserIdentityOptions {
+                        dir: state.node.effective_slot().data_dir.clone(),
+                    };
+                    let identity = agent_comms_core::user_identity::load_or_create_user_identity(
+                        &host,
+                        Some(&user_opts),
+                    )
+                    .map_err(|e| CommsError::new(e.to_string(), "ACCOUNT_UNAVAILABLE"))?;
+                    hex_encode_lower(&identity.device_id)
+                }
+            };
+            let machine_id = state.node.get_machine_id().map(str::to_owned);
+            state
+                .node
+                .set_identity_attached(true, Some(principal_hex.clone()), machine_id);
+            let fx = state
+                .node
+                .add_trusted_gateway_principal(&host, &principal_hex)
+                .map_err(|e| CommsError::new(e, "TRUST_FAILED"))?;
+            (principal_hex, fx)
+        };
+        let _ = &principal_hex;
+        if !principal_effects.is_empty()
+            && let Err(err) = self.execute_effects(principal_effects).await
+        {
+            self.emit_error(&err);
+        }
+
+        let code = self
+            .generate_connection_code(Some(ttl), private_key_armored, passphrase)
+            .await
+            .map_err(|e| CommsError::new(e, "INVITE_FAILED"))?;
+
+        let (tx, rx) = oneshot::channel::<AccountInviteOutcome>();
+        {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Err(CommsError::new(
+                    "NativeMeshNode has shut down",
+                    "SHUTTING_DOWN",
+                ));
+            }
+            state.node.account_invites.register(
+                agent_comms_core::account_bundle::AccountInviteSecret {
+                    code: code.code.clone(),
+                    expires_at: code.expires_at.clone(),
+                    device_id: self.inner.peer_id.clone(),
+                },
+            );
+        }
+        let _ = self
+            .inner
+            .account_invite_settlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(code.code.clone(), tx);
+
+        let me = self.clone();
+        let expire_code = code.code.clone();
+        let exp_ms = agent_comms_types::parse_iso_timestamp_ms(&code.expires_at)
+            .and_then(|v| u64::try_from(v).ok());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ttl)).await;
+            let stale = {
+                let mut state = me.lock_state();
+                let now_ms = state.host.now_ms();
+                let prune_ms = exp_ms.map_or(now_ms, |e| now_ms.max(e));
+                state.node.account_invites.prune_expired(prune_ms)
+            };
+            let mut settlers = me
+                .inner
+                .account_invite_settlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for expired in stale {
+                if let Some(sender) = settlers.remove(&expired) {
+                    let _ = sender.send(AccountInviteOutcome::Expired);
+                }
+            }
+            if let Some(sender) = settlers.remove(&expire_code) {
+                let _ = sender.send(AccountInviteOutcome::Expired);
+            }
+        });
+
+        Ok(AccountInviteHandle { code, settled: rx })
+    }
+
+    /// Joins the inviter's account over `account.join` after validating `options.label` and
+    /// redeeming `candidate`, rolling back transient device trust if any step fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommsError`] if label validation, code redemption, `account.join` RPC, decryption,
+    /// or `user-identity.json` import fails.
+    pub async fn join_account(
+        &self,
+        candidate: &agent_comms_types::ConnectionCode,
+        options: &AccountJoinOptions,
+    ) -> Result<AccountJoinResult, CommsError> {
+        let clean_label =
+            agent_comms_core::account_join::validate_join_label(options.label.as_deref())?;
+
+        let (was_trusted, machine_id, data_dir) = {
+            let mut state = self.lock_state();
+            if state.node.is_shut_down() {
+                return Err(CommsError::new(
+                    "NativeMeshNode has shut down",
+                    "SHUTTING_DOWN",
+                ));
+            }
+            let trusted = check_is_trusted(&mut state, &candidate.device_id);
+            let data_dir = state.node.effective_slot().data_dir.clone();
+            let host = state.host.clone();
+            let machine = state.node.get_machine_id().map(str::to_owned).or_else(|| {
+                let m_opts = agent_comms_core::machine_identity::MachineIdentityOptions {
+                    dir: data_dir.clone(),
+                };
+                agent_comms_core::machine_identity::load_or_create_machine_identity(
+                    &host,
+                    Some(&m_opts),
+                )
+                .ok()
+                .map(|id| hex_encode_lower(&id.device_id))
+            });
+            (trusted, machine, data_dir)
+        };
+
+        self.redeem_connection_code(
+            candidate,
+            options.public_key_armored.as_deref(),
+            options.expected_fingerprint.as_deref(),
+        )
+        .await
+        .map_err(|err| CommsError::new(err, agent_comms_types::errors::CODE_INVITE_REFUSED))?;
+
+        let rollback_trust = || {
+            let this = self.clone();
+            let target = candidate.device_id.clone();
+            async move {
+                if !was_trusted {
+                    let fx = {
+                        let mut state = this.lock_state();
+                        let host = state.host.clone();
+                        state
+                            .node
+                            .remove_trusted_gateway(&host, &target)
+                            .unwrap_or_default()
+                    };
+                    if !fx.is_empty() {
+                        let _ = this.execute_effects(fx).await;
+                    }
+                    this.reconsider_hub();
+                }
+            }
+        };
+
+        let mut params = CanonicalMap::new();
+        let _ = params.insert(
+            "verb".to_owned(),
+            wire_mesh_wire::value::CborValue::Text(
+                agent_comms_core::account_join::ACCOUNT_JOIN_VERB.to_owned(),
+            ),
+        );
+        let _ = params.insert(
+            "code".to_owned(),
+            wire_mesh_wire::value::CborValue::Text(candidate.code.clone()),
+        );
+        if let Some(ref label) = clean_label {
+            let _ = params.insert(
+                "label".to_owned(),
+                wire_mesh_wire::value::CborValue::Text(label.clone()),
+            );
+        }
+        if let Some(ref m) = machine_id {
+            let _ = params.insert(
+                "machine".to_owned(),
+                wire_mesh_wire::value::CborValue::Text(m.clone()),
+            );
+        }
+        let command = ManageCommand {
+            verb: CapabilityVerb(
+                agent_comms_core::account_join::ACCOUNT_JOIN_CAPABILITY_VERB.to_owned(),
+            ),
+            params: ManageParams::Json(params),
+        };
+        let scope = CapabilityScope {
+            kind: "node".to_owned(),
+            path: None,
+        };
+
+        let budget_ms = ROOM_REQUEST_TIMEOUT_MS as u64;
+        let started = tokio::time::Instant::now();
+        let mut retry_delay_ms = 100u64;
+        let sealed_res = loop {
+            if self.lock_state().node.is_shut_down() {
+                rollback_trust().await;
+                return Err(CommsError::new(
+                    "NativeMeshNode has shut down",
+                    "SHUTTING_DOWN",
+                ));
+            }
+            let outcome = self
+                .send_room_request(&candidate.device_id, command.clone(), scope.clone(), None)
+                .await;
+            match outcome {
+                ManageOutcome::Ok(ok) => {
+                    let sealed = ok.extra.get(&"sealed".to_owned()).and_then(|v| match v {
+                        wire_mesh_wire::value::CborValue::Text(s) => Some(s.as_str()),
+                        _ => None,
+                    });
+                    break agent_comms_core::account_join::extract_sealed_invite_reply(
+                        "ok", sealed, None, None,
+                    );
+                }
+                ManageOutcome::Error(err) => {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if agent_comms_core::account_join::should_retry_join_route(
+                        "error",
+                        Some(&err.code),
+                        elapsed_ms,
+                        budget_ms,
+                    ) {
+                        let remaining = budget_ms.saturating_sub(elapsed_ms);
+                        let sleep_ms = retry_delay_ms.min(remaining).max(25);
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        retry_delay_ms = retry_delay_ms.saturating_mul(2).min(1_000);
+                        continue;
+                    }
+                    break agent_comms_core::account_join::extract_sealed_invite_reply(
+                        "error",
+                        None,
+                        Some(&err.code),
+                        err.message.as_deref(),
+                    );
+                }
+            }
+        };
+
+        let sealed = match sealed_res {
+            Ok(s) => s,
+            Err(err) => {
+                rollback_trust().await;
+                return Err(err);
+            }
+        };
+
+        let contents = match agent_comms_core::account_bundle::open_account_key_from_invite(
+            &sealed,
+            &agent_comms_core::account_bundle::AccountInviteSecret {
+                code: candidate.code.clone(),
+                expires_at: candidate.expires_at.clone(),
+                device_id: candidate.device_id.clone(),
+            },
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                rollback_trust().await;
+                return Err(err);
+            }
+        };
+
+        let import_res = {
+            let state = self.lock_state();
+            let host = state.host.clone();
+            let user_opts = agent_comms_core::user_identity::UserIdentityOptions { dir: data_dir };
+            agent_comms_core::user_identity::import_account_key_sync(
+                &host,
+                Some(&user_opts),
+                &contents,
+            )
+        };
+        let imported = match import_res {
+            Ok(res) => res,
+            Err(err) => {
+                rollback_trust().await;
+                let comms_err = match err {
+                    agent_comms_core::user_identity::UserIdentityError::Comms(e) => e,
+                    other => CommsError::new(other.to_string(), "IMPORT_FAILED"),
+                };
+                return Err(comms_err);
+            }
+        };
+
+        let principal = hex_encode_lower(&imported.identity.device_id);
+        self.set_identity_group_ids(Some(principal.clone()), machine_id);
+        let trust_principal_fx = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state
+                .node
+                .add_trusted_gateway_principal(&host, &principal)
+                .map_err(|e| CommsError::new(e, "TRUST_FAILED"))?
+        };
+        if !trust_principal_fx.is_empty()
+            && let Err(err) = self.execute_effects(trust_principal_fx).await
+        {
+            self.emit_error(&err);
+        }
+
+        Ok(AccountJoinResult {
+            principal,
+            replaced_file: imported.replaced_file,
+        })
     }
 
     /// Records minted user-principal and/or machine membership proofs on `MeshNode` so outgoing
@@ -2004,6 +2559,21 @@ impl NativeMeshNode {
                     version_checker.map(|checker| -> Box<dyn Fn() -> Option<String> + '_> {
                         Box::new(move || checker.get_newer_version_if_any())
                     });
+                let node_for_web = node.clone();
+                let get_web_url_status: Option<
+                    Box<dyn Fn() -> agent_comms_core::tool_format::WebUrlStatus + '_>,
+                > = Some(Box::new(move || {
+                    let provider = node_for_web
+                        .inner
+                        .web_url_status_provider
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    provider.map_or(
+                        agent_comms_core::tool_format::WebUrlStatus::NotRunning,
+                        |p| p(),
+                    )
+                }));
                 let tool = CommsTool::new(
                     &store,
                     &features,
@@ -2011,6 +2581,7 @@ impl NativeMeshNode {
                     CommsToolOptions {
                         naming: Some(&naming),
                         get_newer_version_if_any,
+                        get_web_url_status,
                         ..CommsToolOptions::default()
                     },
                 );
@@ -5116,6 +5687,63 @@ impl MeshOnlyFeatures for NativeMeshFeaturesAdapter {
                 Err(err) => Some(Err(StoreError::InvalidRecord(err.to_string()))),
             },
             Ok(Err(err)) => Some(Err(StoreError::Comms(err))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    async fn generate_connection_code(
+        &self,
+        ttl_ms: Option<f64>,
+        private_key: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Option<Result<agent_comms_types::ConnectionCode, StoreError>> {
+        let ttl_u64 = match ttl_ms {
+            None => None,
+            Some(v) if v.is_finite() && v >= 0.0 => Some(v as u64),
+            Some(_) => {
+                return Some(Err(StoreError::InvalidRecord(
+                    "ttlMs must be a non-negative finite number".to_owned(),
+                )));
+            }
+        };
+        let node = self.node.clone();
+        let priv_key = private_key.map(str::to_owned);
+        let pass = passphrase.map(str::to_owned);
+        match await_on_parent(&self.handle, async move {
+            node.generate_connection_code(ttl_u64, priv_key.as_deref(), pass.as_deref())
+                .await
+        })
+        .await
+        {
+            Ok(Ok(code)) => Some(Ok(code)),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn has_redeem_connection_code(&self) -> bool {
+        true
+    }
+
+    async fn redeem_connection_code(
+        &self,
+        candidate: &agent_comms_types::ConnectionCode,
+        public_key_armored: Option<&str>,
+        expected_fingerprint: Option<&str>,
+    ) -> Option<Result<agent_comms_core::connection_code::RedeemConnectionCodeResult, StoreError>>
+    {
+        let node = self.node.clone();
+        let candidate = candidate.clone();
+        let pub_key = public_key_armored.map(str::to_owned);
+        let expected_fp = expected_fingerprint.map(str::to_owned);
+        match await_on_parent(&self.handle, async move {
+            node.redeem_connection_code(&candidate, pub_key.as_deref(), expected_fp.as_deref())
+                .await
+        })
+        .await
+        {
+            Ok(Ok(res)) => Some(Ok(res)),
+            Ok(Err(msg)) => Some(Err(StoreError::InvalidRecord(msg))),
             Err(e) => Some(Err(e)),
         }
     }

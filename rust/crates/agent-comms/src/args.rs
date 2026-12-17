@@ -7,7 +7,7 @@ use crate::user_cli::{UserCliCommand, parse_name_arg};
 
 /// Top-level usage lines printed to stdout when an unknown command is given.
 pub const CLI_USAGE_LINES: [&str; 2] = [
-    "Usage: agent-comms [setup|status|remove|bridge <id>|chat|send|dm|rooms|agents|read|account <export|import|invite|join>|pairing rotate]",
+    "Usage: agent-comms [setup|status|remove|bridge <id>|chat|send|dm|rooms|agents|read|account <export|import|invite|join>|gateway redeem|drain [--wait]|pairing rotate]",
     "With no subcommand: setup when stdin is a terminal, the MCP server when it is not.",
 ];
 
@@ -31,6 +31,11 @@ pub enum CliCommand {
     Setup,
     Status,
     Remove,
+    Bridge {
+        id: String,
+        args: Vec<String>,
+    },
+    BridgeUsageError,
     Chat {
         user_name: String,
     },
@@ -47,7 +52,19 @@ pub enum CliCommand {
     AccountImport {
         file: String,
     },
+    AccountInvite {
+        args: Vec<String>,
+    },
+    AccountJoin {
+        args: Vec<String>,
+    },
     AccountUsageError,
+    Gateway {
+        args: Vec<String>,
+    },
+    Drain {
+        wait: bool,
+    },
     InternalCcPeerAliasWorker,
     UsageError,
 }
@@ -64,6 +81,13 @@ pub fn parse_cli_args(raw_args: &[String], stdin_is_terminal: bool) -> CliComman
         None | Some("setup") => CliCommand::Setup,
         Some("status") => CliCommand::Status,
         Some("remove") => CliCommand::Remove,
+        Some("bridge") => match resolved.get(1) {
+            Some(id) if !id.is_empty() => CliCommand::Bridge {
+                id: id.clone(),
+                args: resolved[2..].to_vec(),
+            },
+            _ => CliCommand::BridgeUsageError,
+        },
         Some("chat") => {
             let (user_name, _) = parse_name_arg(&resolved[1..]);
             CliCommand::Chat { user_name }
@@ -84,6 +108,14 @@ pub fn parse_cli_args(raw_args: &[String], stdin_is_terminal: bool) -> CliComman
                 CliCommand::PairingUsageError
             }
         }
+        Some("gateway") => CliCommand::Gateway {
+            args: resolved[1..].to_vec(),
+        },
+        Some("drain") => match &resolved[1..] {
+            [] => CliCommand::Drain { wait: false },
+            [flag] if flag == "--wait" => CliCommand::Drain { wait: true },
+            _ => CliCommand::UsageError,
+        },
         Some("account") => parse_account_subcommand(&resolved[1..]),
         _ => CliCommand::UsageError,
     }
@@ -93,6 +125,12 @@ fn parse_account_subcommand(args: &[String]) -> CliCommand {
     match args {
         [sub, file] if sub == "export" => CliCommand::AccountExport { file: file.clone() },
         [sub, file] if sub == "import" => CliCommand::AccountImport { file: file.clone() },
+        [sub, rest @ ..] if sub == "invite" => CliCommand::AccountInvite {
+            args: rest.to_vec(),
+        },
+        [sub, rest @ ..] if sub == "join" => CliCommand::AccountJoin {
+            args: rest.to_vec(),
+        },
         _ => CliCommand::AccountUsageError,
     }
 }
@@ -108,7 +146,31 @@ mod tests {
     #[test]
     fn defaults_and_subcommands() {
         assert_eq!(parse_cli_args(&[], true), CliCommand::Setup);
-        assert_eq!(parse_cli_args(&[], false), CliCommand::UsageError);
+        assert_eq!(
+            parse_cli_args(&[], false),
+            CliCommand::Bridge {
+                id: "mcp".to_owned(),
+                args: vec![],
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["bridge"]), false),
+            CliCommand::BridgeUsageError
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["bridge", "codex"]), false),
+            CliCommand::Bridge {
+                id: "codex".to_owned(),
+                args: vec![],
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["bridge", "cc-peer", "--target", "alpha"]), false),
+            CliCommand::Bridge {
+                id: "cc-peer".to_owned(),
+                args: vecs(&["--target", "alpha"]),
+            }
+        );
         assert_eq!(parse_cli_args(&vecs(&["setup"]), false), CliCommand::Setup);
         assert_eq!(
             parse_cli_args(&vecs(&["status"]), false),
@@ -200,6 +262,39 @@ mod tests {
             CliCommand::AccountImport {
                 file: "/tmp/a.bundle".to_owned()
             }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["account", "invite", "--ttl-minutes", "5"]), false),
+            CliCommand::AccountInvite {
+                args: vecs(&["--ttl-minutes", "5"])
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["account", "join", "--label", "studio mac"]), false),
+            CliCommand::AccountJoin {
+                args: vecs(&["--label", "studio mac"])
+            }
+        );
+        assert_eq!(
+            parse_cli_args(
+                &vecs(&["gateway", "redeem", "--fingerprint", "ABCD"]),
+                false
+            ),
+            CliCommand::Gateway {
+                args: vecs(&["redeem", "--fingerprint", "ABCD"])
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["drain"]), false),
+            CliCommand::Drain { wait: false }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["drain", "--wait"]), false),
+            CliCommand::Drain { wait: true }
+        );
+        assert_eq!(
+            parse_cli_args(&vecs(&["drain", "--bogus"]), false),
+            CliCommand::UsageError
         );
         assert_eq!(
             parse_cli_args(&vecs(&["account", "export"]), false),

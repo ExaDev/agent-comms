@@ -59,13 +59,17 @@ use wire_mesh_wire::room_params::{
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
+use agent_comms_core::account_join::{ACCOUNT_JOIN_VERB, BeginRedeemStep, ParamField};
+use agent_comms_core::data_directory::resolve_data_dir;
+use agent_comms_core::user_identity::{UserIdentityOptions, read_account_contents};
+
 use super::cbor_json::{cbor_to_json, json_to_cbor};
 use super::runtime::{
-    NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler, RuntimeInner,
+    AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler, RuntimeInner,
     SessionRequestContext, push_delivery_effect,
 };
 
-const ROOM_VERBS: [&str; 7] = [
+const ROOM_VERBS: [&str; 8] = [
     "room.join",
     "room.send",
     "room.read",
@@ -73,6 +77,7 @@ const ROOM_VERBS: [&str; 7] = [
     "room.invite",
     "room.leave",
     "room.notify",
+    ACCOUNT_JOIN_VERB,
 ];
 
 #[derive(Clone, Debug)]
@@ -362,6 +367,7 @@ impl NativeMeshNode {
             "room.invite" => self.handle_room_invite(request).await,
             "room.leave" => self.handle_room_leave(request, context).await,
             "room.notify" => self.handle_room_notify(request, context).await,
+            ACCOUNT_JOIN_VERB => self.handle_account_join(request).await,
             _ => manage_error("unsupported_verb", None),
         }
     }
@@ -1964,5 +1970,86 @@ impl NativeMeshNode {
             message: msg,
             deliveries,
         })
+    }
+
+    async fn handle_account_join(
+        &self,
+        request: wire_mesh_core::domain::IncomingManageRequest,
+    ) -> ManageOutcome {
+        self.prune_expired_account_invites();
+        let ManageParams::Json(ref map) = request.command.params else {
+            return manage_error("invalid_invite", None);
+        };
+        let extract_param = |key: &str| match map.get(&key.to_owned()) {
+            None | Some(CborValue::Null) => ParamField::Absent,
+            Some(CborValue::Text(s)) => ParamField::Text(s.clone()),
+            Some(_) => ParamField::InvalidType,
+        };
+        let code_param = extract_param("code");
+        let label_param = extract_param("label");
+        let machine_param = extract_param("machine");
+
+        let outcome: Result<(String, String), ManageOutcome> = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            match state
+                .node
+                .account_invites
+                .begin_redeem(&code_param, &label_param, &machine_param)
+            {
+                BeginRedeemStep::Error { code } => Err(manage_error(code, None)),
+                BeginRedeemStep::Ready { code, petname } => {
+                    if let Some((machine, label)) = petname
+                        && let Err(err) = state.node.set_petname(&host, &machine, &label)
+                    {
+                        Err(manage_error("invalid_label", Some(err.to_string())))
+                    } else {
+                        let slot_data_dir = state.node.effective_slot().data_dir.clone();
+                        match resolve_data_dir(&host, slot_data_dir.as_deref(), None) {
+                            Err(err) => Err(manage_error("account_unavailable", Some(err))),
+                            Ok(data_dir) => {
+                                let user_opts = UserIdentityOptions {
+                                    dir: Some(data_dir),
+                                };
+                                match read_account_contents(&host, Some(&user_opts)) {
+                                    Err(err) => Err(manage_error(
+                                        "account_unavailable",
+                                        Some(err.to_string()),
+                                    )),
+                                    Ok(contents) => match state
+                                        .node
+                                        .account_invites
+                                        .commit_redeem(&host, &code, &contents)
+                                    {
+                                        Ok(sealed) => Ok((code, sealed)),
+                                        Err(err) => {
+                                            Err(manage_error("invite_refused", Some(err.message)))
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Ok((code, sealed)) => {
+                let tx = self
+                    .inner
+                    .account_invite_settlers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&code);
+                if let Some(sender) = tx {
+                    let _ = sender.send(AccountInviteOutcome::Redeemed);
+                }
+                let mut extra = CanonicalMap::new();
+                let _ = extra.insert("sealed".to_owned(), CborValue::Text(sealed));
+                ManageOutcome::Ok(ManageOk { extra })
+            }
+            Err(err_outcome) => err_outcome,
+        }
     }
 }

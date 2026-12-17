@@ -68,6 +68,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "socket2",
  "tokio",

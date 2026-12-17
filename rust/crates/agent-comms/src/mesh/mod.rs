@@ -55,6 +55,7 @@ pub use relay_server::{
     RELAY_REQUEST_TIMEOUT_MS, RelayServer, RelayServerOptions,
 };
 pub use runtime::{
+    AccountInviteHandle, AccountInviteOutcome, AccountJoinOptions, AccountJoinResult,
     CoordinatorRoleCallback, DeliveryCallback, ErrorCallback, NativeMeshCallbacks,
     NativeMeshConfig, NativeMeshNode, NativeRoomVerbHandler, PatchCallback, RoomRequestOrigin,
     SessionRequestContext,

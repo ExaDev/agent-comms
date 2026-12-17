@@ -429,6 +429,8 @@ pub(crate) fn parse_identity_slot(val: &JsValue) -> Result<IdentitySlot, String>
         cwd: required_str_prop(val, "cwd")?,
         dir: optional_str_prop(val, "dir")?,
         data_dir: optional_str_prop(val, "dataDir")?,
+        agent_session_id: optional_str_prop(val, "agentSessionId")?,
+        stream_id: optional_str_prop(val, "streamId")?,
     })
 }
 
