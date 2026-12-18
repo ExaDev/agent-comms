@@ -9,7 +9,9 @@ use agent_comms::args::{ACCOUNT_USAGE, CLI_USAGE_LINES, PAIRING_USAGE};
 use agent_comms::std_host::{StdHost, write_file_exclusive_0600};
 use agent_comms::web::pairing::PAIRING_SECRET_FILENAME;
 use agent_comms_core::host::{Host, HostErrorKind};
-use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::ordered_json::{
+    OrderedJsonObject, OrderedJsonValue, hex_encode_lower, to_pretty_json_line,
+};
 use agent_comms_core::user_identity::load_or_create_user_identity;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -234,12 +236,24 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let pi_expected = pkg.join("native").join("pi.mjs");
     let opencode_expected = pkg.join("native").join("opencode.mjs");
 
+    let expected_pi_settings = OrderedJsonObject::from(vec![
+        (
+            "theme".to_owned(),
+            OrderedJsonValue::String("dark".to_owned()),
+        ),
+        (
+            "extensions".to_owned(),
+            OrderedJsonValue::Array(vec![
+                OrderedJsonValue::String("/unrelated/Bridges/pi/agent-comms-extra".to_owned()),
+                OrderedJsonValue::String("/legacy/agent-comms/src/bridges/pi".to_owned()),
+                OrderedJsonValue::String("/other/plugin".to_owned()),
+                OrderedJsonValue::String(pi_expected.to_string_lossy().into_owned()),
+            ]),
+        ),
+    ]);
     assert_eq!(
         fs::read_to_string(home.join(".pi/agent/settings.json")).unwrap(),
-        format!(
-            "{{\n  \"theme\": \"dark\",\n  \"extensions\": [\n    \"/unrelated/Bridges/pi/agent-comms-extra\",\n    \"/legacy/agent-comms/src/bridges/pi\",\n    \"/other/plugin\",\n    \"{}\"\n  ]\n}}\n",
-            pi_expected.display()
-        )
+        to_pretty_json_line(&expected_pi_settings)
     );
     assert_eq!(
         fs::read_to_string(cwd.join(".mcp.json")).unwrap(),
@@ -249,12 +263,25 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
         fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
         "model = \"gpt-5\"\n# Agent Comms MCP tool server\n[mcp_servers.agent-comms]\ncommand = \"npx\"\nargs = [\"agent-comms\", \"bridge\", \"codex\"]\n"
     );
+    let expected_opencode = OrderedJsonObject::from(vec![
+        (
+            "theme".to_owned(),
+            OrderedJsonValue::String("nord".to_owned()),
+        ),
+        (
+            "plugin".to_owned(),
+            OrderedJsonValue::Array(vec![
+                OrderedJsonValue::String(
+                    "/legacy/agent-comms/src/bridges/opencode/plugin.ts".to_owned(),
+                ),
+                OrderedJsonValue::String("/other/plugin.ts".to_owned()),
+                OrderedJsonValue::String(opencode_expected.to_string_lossy().into_owned()),
+            ]),
+        ),
+    ]);
     assert_eq!(
         fs::read_to_string(cwd.join("opencode.json")).unwrap(),
-        format!(
-            "{{\n  \"theme\": \"nord\",\n  \"plugin\": [\n    \"/legacy/agent-comms/src/bridges/opencode/plugin.ts\",\n    \"/other/plugin.ts\",\n    \"{}\"\n  ]\n}}\n",
-            opencode_expected.display()
-        )
+        to_pretty_json_line(&expected_opencode)
     );
 
     // Second setup is idempotent.

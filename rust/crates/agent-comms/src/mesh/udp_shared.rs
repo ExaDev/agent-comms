@@ -55,11 +55,32 @@ pub fn bind_first_contact_udp_v4(
 ///
 /// Returns any underlying socket creation, option, bind, or Tokio conversion I/O error.
 pub fn bind_ephemeral_udp_v4(enable_broadcast: bool) -> io::Result<UdpSocket> {
+    bind_ephemeral_udp_v4_multicast(enable_broadcast, false)
+}
+
+/// Binds an ephemeral (`0.0.0.0:0`) non-blocking UDPv4 send socket, optionally
+/// enabling `SO_BROADCAST` and loopback multicast (`IP_MULTICAST_IF = 127.0.0.1`,
+/// `IP_MULTICAST_LOOP = true`).
+///
+/// Loopback multicast configuration is best-effort so hosts without a loopback multicast
+/// route still send UDP broadcast cleanly.
+///
+/// # Errors
+///
+/// Returns any underlying socket creation, broadcast option, bind, or Tokio conversion I/O error.
+pub fn bind_ephemeral_udp_v4_multicast(
+    enable_broadcast: bool,
+    enable_loopback_multicast: bool,
+) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
     if enable_broadcast {
         socket.set_broadcast(true)?;
+    }
+    if enable_loopback_multicast {
+        let _ = socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+        let _ = socket.set_multicast_loop_v4(true);
     }
     UdpSocket::from_std(std::net::UdpSocket::from(socket))
 }

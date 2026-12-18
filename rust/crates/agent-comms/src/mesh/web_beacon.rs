@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use super::first_contact::{BROADCAST_ADDRESS, FIRST_CONTACT_INTERVAL_MS, FIRST_CONTACT_PORT};
-use super::udp_shared::bind_ephemeral_udp_v4;
+use super::first_contact::{
+    BROADCAST_ADDRESS, FIRST_CONTACT_GROUP, FIRST_CONTACT_INTERVAL_MS, FIRST_CONTACT_PORT,
+};
+use super::udp_shared::bind_ephemeral_udp_v4_multicast;
 
 /// Beacon type discriminator distinct from `agent-comms-beacon`.
 pub const WEB_BEACON_TYPE: &str = "agent-comms-web-beacon";
@@ -107,27 +109,35 @@ impl WebBeacon {
     #[must_use]
     pub fn start(options: WebBeaconOptions) -> Self {
         let enable_broadcast = options.address == BROADCAST_ADDRESS;
-        let socket = match bind_ephemeral_udp_v4(enable_broadcast) {
-            Ok(sock) => sock,
-            Err(err) => {
-                if let Some(cb) = &options.on_error {
-                    cb(&err.to_string());
+        let enable_loopback_multicast = enable_broadcast || options.address.is_multicast();
+        let socket =
+            match bind_ephemeral_udp_v4_multicast(enable_broadcast, enable_loopback_multicast) {
+                Ok(sock) => sock,
+                Err(err) => {
+                    if let Some(cb) = &options.on_error {
+                        cb(&err.to_string());
+                    }
+                    return Self { task: None };
                 }
-                return Self { task: None };
-            }
-        };
+            };
 
         let message = encode_web_beacon_payload(&options.peer_id, options.web_port).into_bytes();
-        let target = SocketAddrV4::new(options.address, options.port);
+        let mut targets = Vec::with_capacity(2);
+        if enable_broadcast {
+            targets.push(SocketAddrV4::new(FIRST_CONTACT_GROUP, options.port));
+        }
+        targets.push(SocketAddrV4::new(options.address, options.port));
         let interval_ms = options.interval_ms.max(1);
         let on_error = options.on_error;
 
         let task = tokio::spawn(async move {
             let send_once = || async {
-                if let Err(err) = socket.send_to(&message, target).await
-                    && let Some(cb) = &on_error
-                {
-                    cb(&err.to_string());
+                for &target in &targets {
+                    if let Err(err) = socket.send_to(&message, target).await
+                        && let Some(cb) = &on_error
+                    {
+                        cb(&err.to_string());
+                    }
                 }
             };
 

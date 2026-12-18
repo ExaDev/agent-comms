@@ -43,6 +43,8 @@ use crate::web::request_handling::{
 const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 const PAIRING_WATCH_POLL_MS: u64 = 50;
 const GRACEFUL_CLOSE_WAIT_MS: u64 = 500;
+const LINGER_CLOSE_TIMEOUT_MS: u64 = 250;
+const LINGER_CLOSE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const ACCESS_TOKEN_BYTES: usize = 32;
 
 /// Controls whether `/web-console/*` is mounted and where its static files are resolved from.
@@ -583,25 +585,71 @@ async fn serve_connection(stream: TcpStream, peer_addr: SocketAddr, state: Arc<S
         .header_read_timeout(Duration::from_millis(state.request_timeout_ms))
         .keep_alive(true);
 
-    let conn = builder.serve_connection(io, service).with_upgrades();
-    let mut conn = std::pin::pin!(conn);
+    let should_linger = {
+        let conn = builder.serve_connection(io, service).with_upgrades();
+        let mut conn = std::pin::pin!(conn);
 
-    tokio::select! {
-        result = &mut conn => {
-            if let Err(err) = result
-                && err.is_timeout()
-                && io_watchdog.should_write_timeout_response()
-            {
-                let raw = io_watchdog.stream();
-                write_raw_timeout_and_close(&raw).await;
+        tokio::select! {
+            result = &mut conn => {
+                match result {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if err.is_timeout() && io_watchdog.should_write_timeout_response() {
+                            let raw = io_watchdog.stream();
+                            write_raw_timeout_and_close(&raw).await;
+                        }
+                        false
+                    }
+                }
+            }
+            _ = state.shutdown.notified() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(GRACEFUL_CLOSE_WAIT_MS),
+                    &mut conn,
+                ).await;
+                false
             }
         }
-        _ = state.shutdown.notified() => {
-            conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(
-                Duration::from_millis(GRACEFUL_CLOSE_WAIT_MS),
-                &mut conn,
-            ).await;
+    };
+
+    if should_linger {
+        let raw = io_watchdog.into_stream();
+        // Only linger-close when no upgraded WebSocket task still owns this stream.
+        if Arc::strong_count(&raw) == 1 {
+            lingering_close(&raw, &state.shutdown).await;
+        }
+    }
+}
+
+async fn lingering_close(stream: &TcpStream, shutdown: &Notify) {
+    let _ = socket2::SockRef::from(stream).shutdown(std::net::Shutdown::Write);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(LINGER_CLOSE_TIMEOUT_MS);
+    let mut drained = 0usize;
+    let mut discard = [0u8; 8192];
+
+    while drained < LINGER_CLOSE_MAX_BYTES {
+        tokio::select! {
+            _ = shutdown.notified() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            ready = stream.readable() => {
+                if ready.is_err() {
+                    break;
+                }
+                loop {
+                    match stream.try_read(&mut discard) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            drained = drained.saturating_add(n);
+                            if drained >= LINGER_CLOSE_MAX_BYTES {
+                                return;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => return,
+                    }
+                }
+            }
         }
     }
 }

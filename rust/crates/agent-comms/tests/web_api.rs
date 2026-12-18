@@ -119,22 +119,22 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn send_raw_http(port: u16, raw: &[u8]) -> RawHttpResponse {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    if let Err(err) = stream.write_all(raw).await {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let req_owned = raw.to_vec();
+    let write_task = tokio::spawn(async move {
         // Server may respond with 413/400 and close early before consuming large request bodies.
-        if !matches!(
-            err.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        ) {
-            panic!("unexpected write error sending raw HTTP request: {err}");
-        }
-    }
-    let _ = stream.flush().await;
+        let _ = writer.write_all(&req_owned).await;
+        let _ = writer.flush().await;
+        // Avoid sending TCP FIN via OwnedWriteHalf::drop before reading the HTTP response;
+        // Hyper treats early client FIN with half_close(false) as an aborted connection.
+        writer.forget();
+    });
 
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut tmp))
             .await
             .expect("timed out waiting for HTTP headers")
             .unwrap();
@@ -172,7 +172,7 @@ async fn send_raw_http(port: u16, raw: &[u8]) -> RawHttpResponse {
             .and_then(|v| v.parse::<usize>().ok())
         {
             while body.len() < cl {
-                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+                let n = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut tmp))
                     .await
                     .expect("timed out waiting for HTTP body")
                     .unwrap();
@@ -182,13 +182,14 @@ async fn send_raw_http(port: u16, raw: &[u8]) -> RawHttpResponse {
             body.truncate(cl);
         } else {
             let mut rest = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            let _ = tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
                 .await
                 .expect("timed out reading EOF body");
             body.extend_from_slice(&rest);
         }
     }
 
+    write_task.abort();
     RawHttpResponse {
         status,
         headers,

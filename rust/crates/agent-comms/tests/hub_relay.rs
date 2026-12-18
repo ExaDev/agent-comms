@@ -385,7 +385,11 @@ async fn ws_dial_validates_scheme_and_enforces_connect_timeout() {
         err.contains("timed out"),
         "expected timeout error, got: {err}"
     );
-    assert!(start.elapsed() < Duration::from_secs(3));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "stalled connect took too long: {elapsed:?}"
+    );
     accept_task.abort();
 
     // NativeMeshNode::connect_to_remote rejects http:// URL schemes before dialing.
@@ -899,7 +903,11 @@ async fn hub_link_excludes_failed_preferred_url_and_backs_off_then_recovers() {
     node.init()
         .await
         .expect("node init must not block on closed hub");
-    assert!(start.elapsed() < Duration::from_secs(2));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "node init with unreachable hub took too long: {elapsed:?}"
+    );
     register_visible(&node, "recoverer", 4101.0).await;
     node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
         .await

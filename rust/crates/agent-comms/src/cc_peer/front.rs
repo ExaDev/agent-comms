@@ -359,7 +359,11 @@ pub fn wire_default_cc_peer_front(
     });
 
     let role_tx_cb = tx.clone();
+    let front_role_cb = Arc::clone(&front);
     node.set_on_coordinator_role_changed(Some(Arc::new(move |is_holder| {
+        if !is_holder {
+            front_role_cb.inner.running.store(false, Ordering::Release);
+        }
         let _ = role_tx_cb.send(is_holder);
     })));
     if node.holds_coordinator_role() {
@@ -606,9 +610,18 @@ async fn attach_session(
     cfg.cc_peer_version = Some(CC_PEER_VERSION.to_owned());
 
     let err_cb = inner.options.on_error.clone();
+    let weak_inner = Arc::downgrade(inner);
     let callbacks = NativeMeshCallbacks {
-        on_error: err_cb
-            .map(|cb| -> Arc<dyn Fn(&str) + Send + Sync> { Arc::new(move |msg| cb(msg)) }),
+        on_error: err_cb.map(|cb| -> Arc<dyn Fn(&str) + Send + Sync> {
+            Arc::new(move |msg| {
+                if weak_inner
+                    .upgrade()
+                    .is_some_and(|st| st.running.load(Ordering::Acquire))
+                {
+                    cb(msg);
+                }
+            })
+        }),
         ..NativeMeshCallbacks::default()
     };
 
@@ -689,6 +702,7 @@ async fn attach_session_inner(
     for event in queued {
         deliver_event_to_session(inner, peer, &inner.options.peer_name, entry.pid, &event).await;
     }
+    node.flush_outbound(Duration::from_secs(2)).await;
 
     Ok(Arc::new(FrontedSessionRecord {
         pid: entry.pid,

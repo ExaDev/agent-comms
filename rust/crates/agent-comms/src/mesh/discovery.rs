@@ -26,8 +26,10 @@ use tokio::time::MissedTickBehavior;
 
 use crate::std_host::StdHost;
 
-use super::first_contact::{BROADCAST_ADDRESS, FIRST_CONTACT_INTERVAL_MS, FIRST_CONTACT_PORT};
-use super::udp_shared::bind_shared_udp_v4;
+use super::first_contact::{
+    BROADCAST_ADDRESS, FIRST_CONTACT_GROUP, FIRST_CONTACT_INTERVAL_MS, FIRST_CONTACT_PORT,
+};
+use super::udp_shared::bind_first_contact_udp_v4;
 
 const DEFAULT_MDNS_DISCOVER_TIMEOUT_MS: u64 = 5_000;
 const TAILSCALE_COORDINATOR_PORT: u16 = 19876;
@@ -735,7 +737,8 @@ impl MdnsDiscoveryBackend {
             return Ok(Arc::clone(&handle.socket));
         }
 
-        let udp = bind_shared_udp_v4(self.opts.port).map_err(|err| err.to_string())?;
+        let (udp, _multicast_err) = bind_first_contact_udp_v4(self.opts.port, FIRST_CONTACT_GROUP)
+            .map_err(|err| err.to_string())?;
         let socket = Arc::new(udp);
         self.created_sockets.fetch_add(1, Ordering::SeqCst);
         self.open_sockets.fetch_add(1, Ordering::SeqCst);
@@ -780,16 +783,27 @@ impl MdnsDiscoveryBackend {
         let Some(payload) = inner.current_payload.clone() else {
             return;
         };
-        let target = SocketAddrV4::new(self.opts.broadcast_address, self.opts.port);
+        let mut targets = Vec::with_capacity(2);
+        if self.opts.broadcast_address == BROADCAST_ADDRESS {
+            targets.push(SocketAddrV4::new(FIRST_CONTACT_GROUP, self.opts.port));
+        }
+        targets.push(SocketAddrV4::new(
+            self.opts.broadcast_address,
+            self.opts.port,
+        ));
         let interval_ms = self.opts.beacon_interval_ms.max(1);
         inner.beacon_task = Some(tokio::spawn(async move {
-            let _ = socket.send_to(&payload, target).await;
+            for &target in &targets {
+                let _ = socket.send_to(&payload, target).await;
+            }
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let _ = socket.send_to(&payload, target).await;
+                for &target in &targets {
+                    let _ = socket.send_to(&payload, target).await;
+                }
             }
         }));
     }

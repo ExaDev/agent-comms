@@ -401,6 +401,9 @@ jobs:
       - name: Install the pinned Rust toolchain
         working-directory: rust
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
       - uses: actions/download-artifact@v7
         with:
           pattern: agent-comms-bin-*
@@ -413,13 +416,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if ! cog bump --auto --dry-run >/dev/null 2>&1; then
+          git config user.name "exadev[bot]"
+          git config user.email "exadev[bot]@users.noreply.github.com"
+          prev_ver=$(jq -r .version package.json)
+          prev_head=$(git rev-parse HEAD)
+          cog bump --auto --skip-ci
+          next_ver=$(jq -r .version package.json)
+          next_head=$(git rev-parse HEAD)
+          if [ "$next_head" = "$prev_head" ] || [ "$next_ver" = "$prev_ver" ]; then
+            echo "No releasable changes since v${prev_ver}."
             echo "released=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          cog bump --auto --skip-ci
-          next_ver=$(jq -r .version package.json)
-          git push --follow-tags
           echo "released=true" >> "$GITHUB_OUTPUT"
           echo "tag=v${next_ver}" >> "$GITHUB_OUTPUT"
       - name: Build unified npm package and check size budget
@@ -428,12 +436,13 @@ jobs:
         run: |
           cargo run --locked -p xtask -- npm build --skip-bin
           cargo run --locked -p xtask -- package-size
-      - name: Publish npm package via OIDC and create GitHub release
+      - name: Push release commit/tag, publish npm package via OIDC, and create GitHub release
         if: steps.bump.outputs.released == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.bump.outputs.tag }}
         run: |
+          git push origin HEAD:main "refs/tags/${RELEASE_TAG}"
           npm publish ./dist/npm/agent-comms --provenance --access public
           gh release create "$RELEASE_TAG" --generate-notes
 

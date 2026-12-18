@@ -2805,7 +2805,9 @@ impl NativeMeshNode {
                 let res = session
                     .send_manage_request(cmd, frame_scope(), None, Some(deadline))
                     .await;
-                if let Err(err) = res {
+                if let Err(err) = res
+                    && !self.lock_state().node.is_shut_down()
+                {
                     self.emit_error(&format!("send({peer_id}) failed: {err}"));
                 }
             }
@@ -3882,7 +3884,9 @@ impl NativeMeshNode {
         let connection = match conn_res {
             Ok(c) => c,
             Err(err) => {
-                self.emit_error(&format!("connectToPeer({}, port {}): {err}", peer.id, port));
+                if !self.lock_state().node.is_shut_down() {
+                    self.emit_error(&format!("connectToPeer({}, port {}): {err}", peer.id, port));
+                }
                 self.finish_failed_data_dial(&peer).await;
                 return;
             }

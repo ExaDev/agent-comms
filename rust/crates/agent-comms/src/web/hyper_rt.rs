@@ -40,6 +40,12 @@ impl SharedTcpIo {
         Arc::clone(&self.stream)
     }
 
+    /// Consumes this wrapper and returns the underlying `TcpStream` handle.
+    #[must_use]
+    pub fn into_stream(self) -> Arc<TcpStream> {
+        self.stream
+    }
+
     /// Returns `true` when the peer sent bytes after the last completed write,
     /// OR when no response has ever been written yet on this connection.
     #[must_use]

@@ -229,13 +229,14 @@ async fn first_contact_receives_and_refreshes_web_beacons_without_dedup() {
     });
 
     // Self-beacon must be dropped.
-    let self_sock = StdUdpSocket::bind("0.0.0.0:0").expect("bind");
-    self_sock.set_broadcast(true).expect("bcast");
+    let self_sock =
+        agent_comms::mesh::udp_shared::bind_ephemeral_udp_v4_multicast(true, true).expect("bind");
     let self_msg = encode_web_beacon_payload("receiver-peer", 3999);
-    let _ = self_sock.send_to(
-        self_msg.as_bytes(),
-        SocketAddrV4::new(BROADCAST_ADDRESS, port),
-    );
+    for dest_ip in [FIRST_CONTACT_GROUP, BROADCAST_ADDRESS] {
+        let _ = self_sock
+            .send_to(self_msg.as_bytes(), SocketAddrV4::new(dest_ip, port))
+            .await;
+    }
 
     let mut wb = WebBeacon::start(WebBeaconOptions {
         peer_id: "web-sender".to_owned(),
@@ -693,7 +694,7 @@ cat <<'JSON'
   "Peer": {
     "p1": { "Online": true, "TailscaleIPs": ["fd7a:115c::1", "127.0.0.1"], "HostName": "alpha" },
     "p2": { "Online": false, "TailscaleIPs": ["127.0.0.1"], "HostName": "offline" },
-    "p3": { "Online": true, "TailscaleIPs": ["127.0.0.2"], "DNSName": "beta.tailnet-abc.ts.net" },
+    "p3": { "Online": true, "TailscaleIPs": ["127.0.0.1"], "DNSName": "beta.tailnet-abc.ts.net" },
     "p4": { "Online": true, "TailscaleIPs": [] }
   }
 }
