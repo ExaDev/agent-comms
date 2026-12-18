@@ -353,10 +353,10 @@ jobs:
         with:
           node-version-file: .tool-versions
       - run: pnpm install --frozen-lockfile
-      - name: Generate isomorphic WASM bindings and build SPA
-        run: |
-          cargo run --locked --manifest-path rust/Cargo.toml -p xtask -- npm agent-comms
-          pnpm run build:frontend
+      - name: Generate isomorphic WASM bindings for SPA
+        working-directory: rust
+        run: cargo run --locked -p xtask -- npm agent-comms
+      - run: pnpm run build:frontend
       - name: Assemble static site
         run: |
           mkdir -p github-pages
