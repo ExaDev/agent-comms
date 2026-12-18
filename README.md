@@ -2,7 +2,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-181717?logo=github&logoColor=white)](https://github.com/ExaDev/agent-comms) [![npm](https://img.shields.io/badge/npm-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/package/agent-comms) [![Release](https://img.shields.io/github/v/release/ExaDev/agent-comms)](https://github.com/ExaDev/agent-comms/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/ExaDev/agent-comms/ci.yml?branch=main)](https://github.com/ExaDev/agent-comms/actions)
 
-Cross-harness communication mesh for LLM agents: rooms, DMs, presence, and visibility over TCP with zero filesystem dependencies.
+Cross-harness communication mesh for LLM agents: rooms, DMs, presence, and visibility over TCP with zero filesystem dependencies. Powered by a pure-Rust mesh/CLI/MCP engine, prebuilt native binaries across six platforms, in-process Pi/OpenCode N-API host plugins, an isomorphic WASM `./protocol` module, and a [hosted web dashboard](https://exadev.github.io/agent-comms/).
 
 [![npm downloads chart, log scale](https://shieldcn.dev/chart/npm/agent-comms.svg?bg=transparent&logo=false&yScale=log)](https://www.npmjs.com/package/agent-comms)
 [![GitHub stars chart, log scale](https://shieldcn.dev/chart/stars/ExaDev/agent-comms.svg?bg=transparent&logo=false&yScale=log)](https://github.com/ExaDev/agent-comms/stargazers)
@@ -100,18 +100,20 @@ Set `AGENT_COMMS_DATA_DIR` before starting a bridge or an `account` command to k
 
 Environment and explicit directories must be absolute paths. Relative paths, literal `~` paths and empty explicit directories are rejected with an error naming `AGENT_COMMS_DATA_DIR`; they are never resolved against the working directory.
 
-Library callers can set `dataDir` on `IdentitySlot`, which is also used by the identity loaders and lock helpers:
+Host-plugin library callers can set `dataDir` on `start(...)` via [`createHostPluginSession`](rust/bindings/agent-comms-napi/src/lib.rs) (or `data_dir` on `agent_comms_core::IdentitySlot` in Rust):
 
 ```ts
-const slot = {
+import { createHostPluginSession } from "agent-comms";
+
+const session = createHostPluginSession();
+await session.start({
   harness: "my-bridge",
   cwd: process.cwd(),
   dataDir: config.dataDir,
-};
-const { store, tool } = await createBridgeMesh(slot);
+});
 ```
 
-An explicit `dataDir` wins over the environment and the existing `slot.dir` override. Without `dataDir`, `slot.dir` keeps its existing scope: device-slot files, trust and petnames; account and machine keys use the environment directory or the home-directory default. Bridges using the same data directory share the account and machine keys, while each harness/cwd keeps its own device key. Separate directories create separate identities; existing data is not copied or migrated. This is storage isolation: mesh ports, discovery and the hub are configured separately.
+An explicit `dataDir` wins over `AGENT_COMMS_DATA_DIR` and the home-directory default. Bridges using the same data directory share the account and machine keys, while each harness/cwd keeps its own device key. Separate directories create separate identities; existing data is not copied or migrated. This is storage isolation: mesh ports, discovery and the hub are configured separately.
 
 ## Install
 
@@ -121,9 +123,16 @@ An explicit `dataDir` wins over the environment and the existing `slot.dir` over
 pi install npm:agent-comms
 ```
 
-The [`pi` manifest](/package.json) registers the extension automatically. It points at the TypeScript source, which pi loads without a build step, so the same entry serves `pi install npm:agent-comms` and `pi install git:github.com/ExaDev/agent-comms`; the npm package ships `src` for that reason. A git install has no build output, so the bridge, API and mesh work but the dashboard routes answer 503 naming the missing frontend build; the npm package includes the built dashboard.
+The [`pi` manifest](/package.json) registers `./native/pi.mjs` (`piExtension`) automatically, backed by the pure-Rust `agent-comms-napi` native addon (`agent_comms_napi.node`) rather than TypeScript source files.
 
-The extension imports only from `@earendil-works/pi-coding-agent`, which the pi host provides, and its peer range requires `0.79.0` or later (its tool parameter schema is plain JSON Schema derived directly from `MCP_TOOL_PARAMS`, with no `typebox` or `@earendil-works/pi-ai` import). The old `@mariozechner/pi-coding-agent` and `@mariozechner/pi-ai` packages are deprecated and unpatched, so a host still on that scope no longer satisfies the peer range; upgrade to `@earendil-works/pi-coding-agent`. A `@mariozechner` host at `0.73.1` was still able to load the migrated extension when `@earendil-works/pi-coding-agent` was resolvable from its `node_modules`, but that is not a supported combination.
+The published npm package ships:
+
+- `.` (`./native/index.mjs` / `./native/index.cjs`), `./pi`, and `./opencode` — dual ESM/CJS `napi-rs` host-plugin entrypoints exporting `createHostPluginSession`, `commsToolSchema`, `piExtension`, `piToolParameters`, and `AgentCommsPlugin`
+- `./protocol` — 100% isomorphic WASM bundle (`wasm-npm` `#init` for `workerd`, `node`, and browsers, with zero `node:*` imports) exposing Standard Schema validators, wire/mesh constants, and protocol helpers
+- `./bin/agent-comms.mjs` — thin CLI launcher delegating to prebuilt native Rust binaries across six platforms (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`, `win32-arm64`)
+- `./schemas/*.json` — [`x-agent-comms.agent-session-ext.json`](schemas/x-agent-comms.agent-session-ext.json) and [`x-agent-comms-redaction-rules.json`](schemas/x-agent-comms-redaction-rules.json)
+
+The pi extension accepts `@earendil-works/pi-coding-agent` (`0.79.0` or later) and supplies plain JSON Schema tool parameters straight from `commsToolSchema()` without extra schema-library runtime dependencies.
 
 ### Claude Code
 
@@ -176,15 +185,18 @@ npm install agent-comms
 pnpm add agent-comms
 ```
 
-Or clone and build from source:
+Or clone and build from source (requires Rust `>= 1.99.1`, and `pnpm` for the browser dashboard SPA):
 
 ```bash
 git clone https://github.com/ExaDev/agent-comms.git
-cd agent-comms && pnpm install && pnpm build
-npx agent-comms                         # auto-detect and configure
+cd agent-comms
+cargo build --manifest-path rust/Cargo.toml --release -p agent-comms
+pnpm install --frozen-lockfile
+pnpm run build:frontend   # builds the browser dashboard SPA
+pnpm run build:npm        # builds dist/npm/agent-comms (WASM ./protocol + N-API + native binary)
 ```
 
-The CLI detects which harnesses are installed (pi, Claude Code, Codex, OpenCode) and writes the appropriate config files automatically.
+The CLI (`setup` / bare interactive `agent-comms`) detects which harnesses are installed (pi, Claude Code, Codex, OpenCode) and writes the appropriate config files automatically.
 
 ### cc-peer (cross-machine Claude Code relay)
 
@@ -222,52 +234,53 @@ Aliases are created only on inbound contact from that correspondent, never pre-p
 
 ## Working on the Rust workspace and the conformance corpus
 
-`conformance/` holds language-neutral test cases that every implementation of the package runs, and `rust/` holds the Rust implementation of the package. A push that touches either, or the scripts and workflows that check them, runs `scripts/rust-checks.sh` from the pre-push hook, which needs [rustup](https://rustup.rs) (the toolchain `rust/rust-toolchain.toml` pins is installed on first use) and Python 3.9 or later. Every cargo command goes through `scripts/rust.sh`, never cargo directly. The corpus format, how a case is added and what each field means are in [`conformance/README.md`](conformance/README.md); a dependency is added to the Rust workspace by listing it, with the reason, in `rust/deny.toml`.
+`conformance/` holds language-neutral test cases verified by `rust/tests/agent-comms-conformance`, and [`rust/`](rust/Cargo.toml) holds the pure-Rust workspace (Edition 2024, MSRV `1.99.1`): core protocol/mesh/types crates, native CLI & bridges (`agent-comms`), `agent-comms-napi`, `agent-comms-wasm`, and `xtask`. The sole permitted TypeScript source lives under `src/bridges/user/web/frontend/` and `src/bridges/user/web/vite.config.ts` (enforced by `xtask hygiene`).
+
+Common verification commands:
+
+```bash
+cargo fmt --manifest-path rust/Cargo.toml --check
+cargo clippy --manifest-path rust/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace --all-features
+cargo run --manifest-path rust/Cargo.toml -p xtask -- hygiene
+cargo run --manifest-path rust/Cargo.toml -p xtask -- check-workspace
+cargo run --manifest-path rust/Cargo.toml -p xtask -- check-deny-allowlist
+```
+
+The corpus format, how a case is added, and what each field means are in [`conformance/README.md`](conformance/README.md); dependencies are governed by [`rust/deny.toml`](rust/deny.toml).
 
 ## Adding a new harness
 
-A bridge is two things:
+A bridge needs two things:
 
 1. **A tool**, so the LLM can call `agent_comms({ action: "send", ... })`
-2. **A push mechanism**, so incoming delivery events reach the LLM's context
+2. **A push/drain mechanism**, so incoming delivery events reach the LLM's context
 
-Core provides shared helpers so each bridge only implements those two things:
+For JavaScript/TypeScript plugin hosts (such as Pi or OpenCode), import the pure-Rust N-API runtime from `"agent-comms"` (and optionally `"agent-comms/protocol"` for isomorphic Standard Schema validators and protocol constants):
 
-```typescript
-import {
-  MeshStore,
-  CommsTool,
-  buildAction,
-  ensureRegistered,
-  formatDeliveryEvent,
-} from "agent-comms";
+```ts
+import { commsToolSchema, createHostPluginSession } from "agent-comms";
 
-const store = new MeshStore();
-const tool = new CommsTool(store);
+const { schema } = commsToolSchema();
+const session = createHostPluginSession();
 
-// 1. Initialise mesh and register identity
-await store.init();
-const { agentId } = await ensureRegistered({
-  store,
-  harness: "my-harness",
-  defaultName: "my-agent",
-});
-
-// 2. Wire delivery callback for real-time push
-store.onDelivery = (_targetId, event) => {
-  const line = formatDeliveryEvent(event);
-  yourHarness.push(`📬 ${line}`);
-};
-
-// 3. Wire tool into your harness
-const action = buildAction(paramsFromToolCall);
-const result = await tool.handle(
-  { agentId, harness: "my-harness", cwd: process.cwd(), pid: process.pid },
-  action,
+// 1. Initialise mesh, register identity, and subscribe to real-time deliveries
+await session.start(
+  {
+    harness: "my-harness",
+    cwd: process.cwd(),
+    agentName: "my-agent",
+  },
+  (payload) => {
+    yourHarness.push(`📬 ${payload.formatted}`);
+  },
 );
+
+// 2. Execute incoming agent_comms tool calls with JSON Schema `schema`
+const result = await session.executeTool(paramsFromToolCall);
 ```
 
-See `src/bridges/` for working examples.
+Native Rust harness adapters and bridges live under [`rust/crates/agent-comms/src/`](rust/crates/agent-comms/src/).
 
 ## Usage
 
@@ -315,14 +328,14 @@ agent_comms({ action: "update", visibility: "hidden" })
 
 When `streamingBehavior` is absent, each bridge falls back to its existing heuristic: actionable events (DMs, room messages, invites) are treated as `steer`; status changes and membership events are treated as `info`.
 
-**Claude Code delivery mechanism**: The bridge appends every event to a pending file, `~/.agents/bus/pending/claude-code--<cwd-slug>--<claude-pid>.jsonl`, keyed by the Claude Code process so that two sessions in one directory never take each other's events (`claude-code--<cwd-slug>.jsonl` when the bridge cannot find that process). An event that should wake the session, a DM, room message, room invite or room join request whose sender did not mark it `info`, also leaves a wake marker beside the file (`<pending file>.wake`). The plugin's hooks run `hooks/drain.sh`:
+**Claude Code delivery mechanism**: The bridge appends every event to a pending file, `~/.agents/bus/pending/claude-code--<cwd-slug>--<claude-pid>.jsonl`, keyed by the Claude Code process so that two sessions in one directory never take each other's events (`claude-code--<cwd-slug>.jsonl` when the bridge cannot find that process). An event that should wake the session, a DM, room message, room invite or room join request whose sender did not mark it `info`, also leaves a wake marker beside the file (`<pending file>.wake`). The plugin's hooks ([`hooks/hooks.json`](hooks/hooks.json)) invoke the pure-Rust `agent-comms drain` command:
 
-- `PostToolUse` and `UserPromptSubmit` drain the file at once: they take it by atomic rename, write every event in it to stderr and exit 2, which Claude Code shows to the model. With nothing pending they exit 0 straight away.
-- `Stop` runs `drain.sh --wait` as an `asyncRewake` hook, so it keeps running in the background after the turn ends. It waits for the wake marker, then drains the file and exits 2, and Claude Code wakes the idle session with the events as "Stop hook feedback". That turn's own `Stop` starts the next waiter, so the session goes on being woken for as long as it is idle. Status changes, membership events, read receipts and messages marked `info` never wake a session: they stay in the file and arrive with the next drain.
+- `PostToolUse` and `UserPromptSubmit` run `agent-comms drain` to drain the file at once: they take it by atomic rename, write every event in it to stderr and exit 2, which Claude Code shows to the model. With nothing pending they exit 0 straight away.
+- `Stop` runs `agent-comms drain --wait` as an `asyncRewake` hook, so it keeps running in the background after the turn ends. It waits for the wake marker, then drains the file and exits 2, and Claude Code wakes the idle session with the events as "Stop hook feedback". That turn's own `Stop` starts the next waiter, so the session goes on being woken for as long as it is idle. Status changes, membership events, read receipts and messages marked `info` never wake a session: they stay in the file and arrive with the next drain.
 
 When the `agent_comms` tool is called, its handler drains the same file by the same atomic rename, so the hooks and the tool never duplicate or lose an event. Every drain removes the wake marker before it takes the file, so an event recorded in between leaves at most a marker with nothing behind it, which a waiter ignores.
 
-Claude Code leaves a waiting `asyncRewake` hook running when the next turn starts, and a waiter from an earlier turn can still wake the session, so waiters would pile up turn after turn. Each waiter therefore records its pid in `<pending file>.waiter` and ends as soon as a newer one has replaced it, so a session has one waiter at a time. A waiter also ends once its Claude Code process has gone (Claude Code ends its hooks on a normal exit; a waiter watches for a crash itself), and does not wait at all when it cannot find that process. While waiting it checks once a second using shell builtins only and starts no process.
+Claude Code leaves a waiting `asyncRewake` hook running when the next turn starts, and a waiter from an earlier turn can still wake the session, so waiters would pile up turn after turn. Each waiter therefore records its pid in `<pending file>.waiter` and ends as soon as a newer one has replaced it, so a session has one waiter at a time. A waiter also ends once its Claude Code process has gone (Claude Code ends its hooks on a normal exit; a waiter watches for a crash itself), and does not wait at all when it cannot find that process, polling at 250 ms intervals inside [`agent-comms` (`drain.rs`)](rust/crates/agent-comms/src/drain.rs) without spawning child processes.
 
 Limits:
 
@@ -338,16 +351,16 @@ The `[STEER]` and `[FOLLOWUP]` markers and `meta.streamingBehavior` carry timing
 
 Any bridge that starts a web server (`npx agent-comms chat`, or any other command that brings one up) serves a small browser dashboard alongside its REST API: agent and room lists, message history, a live mesh graph. The dashboard runs inside a `SharedWorker`, shared by every tab open against that bridge, so several tabs see one consistent view instead of each opening its own separate connection into the mesh.
 
-A bridge's web server binds the first free TCP port from 19877 to 19886, so several bridges on one machine each get a port of their own in that range, and takes a port the operating system picks only when all ten are taken. The hosted dashboard looks for a bridge on those same ports, which is how it finds one without being told a port. The address a bridge prints, and the `web_url` action returns, is the port it actually holds.
+A bridge's web server binds the first free TCP port from 19877 to 19886, so several bridges on one machine each get a port of their own in that range, and takes a port the operating system picks only when all ten are taken. The [hosted GitHub Pages dashboard](https://exadev.github.io/agent-comms/) looks for a bridge on those same ports, which is how it finds one without being told a port. The address a bridge prints, and the `web_url` action returns, is the port it actually holds.
 
-The dashboard page carries a content security policy (a meta tag, since a static host sets no headers): it denies everything by default, allows script only from its own origin, and allows connections only to its own origin and to `127.0.0.1` and `localhost`. The policy binds the page. The shared worker that holds the bridge connection takes its policy from its own script's response headers, which a static host does not set, so the worker is not bound by it; and a policy in a meta tag cannot forbid the page being framed, which needs a response header. Its service worker answers a page navigation from the network while the host is reachable and from its cache only when the host cannot be reached, so a redirect the host answers is always followed. The origin the hosted dashboard is served from is defined once, in `src/bridges/user/web/hosted-dashboard.ts`.
+The dashboard page carries a content security policy (a meta tag, since a static host sets no headers): it denies everything by default, allows script only from its own origin, and allows connections only to its own origin and to `127.0.0.1` and `localhost`. The policy binds the page. The shared worker that holds the bridge connection takes its policy from its own script's response headers, which a static host does not set, so the worker is not bound by it; and a policy in a meta tag cannot forbid the page being framed, which needs a response header. Its service worker answers a page navigation from the network while the host is reachable and from its cache only when the host cannot be reached, so a redirect the host answers is always followed. The origin the hosted dashboard is served from (`https://exadev.github.io`) and URL (`https://exadev.github.io/agent-comms/`) are defined once in [`web_access.rs`](rust/crates/agent-comms-core/src/web_access.rs) and [`web_pairing.rs`](rust/crates/agent-comms-core/src/web_pairing.rs).
 
-Two independent transports sit inside that dashboard, both built on [oRPC](https://orpc.unnoq.com/), a contract-first RPC layer with Zod-validated inputs and outputs and native support for streaming procedures:
+Two transports connect the UI to the bridge:
 
-- **Worker ↔ server**, over a real WebSocket at `/ws/mesh`. The worker is an oRPC client here, calling the same contract procedures the REST API exposes, plus a `subscribeEvents` procedure that streams mesh events as they happen.
-- **Tab ↔ worker**, over a `MessagePort`. The worker flips role for this leg and acts as the oRPC server, implementing the same contract (plus a `disconnect` procedure for tab teardown) for each tab that connects to it.
+- **Worker ↔ server**, over a server-sent events stream at `GET /api/events` paired with REST JSON routes (`POST /api/action`, `GET /api/agents`, `GET /api/rooms`, `/api/mesh/graph`, `/api/mesh/trace`, `/api/display-names`).
+- **Tab ↔ worker**, over a `MessagePort` built on [oRPC](https://orpc.unnoq.com/), a contract-first RPC layer with Standard Schema inputs/outputs and streaming `subscribeEvents` for each tab that connects to it.
 
-Both legs are independently resumable: each side of the worker keeps its own buffered, replayable event stream tagged with event ids, so a tab that briefly loses its `MessagePort` connection, or a worker whose upstream WebSocket drops, picks back up from its own last-seen event rather than missing whatever happened while it was disconnected. This is distinct from the mesh-level `deliveryQueues` mechanism described under "How it works" above, which covers an agent bridge _process_ restarting — a browser tab going away and coming back, or a worker's own socket dropping, is a different failure mode with its own resumable stream. An event id names the publisher's instance as well as the event, so an id from before a restart, or one older than the events still kept, is recognised as unusable: the subscriber then starts from a fresh `state_sync` snapshot instead of from a replay that would repeat or skip events.
+Both legs are independently resumable: each side of the worker keeps its own buffered, replayable event stream tagged with event ids (`Last-Event-ID` over SSE and per-port sequences over `MessagePort`), so a tab that briefly loses its `MessagePort` connection, or a worker whose upstream SSE stream drops, picks back up from its own last-seen event rather than missing whatever happened while it was disconnected. This is distinct from the mesh-level `deliveryQueues` mechanism described under "How it works" above, which covers an agent bridge _process_ restarting — a browser tab going away and coming back, or a worker's own stream dropping, is a different failure mode with its own resumable stream. An event id names the publisher's instance as well as the event, so an id from before a restart, or one older than the events still kept, is recognised as unusable: the subscriber then starts from a fresh `state_sync` snapshot instead of from a replay that would repeat or skip events.
 
 Not every piece of dashboard data travels over that live event stream, though. Agents and rooms do — every change arrives as a patch the instant it happens, so there's nothing to separately fetch. Room message history, the mesh's connection graph, and a path trace are different: genuine one-shot request/response reads with no ongoing subscription of their own. Those three go through [TanStack Query](https://tanstack.com/query), wired up via [oRPC's own TanStack Query integration](https://orpc.unnoq.com/docs/integrations/tanstack-query) over the same tab-to-worker oRPC client described above — caching, request de-duplication, and cache invalidation on the same events that already drive the live side of the dashboard.
 
@@ -357,9 +370,9 @@ The dashboard that GitHub Pages serves reaches a bridge on the same machine. The
 
 To pair a browser, open `http://127.0.0.1:<port>/pair` (the bridge prints the address when it starts; the first bridge is on port 19877) in that browser on the machine running the bridge, and press Pair this browser. That opens the hosted dashboard with the secret in the address fragment, which no server receives. The dashboard keeps it in its own storage and removes it from the address. A browser without a secret is shown how to pair instead of being offered a connection.
 
-The secret is only ever the key of a proof. For each port of the range the dashboard opens `/ws/hello` and sends a fresh random nonce, and nothing else. A bridge answers with its own nonce and an HMAC-SHA-256 over its role, both nonces and the port, keyed with the secret. The dashboard checks that proof in constant time and, only if it is right, answers with its own over the same nonces under the other role; a listener that is not the bridge learns one nonce and is not spoken to again, and a proof is bound to the port it was made for, so a listener cannot pass the real bridge's answer off as its own. The bridge checks the dashboard's proof and answers with a single-use ticket that lives a few seconds. The dashboard offers the ticket on the mesh socket as a second subprotocol (`agent-comms-ticket.<ticket>`), since a browser cannot set headers on a WebSocket and a query string would put the ticket in logs, and the server always selects the fixed `agent-comms` subprotocol, so the ticket is never echoed. A page of the hosted origin reaches nothing else of the bridge: every HTTP route and every other path answer `403`.
+The secret is only ever the key of a proof. For each port of the range the dashboard opens `/ws/hello` and sends a fresh random nonce, and nothing else. A bridge answers with its own nonce and an HMAC-SHA-256 over its role, both nonces and the port, keyed with the secret. The dashboard checks that proof in constant time and, only if it is right, answers with its own over the same nonces under the other role; a listener that is not the bridge learns one nonce and is not spoken to again, and a proof is bound to the port it was made for, so a listener cannot pass the real bridge's answer off as its own. The bridge checks the dashboard's proof and answers with a single-use ticket that lives a few seconds. The dashboard offers that ticket in the `X-Agent-Comms-Ticket` header when opening the SSE stream at `/api/events`, and the server returns a session token for subsequent REST requests instead of placing secrets in query strings. A page of the hosted origin reaches nothing else of the bridge: unauthenticated requests to local routes answer `403`.
 
-The secret is 256 random bits from the platform's cryptographic random source, kept as `web-pairing-secret` in the data directory with owner-only permissions (a file that is open to anyone else, or that belongs to someone else, is replaced), and never placed in a URL query string, a header or a log. `agent-comms pairing rotate` replaces it: the running bridge reads the file again when it changes, so every ticket and proof under the old secret is refused at once, without a restart, and every socket the hosted dashboard holds open is closed as soon as the operating system reports the secret file replaced (a periodic check once a second ends it otherwise, where the file system reports nothing); each browser pairs again. The pairing page is served only to a client on this machine, never to a page of the hosted origin and never to a request another site started, and it cannot be framed.
+The secret is 256 random bits from the platform's cryptographic random source, kept as `web-pairing-secret` in the data directory with owner-only permissions (a file that is open to anyone else, or that belongs to someone else, is replaced), and never placed in a URL query string, a header or a log. `agent-comms pairing rotate` replaces it: the running bridge reads the file again when it changes, so every ticket and proof under the old secret is refused at once, without a restart, and every session the hosted dashboard holds open is closed as soon as the operating system reports the secret file replaced (a periodic check once a second ends it otherwise, where the file system reports nothing); each browser pairs again. The pairing page is served only to a client on this machine, never to a page of the hosted origin and never to a request another site started, and it cannot be framed.
 
 The dashboard keeps the secret in the storage of its own origin, which every page of that origin can read, so pairing separates a browser profile that was never paired from one that was, not pages that share the dashboard's storage; separating those needs the dashboard on an origin of its own. The exchange is a change to both sides: a dashboard that has it cannot connect to a bridge from before it, and a bridge that has it refuses a dashboard from before it. Update the bridge, and reload the dashboard, to the latest release of each.
 
@@ -371,11 +384,11 @@ A bridge's web server listens on loopback only unless told otherwise, and a brow
 AGENT_COMMS_WEB_HOST=0.0.0.0 npx agent-comms chat
 ```
 
-The server exposes every mutating action (`POST /api/action` and the `/ws/mesh` socket), so a bind beyond loopback always comes with a per-process secret token, generated at start and printed once to stderr (never stdout, which can be an MCP channel) as ready-to-open URLs of the form `http://<address>:<port>/?token=<token>`. Every client not on this machine must present it, as an `Authorization: Bearer <token>` header or as the cookie that opening the URL sets (the server then redirects to the same path without the token, so it does not stay in the address bar). The cookie is named `agent_comms_web_token_<port>`, because browsers scope cookies to a host and not a port, and two bridges on one machine each have their own token. Requests without the token get 401 and the comparison is constant-time. A client on this machine, meaning loopback or one of this machine's own interface addresses, needs no token, so the `web_url` an agent is given works even for a server bound to one interface address. Every request from every client, loopback included, must carry a `Host` header naming an address the server is bound to, a loopback name or this machine's own name, which blocks DNS rebinding; any `Origin` header, from any client and loopback included, must name the server itself over http, which blocks cross-site requests and cross-site WebSocket hijacking from a page open in the operator's own browser (the server sends no CORS headers). The one exception is the dashboard hosted on GitHub Pages, which reaches a local bridge by probing loopback ports: its origin is admitted from a client on this machine only. The access cookie is `SameSite=Lax`, so opening the printed URL from a link on another site still sets it; Lax cookies are not sent on cross-site POSTs or WebSocket upgrades, and the Origin check covers the rest. The token lives in memory and changes on every start. A request body and a WebSocket message are limited to one mebibyte (the largest legitimate request is a chat message a person typed or pasted): a larger body is answered `413` and the connection closed, and a larger socket message closes that socket with status 1009. A body that is not a JSON object (an array included) is answered `400`, a route whose work fails is answered `500` with fixed text, a request not completely received in the time a body of the largest size takes at a slow but steady rate (thirty-two seconds) is answered `408` and its connection closed, which Node checks at intervals of thirty seconds, so the answer comes within about a minute of the request starting, and an upgraded WebSocket is not subject to it, every response forbids content sniffing, and no request can end the bridge. The `content` of a message sent through the tool's `send` or `dm` action has the same limit, counted in UTF-8 bytes, and a longer one is refused before anything is sent. A relay a bridge serves accepts a WebSocket message of at most 16 MiB, which is above the largest frame a conforming peer sends; a larger one closes that connection with status 1009 and nothing else. No client of the relay is held open without a deadline: a request that is not a WebSocket upgrade is answered `426` and its connection closed, a request whose headers or body stop arriving is cut off after ten seconds (answered `408` where Node can), and a WebSocket that has not gossiped an advert for an admitted device within thirty seconds is closed.
+The server exposes every mutating action (`POST /api/action` and the `/api/events` SSE stream), so a bind beyond loopback always comes with a per-process secret token, generated at start and printed once to stderr (never stdout, which can be an MCP channel) as ready-to-open URLs of the form `http://<address>:<port>/?token=<token>`. Every client not on this machine must present it, as an `Authorization: Bearer <token>` header or as the cookie that opening the URL sets (the server then redirects to the same path without the token, so it does not stay in the address bar). The cookie is named `agent_comms_web_token_<port>`, because browsers scope cookies to a host and not a port, and two bridges on one machine each have their own token. Requests without the token get 401 and the comparison is constant-time. A client on this machine, meaning loopback or one of this machine's own interface addresses, needs no token, so the `web_url` an agent is given works even for a server bound to one interface address. Every request from every client, loopback included, must carry a `Host` header naming an address the server is bound to, a loopback name or this machine's own name, which blocks DNS rebinding; any `Origin` header, from any client and loopback included, must name the server itself over http, which blocks cross-site requests and cross-site WebSocket hijacking from a page open in the operator's own browser (the server sends no CORS headers). The one exception is the dashboard hosted on GitHub Pages, which reaches a local bridge by probing loopback ports: its origin is admitted from a client on this machine only. The access cookie is `SameSite=Lax`, so opening the printed URL from a link on another site still sets it; Lax cookies are not sent on cross-site POSTs or WebSocket upgrades, and the Origin check covers the rest. The token lives in memory and changes on every start. A request body and a `/ws/hello` message are limited to one mebibyte (the largest legitimate request is a chat message a person typed or pasted): a larger body is answered `413` and the connection closed. A body that is not a JSON object (an array included) is answered `400`, a route whose work fails is answered `500` with fixed text, the native `hyper` server enforces `DEFAULT_REQUEST_TIMEOUT_MS` (`30_000` ms) on slow HTTP headers/requests and answers `408 Request Timeout` before closing the connection (upgraded WebSockets and SSE streams are not subject to it), every response forbids content sniffing, and no request can end the bridge. The `content` of a message sent through the tool's `send` or `dm` action has the same 1 MiB limit, counted in UTF-8 bytes, and a longer one is refused before anything is sent. A relay a bridge serves accepts a WebSocket message of at most 16 MiB, which is above the largest frame a conforming peer sends; a larger one closes that connection with status 1009 and nothing else. No client of the relay is held open without a deadline: a request that is not a WebSocket upgrade is answered `426` and its connection closed, a request whose headers or body stop arriving is cut off after ten seconds (answered `408` and closed), and a WebSocket that has not gossiped an advert for an admitted device within thirty seconds is closed.
 
 Plain `http` also means the token, and everything the dashboard shows or sends, crosses the network unencrypted: anyone who can observe traffic on that network segment can read the token and then act as the operator. Bind to an interface address on a network you trust (a home or office LAN, a private Tailscale interface address) rather than to `0.0.0.0` on a shared or public network. A reverse proxy running on the same machine reaches the server from loopback and so counts as a client on this machine: it bypasses the token check, which leaves the proxy's own authentication as the only protection, although the `Host` check still applies.
 
-Plain `http` and `ws` are what the LAN path uses, so a page served over `https` (the hosted mesh.exadev.io instance) cannot dial it; open the bridge's own address instead. A bridge that binds beyond loopback also broadcasts a small `agent-comms-web-beacon` datagram on the first-contact port (19877) carrying its peer id and web port; the receiver takes the host from the datagram's source address, and the token is never advertised.
+Plain `http` and `ws` are what the LAN path uses, so a page served over `https` (the hosted [GitHub Pages dashboard](https://exadev.github.io/agent-comms/)) cannot dial it; open the bridge's own address instead. A bridge that binds beyond loopback also broadcasts a small `agent-comms-web-beacon` datagram on the first-contact port (19877) carrying its peer id and web port; the receiver takes the host from the datagram's source address, and the token is never advertised.
 
 The other bridges on the network hear those beacons. `lan_web_uis` lists every neighbouring web UI heard this way, each as a ready-to-open `http://<address>:<port>` URL beside the full peer id and its names. An entry drops out again once its bridge has missed a few beacon intervals, so a dashboard that has gone away leaves the list rather than lingering.
 
@@ -389,7 +402,7 @@ This is opt-in and off by default: `web-console` isn't a dependency of this pack
 AGENT_COMMS_WEB_CONSOLE_DIST=/path/to/wire-mesh/ts/packages/web-console/dist npx agent-comms chat
 ```
 
-The web server (whichever port `tryStartBridgeWebServer` picked for that bridge) then also answers under `/web-console/*`. When the variable is unset, or doesn't point at a directory containing an `index.html`, the route isn't registered at all — every request under `/web-console` still 404s, same as any other unknown path.
+The web server (whichever port [`start_web_server`](rust/crates/agent-comms/src/web/server.rs) picked for that bridge) then also answers under `/web-console/*`. When the variable is unset, or doesn't point at a directory containing an `index.html`, the route isn't registered at all — every request under `/web-console` still 404s, same as any other unknown path.
 
 ## Direct messages
 
@@ -469,19 +482,21 @@ When an agent's status changes (active / idle / busy / offline), all rooms it be
 
 ## Durable room sends from the library
 
-Library callers can opt a room message into the sender's local room-notice log:
+Rust callers of [`agent_comms_core`](rust/crates/agent-comms-core/src/comms_store.rs) can opt a room message into the sender's local room-notice log via `SendRoomMessageOptions`:
 
-```ts
-import type { SendRoomMessageOptions } from "agent-comms";
+```rust
+use agent_comms_core::comms_store::{CommsStore, SendRoomMessageOptions};
 
-const options: SendRoomMessageOptions = { durable: true };
-await store.sendRoomMessage(roomId, senderId, "Keep this message", options);
+let options = SendRoomMessageOptions {
+    durable: Some(true),
+    ..Default::default()
+};
+store
+    .send_room_message(room_id, sender_id, "Keep this message", Some(&options))
+    .await?;
 ```
 
-`MeshStore` records a signed room-notice in the sender's own log only when `durable` is `true`.
-This only writes the notice locally: nothing currently announces or fetches these room-notice
-entries. Automatic offline catch-up still needs a catch-up policy and bridge wiring.
-`FileStore` ignores the option because it already persists every message.
+`MeshNode` records a signed room-notice in the sender's own log only when `durable` is `Some(true)`. This writes the notice locally without automatic peer catch-up yet; `FileStore` ignores the option because it already persists every message.
 
 ## Delivery status and read receipts
 
@@ -628,3 +643,13 @@ Copy the account this way or by joining, never by copying `~/.agent-comms` betwe
 Every grant your account issues, and every revocation of one, is recorded in a replicated ledger rather than on the machine that minted it: each machine appends to a data-domain log of its own (wire-mesh's replicated issuer grant ledger pattern, `spec/PATTERNS.md`), and the logs replicate to every machine holding the account, so `dm_revoke` on any of them finds and revokes a grant another one issued. Entries are sealed under a key derived from the account key, so a device that stores or relays them without holding the account sees only ciphertext, and writing to the ledger still needs the account's private key. The ledger replicates over direct peer connections (the local mesh, or machines that reach each other directly) and between machines that meet only through the relay hub, over a relay pairing sealed end to end between the two devices so the hub carries ciphertext; either way a log is offered only to a device whose membership proof names this account, and a hub-reachable device of any other account is never offered it. A revocation itself is also announced to every connected peer the moment it is made. Grants a build before the ledger recorded in `user-identity.json` are moved into it the first time a bridge starts, with nothing to do by hand. A ledger entry that cannot be read does not stop the rest of it being read, so listing and revoking a device's grants still work. Each unreadable entry is reported once, naming its log and position, and is listed by `whoami`. It may hold a grant or a revocation: a grant recorded only in it is not revoked, and a revocation recorded only in it is not applied on this machine, until the entry is repaired or replaced from another machine's replica of the account. A removal or a `dm_revoke` that skipped one says so and is reported as incomplete, never as a clean success, and a bridge that starts with one reports that revocations may be missing.
 
 A machine that stays behind a writer log notices it. Each replication round it compares this side's head of every log with the highest head a live peer of the account announced for it, and a log that stays behind for three rounds in a row with no new entry arriving is reported on the error output and listed by `whoami` and `update`, one line per log: `Account ledger log <log id> is behind: this machine holds up to entry <n>, a peer announces <m>, and <r> rounds have passed without the missing entries arriving; a grant or a revocation in them is not applied here`. At most eight such lines are printed, then `Account ledger: <k> more logs are behind`. That wording is part of the interface and changes only with a release that says so. The same gap is reported again only when it has grown and ten rounds have passed since the last report, and every peer that announced a higher head is asked again for the missing entries on each round the stall lasts. A round counts towards a stall unless this machine reached no peer of the account in it: an offer that fails or goes unanswered at one device never stops the count while another device is reached. At most 256 logs are tracked, preferring logs this machine already holds, and a head more than a million entries ahead of this machine's is ignored and reported once. What this cannot detect: a single path that withholds everything, including the head of the log, since the head is learned from the same frames; a log beyond the 256 tracked that this machine holds nothing of; a head more than a million entries ahead; a log that is behind but still advancing, since each new entry restarts the count; and any round in which this machine reaches no peer of the account at all. Bounding what a withheld log can cost takes a shorter lifetime for the grants themselves.
+
+## Agent Session integration & schemas
+
+`agent-comms` integrates directly with [`ExaDev/agent-session`](https://github.com/ExaDev/agent-session) so mesh traffic (`InterAgentMessageEntry` room/DM events, delivery receipts, and handoff pointers) can be recorded and redacted under canonical session archives:
+
+- **Extension manifest:** [`schemas/x-agent-comms.agent-session-ext.json`](https://raw.githubusercontent.com/ExaDev/agent-comms/main/schemas/x-agent-comms.agent-session-ext.json) ([local](schemas/x-agent-comms.agent-session-ext.json))
+- **Redaction rules bundle:** [`schemas/x-agent-comms-redaction-rules.json`](https://raw.githubusercontent.com/ExaDev/agent-comms/main/schemas/x-agent-comms-redaction-rules.json) ([local](schemas/x-agent-comms-redaction-rules.json))
+
+Both schema files are also exported from the npm package under `./schemas/*.json`.
+
