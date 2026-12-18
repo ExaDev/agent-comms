@@ -9,7 +9,11 @@ repository.workspace = true
 publish = false
 
 [dev-dependencies]
+agent-comms-core.workspace = true
+agent-comms-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+trilean-json-shape.workspace = true
 
 [[test]]
 name = "conformance"

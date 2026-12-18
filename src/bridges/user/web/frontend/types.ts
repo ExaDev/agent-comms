@@ -9,9 +9,9 @@ import type {
   RoomMessage as CoreRoomMessage,
 } from "../../../../core/types.js";
 import type {
-  MeshGraph as ContractMeshGraph,
-  MeshTraceResult as ContractMeshTraceResult,
-} from "../contract.js";
+  MeshGraph as CoreMeshGraph,
+  MeshTraceResult as CoreMeshTraceResult,
+} from "../../../../core/transport.js";
 
 // ---------------------------------------------------------------------------
 // Agent & Room
@@ -147,9 +147,9 @@ export type DisplayMessage =
 // Mesh connection graph & path trace (agent-comms#199/#201)
 // ---------------------------------------------------------------------------
 
-/** Type-only aliases onto contract.ts's own Zod-inferred types -- the same exactOptionalPropertyTypes drift RoomMessage above hit. contract.ts's own MeshGraphSchema/MeshTraceResultSchema already mirror core/transport.ts's hand-written MeshGraph/MeshTraceResult (core's own interfaces aren't Zod-backed, and don't need to be for their many non-browser callers), so aliasing onto contract.ts here rather than core/transport.ts keeps a single Zod-backed source of truth for the browser boundary specifically. */
-export type MeshGraph = ContractMeshGraph;
-export type MeshTraceResult = ContractMeshTraceResult;
+/** Type-only aliases onto core/transport.ts's own interfaces, matching the plain JSON the bridge serves. */
+export type MeshGraph = CoreMeshGraph;
+export type MeshTraceResult = CoreMeshTraceResult;
 
 // ---------------------------------------------------------------------------
 // Project tree (sidebar directory tree)

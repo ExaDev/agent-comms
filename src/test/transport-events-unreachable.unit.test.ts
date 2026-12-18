@@ -3,8 +3,10 @@
  */
 
 import { expect, it, vi } from "vitest";
-import { createTransportEvents } from "../core/transport-events.js";
-import type { TransportEventTargets } from "../core/transport-events.js";
+import {
+  createTransportEvents,
+  type TransportEventTargets,
+} from "../../generated/core.js";
 
 it("hands the unreachable peer to the peer lifecycle and to nothing else", () => {
   const handlePeerUnreachable = vi.fn();

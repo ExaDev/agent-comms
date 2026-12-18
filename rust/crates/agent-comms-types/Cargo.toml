@@ -1,0 +1,17 @@
+[package]
+name = "agent-comms-types"
+description = "Protocol entities, action unions, wire messages, errors, and Standard Schema definitions for agent-comms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+trilean-json-shape.workspace = true
+
+[lints]
+workspace = true

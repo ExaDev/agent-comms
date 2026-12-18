@@ -25,6 +25,7 @@ vi.mock("../web-assets.js", () => {
       swJs: "",
       manifestJson: "{}",
       icons: new Map([["icon-96x96.svg", Buffer.from("<svg/>")]]),
+      assets: new Map(),
     }),
   };
 });
@@ -48,18 +49,7 @@ async function startServer(): Promise<string> {
     bridgePortBase: testBridgePortBase(),
   });
   if (handle === undefined) throw new Error("expected the web server to start");
-  cleanups.push(async () => {
-    await new Promise<void>((resolve) => {
-      handle.wss.close(() => {
-        resolve();
-      });
-    });
-    await new Promise<void>((resolve) => {
-      handle.server.close(() => {
-        resolve();
-      });
-    });
-  });
+  cleanups.push(async () => handle.close());
   if (!handle.server.listening) {
     await new Promise<void>((resolve) => {
       handle.server.once("listening", () => {

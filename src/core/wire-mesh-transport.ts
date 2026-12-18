@@ -45,7 +45,7 @@ import { RelayRole } from "./relay-role.js";
 import { ALL_INTERFACES_HOST } from "./relay-server.js";
 import {
   DEFAULT_PENDING_CONNECTION_TIMEOUT_MS,
-  holdConnectRequest,
+  stepQuarantinedRequest,
   type PendingConnection,
 } from "./pending-connection.js";
 import {
@@ -101,11 +101,7 @@ import {
   type ConnectToRemoteOptions,
   type WireMeshTransportOptions,
 } from "./wire-mesh-transport-options.js";
-import {
-  createRoomRouter,
-  extractMessage,
-  type RoomRouter,
-} from "./room-router.js";
+import { createRoomRouter, type RoomRouter } from "./room-router.js";
 
 /** What a dial to a peer holds: nothing while it is in flight, then the session it produced. */
 type DialState = AcceptedMeshSession | undefined;
@@ -443,53 +439,29 @@ export class WireMeshTransport implements MeshTransport {
     void consumeEach(
       session.incomingManageRequests,
       async (request) => {
-        if (this.shutDown) return "stop";
-        if (approved) {
-          await this.roomRouter.handleLocalRequest(request, handle);
-          return "continue";
-        }
-        const message = extractMessage(request.command);
-        if (message === undefined) {
-          await request.respond({ result: "ok" }).catch(() => undefined);
-          return "continue";
-        }
-        if (message.method === "introduce") {
-          this.trackSession(handle.id, session);
-          // Trusted from here on, so its coordinator claims count from here on, and only from here on.
-          if (machineLocal) this.electionSessions.enrol(session, handle);
-          this.events.onIntroduction(handle, {
-            peerId: handle.id,
-            dataPort: message.dataPort,
-          });
-          await request.respond({ result: "ok" }).catch(() => undefined);
-          approved = true;
-          return "continue";
-        }
-        if (message.method === "connect_request") {
-          // Held open deliberately (see this file's own header comment).
-          const decision = await holdConnectRequest(
-            {
-              pendingConnections: this.pendingConnections,
-              timeoutMs: this.pendingConnectionTimeoutMs,
-              events: this.events,
+        const res = await stepQuarantinedRequest(
+          {
+            shutDown: this.shutDown,
+            approved,
+            pendingConnections: this.pendingConnections,
+            timeoutMs: this.pendingConnectionTimeoutMs,
+            events: this.events,
+            machineLocal,
+            routeLocalRequest: async (req, h) =>
+              this.roomRouter.handleLocalRequest(req, h),
+            trackSession: (id, s) => {
+              this.trackSession(id, s);
             },
-            { request, message, handle, session },
-          );
-          if (decision === "reject") {
-            // Rejection can arrive via rejectConnection (session still open) or via shutdown/disconnect (session already closing) -- catch rather than assume which.
-            await session.close().catch(() => undefined);
-            return "stop";
-          }
-          // acceptConnection has already called trackSession synchronously, before firing onIntroduction -- nothing left to do here beyond trusting subsequent requests on this same session.
-          approved = true;
-          return "continue";
-        }
-        // Any other message before introduce/connect_request is a protocol violation from an unapproved peer -- refuse and terminate rather than route it.
-        await request
-          .respond({ result: "error", code: "not_approved" })
-          .catch(() => undefined);
-        await session.close().catch(() => undefined);
-        return "stop";
+            enrolElection: (s, h) => {
+              this.electionSessions.enrol(s, h);
+            },
+          },
+          request,
+          handle,
+          session,
+        );
+        approved = res.approved;
+        return res.step;
       },
       () => this.events.onError,
     );

@@ -6,6 +6,7 @@
 //! The loader executes no case: it proves that the Rust side reads the same files, selected the same way, as the
 //! TypeScript runner does, and counts every case it does not execute as skipped.
 
+mod execute;
 mod selection;
 mod validate;
 
@@ -188,6 +189,7 @@ fn check_text_pairs(failures: &mut Vec<String>) {
 struct LoadedFile {
     name: String,
     case_count: usize,
+    executed: usize,
     skip_ids: Vec<String>,
     rust_skip_ids: Vec<String>,
 }
@@ -228,6 +230,7 @@ fn check_corpus(root: &Path) -> (Vec<LoadedFile>, Vec<String>) {
                 files.push(LoadedFile {
                     name,
                     case_count: facts.ids.len(),
+                    executed: 0,
                     skip_ids: facts.skip_ids,
                     rust_skip_ids: facts.rust_skip_ids,
                 });
@@ -298,8 +301,9 @@ fn count_problems(
 /// The cases this runner executed, skipped because they are marked `rust`, and skipped for want of an executor.
 fn counts(files: &[LoadedFile]) -> (usize, usize, usize) {
     let total: usize = files.iter().map(|file| file.case_count).sum();
+    let executed: usize = files.iter().map(|file| file.executed).sum();
     let skipped_marked: usize = files.iter().map(|file| file.rust_skip_ids.len()).sum();
-    (0, skipped_marked, total - skipped_marked)
+    (executed, skipped_marked, total - executed - skipped_marked)
 }
 
 fn main() -> ExitCode {
@@ -326,8 +330,9 @@ fn main() -> ExitCode {
     check_corpus_pairs(&mut failures);
     check_text_pairs(&mut failures);
     validate::self_check(&mut failures);
-    let (files, problems) = check_corpus(&corpus_root());
+    let (mut files, problems) = check_corpus(&corpus_root());
     failures.extend(problems);
+    execute::run_files(&corpus_root(), &mut files, &mut failures);
     let (executed, skipped_marked, skipped_without_executor) = counts(&files);
     for file in &files {
         println!(

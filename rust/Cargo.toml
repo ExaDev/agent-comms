@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/agent-comms-protocol", "tests/agent-comms-conformance"]
+members = [
+    "bindings/agent-comms-wasm",
+    "crates/agent-comms",
+    "crates/agent-comms-cc-peer",
+    "crates/agent-comms-types",
+    "crates/agent-comms-core",
+    "crates/agent-comms-mcp",
+    "crates/agent-comms-protocol",
+    "tests/agent-comms-conformance",
+    "xtask",
+]
 
 [workspace.package]
 version = "0.0.0"
@@ -10,10 +20,47 @@ license = "MIT"
 repository = "https://github.com/ExaDev/agent-comms"
 
 [workspace.dependencies]
-# Default features are off in every dependency, so a crate takes only the features it names. float_roundtrip makes a decimal literal parse to the double JSON.parse gives it: without it serde_json can be one unit in the last place away, so the Rust side would disagree with the TypeScript side at numeric boundaries, and tests/conformance/main.rs fails when the feature is off.
-serde = { version = "1", default-features = false, features = ["std"] }
-serde_derive = { version = "1", default-features = false }
-serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+agent-comms-types = { path = "crates/agent-comms-types" }
+agent-comms-cc-peer = { path = "crates/agent-comms-cc-peer" }
+agent-comms-core = { path = "crates/agent-comms-core" }
+agent-comms-mcp = { path = "crates/agent-comms-mcp" }
+agent-comms-protocol = { path = "crates/agent-comms-protocol" }
+agent-session = { git = "https://github.com/ExaDev/agent-session", rev = "879f35105a2bd2e289110d68004415c8b83aaeea", default-features = false }
+async-trait = { version = "0.1", default-features = false }
+bytes = { version = "1", default-features = false, features = ["std"] }
+futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
+http = { version = "1", default-features = false, features = ["std"] }
+http-body = { version = "1", default-features = false }
+http-body-util = { version = "0.1", default-features = false }
+hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
+js-sys = { version = "0.3.107", default-features = false }
+minicbor = { version = "2", default-features = false, features = ["alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["std", "ecdsa", "ecdh"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "termios"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+scrypt = { version = "0.12", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+# Default features are off in every dependency, so a crate takes only the features it names. float_roundtrip makes a decimal literal parse to the double JSON.parse gives it: without it serde_json can be one unit in the last place away, so the Rust side would disagree with the TypeScript side at numeric boundaries, and tests/conformance/main.rs fails when the feature is off. raw_value lets trilean_json_shape::Value serialize every finite float as ECMAScript writes it.
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip", "raw_value"] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+socket2 = { version = "0.6", default-features = false }
+subtle = { version = "2.6", default-features = false }
+tokio = { version = "1", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+trilean-json-shape = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
+wasm-bindgen = { version = "0.2.130", default-features = false, features = ["std", "msrv"] }
+wasm-npm = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
+webpki-roots = { version = "1", default-features = false }
+wire-mesh-core = { git = "https://github.com/ExaDev/wire-mesh", rev = "eb5356697c18c8286a17b2a4d20a6f7d5463fc89", default-features = false }
+wire-mesh-wire = { git = "https://github.com/ExaDev/wire-mesh", rev = "eb5356697c18c8286a17b2a4d20a6f7d5463fc89", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 # Binding crates that need wasm-bindgen's generated FFI relax this in their own manifest, not here.
@@ -23,3 +70,15 @@ unsafe_code = "deny"
 # Every default clippy lint is an error, in the editor and in CI alike, not only where a command passes -D warnings.
 all = { level = "deny", priority = -1 }
 dbg_macro = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.scrypt]
+opt-level = 3
+
+[profile.release.package.salsa20]
+opt-level = 3

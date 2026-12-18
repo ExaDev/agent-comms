@@ -1,29 +1,42 @@
 /**
  * SharedWorker — browser mesh node.
  *
- * Runs a lightweight mesh state store connected to the server's oRPC mesh endpoint. Maintains a local copy of all mesh state (agents, rooms, messages, DMs) by applying state_sync and state_patch events from the unified subscribeEvents stream. Exposes a postMessage API for the main thread to query state, execute actions, and subscribe to real-time updates -- that tab-facing postMessage protocol is unchanged by the oRPC migration; only how the worker itself talks upstream changed.
+ * Runs a lightweight mesh state store fed by the bridge's `GET /api/events` server-sent event stream and talks to the bridge's REST routes (`POST /api/action`, `/api/rooms/:id/messages`, `/api/mesh/graph`, `/api/display-names`, `/api/mesh/trace`) over plain JSON. Exposes the worker's tab-facing oRPC protocol over MessagePort to connected tabs (which stays until the Rust dashboard wave).
  *
- * Built as a separate IIFE bundle (mesh-worker.js) so the SharedWorker runs in its own global scope independent of the main app bundle.
+ * Built as a separate module bundle (mesh-worker.js) so the SharedWorker runs in its own global scope independent of the main app bundle.
  */
 
-import { meshSocketProtocols } from "../pairing-protocol.js";
-import { acquireTicket } from "../pairing-handshake.js";
-import { createORPCClient } from "@orpc/client";
-import { RPCLink } from "@orpc/client/websocket";
-import { RetryLinkPlugin } from "@orpc/client/plugins";
 import { implement } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/message-port";
-import type { ContractRouterClient } from "@orpc/contract";
-import type { MeshContract } from "../contract.js";
+import { acquireTicket } from "../pairing-handshake.js";
 import { MeshEventPublisher } from "../event-publisher.js";
+import {
+  EVENTS_PATH,
+  SESSION_HEADER,
+  TICKET_HEADER,
+  openEventStream,
+} from "../event-stream.js";
+import type {
+  ActionResult,
+  DisplayNamePartsWire,
+  MeshEvent,
+  SerialisedState,
+} from "../contract.js";
 import { tabContract } from "./tab-contract.js";
-import { pumpEvents } from "./event-pump.js";
-import { dispatchAction } from "./dispatch-action.js";
+import { pumpEvents, type StreamedEvent } from "./event-pump.js";
+import type {
+  MeshGraph,
+  MeshGraphEdge,
+  MeshTraceLocal,
+  MeshTraceResult,
+} from "../../../../core/transport.js";
 import type {
   AgentIdentity as CoreAgentIdentity,
+  DmMessage as CoreDmMessage,
+  MeshStatePatch,
   Room as CoreRoom,
   RoomMessage as CoreRoomMessage,
-  DmMessage as CoreDmMessage,
+  StreamingBehavior,
 } from "../../../../core/types.js";
 
 // ---------------------------------------------------------------------------
@@ -47,7 +60,7 @@ interface MessagePortLike {
 declare const self: SharedWorkerGlobalScope;
 
 // ---------------------------------------------------------------------------
-// Wire protocol types -- aliases onto core/types.ts's real, single-source-of-truth entity types (type-only imports, so nothing from core's Zod schemas is actually bundled into the worker; these names existed as hand-written, narrower local interfaces before the oRPC migration, but this file's own tab-facing subscribeEvents (below) needs the real shape -- including version/memberJoins/etc -- back to construct a contract-conformant state_sync, and duplicating a third, narrower copy just to avoid that is exactly the kind of drift PR1 of this migration already found and fixed once (frontend/types.ts's own DeliveryEvent union, mesh-worker.ts's own former MeshStatePatch carrying a dead "message_read" variant).
+// Wire protocol types — aliases onto core/types.ts and contract.ts
 // ---------------------------------------------------------------------------
 
 export type AgentIdentity = CoreAgentIdentity;
@@ -55,30 +68,8 @@ export type Room = CoreRoom;
 type RoomMessage = CoreRoomMessage;
 type DmMessage = CoreDmMessage;
 
-interface DeliveryEvent {
-  type: string;
-  [key: string]: unknown;
-}
-
-type MeshStatePatch =
-  | { type: "agent_upsert"; agent: AgentIdentity }
-  | { type: "agent_offline"; agentId: string }
-  | { type: "room_upsert"; room: Room }
-  | { type: "room_delete"; roomId: string }
-  | { type: "message_add"; roomId: string; message: RoomMessage }
-  | { type: "dm_add"; key: string; message: DmMessage }
-  | { type: "delivery"; agentId: string; event: DeliveryEvent }
-  | { type: "message_read"; messageId: string; readBy: string; room?: string };
-
-interface SerialisedState {
-  agents: Record<string, AgentIdentity>;
-  rooms: Record<string, Room>;
-  messages: Record<string, RoomMessage[]>;
-  dms: Record<string, DmMessage[]>;
-}
-
 // ---------------------------------------------------------------------------
-// Main-thread ↔ Worker message types
+// Main-thread <-> Worker legacy postMessage types
 // ---------------------------------------------------------------------------
 
 type WorkerInbound =
@@ -97,7 +88,7 @@ type WorkerOutbound =
   | {
       type: "actionResult";
       id: string;
-      result: { content: string; isError: boolean };
+      result: ActionResult;
     }
   | { type: "actionError"; id: string; message: string }
   | { type: "connected" }
@@ -112,7 +103,11 @@ export const rooms = new Map<string, Room>();
 export const messages = new Map<string, RoomMessage[]>();
 export const dms = new Map<string, DmMessage[]>();
 
-export function applyStateSync(state: SerialisedState): void {
+export function applyStateSync(state: Readonly<SerialisedState>): void {
+  agents.clear();
+  rooms.clear();
+  messages.clear();
+  dms.clear();
   for (const [id, agent] of Object.entries(state.agents)) {
     agents.set(id, agent);
   }
@@ -128,9 +123,9 @@ export function applyStateSync(state: SerialisedState): void {
 }
 
 /**
- * Applies one server-sent patch to local state. Never merges with the existing local copy -- the worker holds a single WebSocket connection to exactly one server, and the server has already computed the fully-merged, authoritative record (delivery-engine.ts's own version-gated CRDT merge) before ever broadcasting it, so whatever a patch carries IS the correct state, full stop. Merging on top of a possibly-stale local copy (the previous behaviour) can only make things worse -- e.g. resurrecting a room or member the server already removed, since the worker has no version field to know its own copy might already be the older one.
+ * Applies one server-sent patch to local state. Never merges with the existing local copy -- the worker holds a single stream to one server, and the server has already computed the fully-merged, authoritative record (delivery-engine.ts's version-gated CRDT merge) before broadcasting it.
  */
-export function applyPatch(patch: MeshStatePatch): void {
+export function applyPatch(patch: Readonly<MeshStatePatch>): void {
   switch (patch.type) {
     case "agent_upsert":
       agents.set(patch.agent.id, patch.agent);
@@ -162,27 +157,8 @@ export function applyPatch(patch: MeshStatePatch): void {
       break;
     }
     case "delivery":
-      // Delivery events are forwarded to the main thread as patches.
+      // Delivery events are forwarded to the main thread via the tab stream.
       break;
-    case "message_read": {
-      if (patch.room !== undefined) {
-        const msgs = messages.get(patch.room);
-        if (msgs) {
-          const msg = msgs.find((m) => m.id === patch.messageId);
-          if (msg && !msg.readBy.includes(patch.readBy)) {
-            msg.readBy.push(patch.readBy);
-          }
-        }
-      } else {
-        for (const [, dmMsgs] of dms) {
-          const msg = dmMsgs.find((m) => m.id === patch.messageId);
-          if (msg && !msg.readBy.includes(patch.readBy)) {
-            msg.readBy.push(patch.readBy);
-          }
-        }
-      }
-      break;
-    }
   }
 }
 
@@ -194,108 +170,141 @@ export function getStateSnapshot(): StateSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// oRPC client connection to /ws/mesh -- the worker's upstream half.
-//
-// Reconnection is RPCLink's own `reconnect` option; resuming a subscribeEvents stream across a reconnect specifically needs RetryLinkPlugin as well -- WebSocketLinkTransport's reconnect only re-establishes the raw socket, it does not itself resume an in-flight event-iterator by lastEventId (confirmed against the installed beta's own source, not assumed from either option's name).
+// Bridge upstream — plain JSON over HTTP + server-sent events
 // ---------------------------------------------------------------------------
 
-type MeshOrpcClient = ContractRouterClient<MeshContract>;
+interface ReadyGate {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
 
-let orpcClient: MeshOrpcClient | undefined;
+function createReadyGate(): ReadyGate {
+  let resolveGate: () => void = () => undefined;
+  let rejectGate: (error: Error) => void = () => undefined;
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveGate = resolve;
+    rejectGate = reject;
+  });
+  // A rejected gate before connect() finishes must never become an unhandled rejection if no request is waiting on it.
+  promise.catch(() => undefined);
+  return { promise, resolve: resolveGate, reject: rejectGate };
+}
+
+let upstreamBaseUrl: string | undefined;
+let upstreamPairingSecret: string | undefined;
+let upstreamSession: string | undefined;
+let upstreamConnected = false;
+let readyGate: ReadyGate | undefined;
 let eventPump: AbortController | undefined;
-/** The current upstream WebSocket, tracked so disconnect() can close it deliberately -- reassigned every time RPCLink's own connect callback runs (the initial dial and every reconnect attempt), so it always names the actual live connection, never a stale one from an earlier attempt. */
-let currentSocket: WebSocket | undefined;
 
-/** Republishes every event this worker receives from the real server to any tab subscribed via the worker's own oRPC downstream (tab-contract.ts's subscribeEvents). Resumable the same way the server's own publisher is -- a tab's oRPC client can reconnect to this worker (a new MessagePort, or the same one after a drop) and resume from its own lastEventId. */
+/** Republishes every event this worker receives from the bridge to any tab subscribed via tab-contract.ts's subscribeEvents. */
 export const localPublisher = new MeshEventPublisher();
 
-/** Base delay for the reconnect backoff, doubled per attempt and capped at RECONNECT_MAX_DELAY_MS. */
-const RECONNECT_BASE_DELAY_MS = 1000;
-/** Upper bound on the reconnect backoff delay. */
-const RECONNECT_MAX_DELAY_MS = 30_000;
+function rejectReadyGate(message: string): void {
+  const gate = readyGate;
+  readyGate = undefined;
+  gate?.reject(new Error(message));
+}
 
 export function connect(url: string, pairingSecret?: string): void {
-  const link = new RPCLink({
-    connect: async () => {
-      // A dashboard served by a bridge offers no protocols. The hosted one first has the listener prove it holds the secret it was paired with, which also yields the single-use ticket that admits the socket, so the secret itself is never sent and a listener that is not the bridge is never dialled.
-      let socket: WebSocket;
-      if (pairingSecret === undefined) {
-        socket = new WebSocket(url);
-      } else {
-        const ticket = await acquireTicket(
-          Number(new URL(url).port),
-          pairingSecret,
-        );
-        if (ticket === undefined) {
-          throw new Error("the listener did not prove it is the bridge");
-        }
-        socket = new WebSocket(url, meshSocketProtocols(ticket));
-      }
-      currentSocket = socket;
-      socket.addEventListener("open", () => {
-        broadcastToPorts({ type: "connected" });
-      });
-      socket.addEventListener("close", () => {
-        broadcastToPorts({ type: "disconnected" });
-      });
-      return new Promise<WebSocket>((resolve, reject) => {
-        socket.addEventListener(
-          "open",
-          () => {
-            resolve(socket);
-          },
-          { once: true },
-        );
-        socket.addEventListener("error", reject, { once: true });
-      });
-    },
-    reconnect: {
-      enabled: true,
-      // attempt === 1 is the very first connection, never a retry -- oRPC's own documented default for this option (`info => info.attempt === 1 ? 0 : 2_000`) special-cases it to 0 for exactly this reason. Missing that case here meant every single connection, including the first, waited out a real ~2s delay before ever attempting to connect -- confirmed directly: e2e specs that create a room or send a message went from ~300ms to ~2.6s each once this landed, and dropped straight back down once fixed.
-      delay: (info) =>
-        info.attempt === 1
-          ? 0
-          : Math.min(
-              RECONNECT_BASE_DELAY_MS * 2 ** info.attempt,
-              RECONNECT_MAX_DELAY_MS,
-            ),
-    },
-    plugins: [new RetryLinkPlugin()],
-  });
-
-  const client: MeshOrpcClient = createORPCClient(link);
-  orpcClient = client;
+  const baseUrl = url.replace(/\/+$/u, "");
   eventPump?.abort();
+  rejectReadyGate("Reconnecting");
+  upstreamSession = undefined;
+  upstreamConnected = false;
+  upstreamBaseUrl = baseUrl;
+  upstreamPairingSecret = pairingSecret;
+  readyGate = pairingSecret !== undefined ? createReadyGate() : undefined;
+
   const pump = new AbortController();
   eventPump = pump;
-  void pumpUpstreamEvents(client, pump.signal);
+  void pumpUpstreamEvents(baseUrl, pairingSecret, pump.signal);
 }
 
 /**
- * Deliberately tears down the current upstream connection: ends the event pump first (aborting its signal the same way a fresh connect() does, so the pump stops at once, even mid-wait, instead of treating the socket closing next as something to reconnect and resume from), clears orpcClient so upstream()/requireOrpcClient() correctly report "not connected" for anything called afterward, then closes the actual socket. Nothing else closed this worker's own upstream connection on purpose, so a caller tearing down the server this worker was talking to (integration tests in particular) needs this to close its half of the connection first: otherwise the server's own WebSocketServer.close() waits indefinitely for a client it still tracks, since ws's WebSocketServer.close() callback only fires once every tracked client connection has closed.
+ * Deliberately tears down the current upstream stream and resets all upstream connection state so subsequent requests fail with "Not connected to mesh yet".
  */
 export function disconnect(): void {
   eventPump?.abort();
   eventPump = undefined;
-  orpcClient = undefined;
-  currentSocket?.close();
-  currentSocket = undefined;
+  upstreamBaseUrl = undefined;
+  upstreamPairingSecret = undefined;
+  upstreamSession = undefined;
+  if (upstreamConnected) {
+    upstreamConnected = false;
+    broadcastToPorts({ type: "disconnected" });
+  }
+  rejectReadyGate("Not connected to mesh yet");
 }
 
-/**
- * Consumes the unified event stream until `signal` aborts: a fresh connect() call (a new "init" message) aborts the previous pump instead of running two concurrently against the same worker state.
- *
- * RetryLinkPlugin does not transparently resume an already-active subscribeEvents() call across a transport-level drop: the in-flight for-await throws (an AbortError from the closed socket) instead of pausing and resuming underneath the same iterator. Resuming from lastEventId after such a drop, with a wait between attempts, is event-pump.ts's job, which the page's own client shares.
- */
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
 async function pumpUpstreamEvents(
-  client: Readonly<MeshOrpcClient>,
+  baseUrl: string,
+  pairingSecret: string | undefined,
   signal: AbortSignal,
 ): Promise<void> {
   await pumpEvents(
-    async (lastEventId) =>
-      client.subscribeEvents(lastEventId === undefined ? {} : { lastEventId }),
+    async (lastEventId) => {
+      let headers: Record<string, string> | undefined;
+      if (pairingSecret !== undefined) {
+        const port = Number(new URL(baseUrl).port);
+        const ticket = await acquireTicket(port, pairingSecret);
+        if (ticket === undefined) {
+          throw new Error("the listener did not prove it is the bridge");
+        }
+        headers = { [TICKET_HEADER]: ticket };
+      }
+      const opened = await openEventStream({
+        url: `${baseUrl}${EVENTS_PATH}`,
+        lastEventId,
+        headers,
+        signal,
+      });
+      if (isAborted(signal)) {
+        await opened.events[Symbol.asyncIterator]().return?.(undefined);
+        throw new Error("aborted");
+      }
+      upstreamSession = opened.session;
+      upstreamConnected = true;
+      const gate = readyGate;
+      readyGate = undefined;
+      gate?.resolve();
+      broadcastToPorts({ type: "connected" });
+
+      async function* streamWithLifecycle(): AsyncGenerator<
+        StreamedEvent<MeshEvent>,
+        void,
+        void
+      > {
+        try {
+          yield* opened.events;
+          // The bridge's SSE stream is infinite; EOF means the server ended/restarted/revoked it.
+          if (!isAborted(signal)) {
+            throw new Error("event stream closed");
+          }
+        } finally {
+          upstreamSession = undefined;
+          if (upstreamConnected) {
+            upstreamConnected = false;
+            broadcastToPorts({ type: "disconnected" });
+          }
+          if (
+            !isAborted(signal) &&
+            pairingSecret !== undefined &&
+            readyGate === undefined
+          ) {
+            readyGate = createReadyGate();
+          }
+        }
+      }
+
+      return streamWithLifecycle();
+    },
     (event) => {
-      // Republish to the worker's own downstream (tab-contract.ts's subscribeEvents) with a fresh, worker-assigned id (a separate resumability domain from the server's own, since a tab resumes against this worker, not against the server directly).
       localPublisher.publish(event);
       switch (event.kind) {
         case "state_sync":
@@ -307,7 +316,6 @@ async function pumpUpstreamEvents(
           broadcastToPorts({ type: "patch", patch: event.patch });
           break;
         case "delivery":
-          // Not part of the legacy postMessage protocol's own WorkerOutbound union: delivery events reach tabs exclusively through the oRPC tab-contract.ts subscribeEvents stream, via localPublisher.publish(event) above (applied uniformly to every event kind, not just this one).
           break;
       }
     },
@@ -319,12 +327,262 @@ async function pumpUpstreamEvents(
 }
 
 // ---------------------------------------------------------------------------
+// JSON parsers for upstream REST answers (no type assertions)
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === "string")
+  );
+}
+
+function asStreamingBehavior(value: unknown): StreamingBehavior | undefined {
+  return value === "steer" || value === "followUp" || value === "info"
+    ? value
+    : undefined;
+}
+
+function parseJsonBody(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  return parsed;
+}
+
+async function readHttpError(response: Readonly<Response>): Promise<string> {
+  const fallback = `HTTP ${String(response.status)}`;
+  const body = await response.text().catch(() => "");
+  if (body === "") return fallback;
+  try {
+    const parsed = parseJsonBody(body);
+    if (isRecord(parsed) && typeof parsed.error === "string") {
+      return parsed.error;
+    }
+  } catch {
+    // Plain text error body (e.g. Forbidden origin)
+  }
+  return body;
+}
+
+function parseActionResult(value: unknown): ActionResult {
+  if (
+    isRecord(value) &&
+    typeof value.content === "string" &&
+    typeof value.isError === "boolean"
+  ) {
+    return { content: value.content, isError: value.isError };
+  }
+  throw new Error("Unexpected response shape from /api/action");
+}
+
+function parseRoomMessages(value: unknown): RoomMessage[] {
+  if (!Array.isArray(value)) {
+    throw new Error("Unexpected response shape from room messages");
+  }
+  return value.map((item) => {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      typeof item.from !== "string" ||
+      typeof item.room !== "string" ||
+      typeof item.content !== "string" ||
+      typeof item.timestamp !== "string" ||
+      !isStringArray(item.readBy)
+    ) {
+      throw new Error("Invalid room message in server response");
+    }
+    const streamingBehavior = asStreamingBehavior(item.streamingBehavior);
+    return {
+      id: item.id,
+      from: item.from,
+      room: item.room,
+      content: item.content,
+      timestamp: item.timestamp,
+      readBy: item.readBy,
+      ...(typeof item.replyTo === "string" ? { replyTo: item.replyTo } : {}),
+      ...(streamingBehavior !== undefined ? { streamingBehavior } : {}),
+    };
+  });
+}
+
+function parseMeshGraphEdge(value: unknown): MeshGraphEdge {
+  if (
+    !isRecord(value) ||
+    (value.kind !== "direct" && value.kind !== "relay") ||
+    typeof value.from !== "string" ||
+    typeof value.to !== "string"
+  ) {
+    throw new Error("Invalid edge in mesh graph response");
+  }
+  return {
+    kind: value.kind,
+    from: value.from,
+    to: value.to,
+    ...(typeof value.via === "string" ? { via: value.via } : {}),
+  };
+}
+
+function parseMeshGraph(value: unknown): MeshGraph {
+  if (
+    !isRecord(value) ||
+    !isStringArray(value.nodes) ||
+    !Array.isArray(value.edges)
+  ) {
+    throw new Error("Invalid mesh graph response");
+  }
+  return {
+    nodes: value.nodes,
+    edges: value.edges.map(parseMeshGraphEdge),
+  };
+}
+
+function parseDisplayNames(value: unknown): DisplayNamePartsWire[] {
+  if (!Array.isArray(value)) {
+    throw new Error("Invalid display names response");
+  }
+  return value.map((item) => {
+    if (!isRecord(item) || typeof item.id !== "string") {
+      throw new Error("Invalid display name entry in response");
+    }
+    return {
+      id: item.id,
+      ...(typeof item.petname === "string" ? { petname: item.petname } : {}),
+      ...(typeof item.selfName === "string" ? { selfName: item.selfName } : {}),
+    };
+  });
+}
+
+function parseMeshTraceSide(value: unknown): MeshTraceLocal {
+  if (!isRecord(value) || typeof value.relayed !== "boolean") {
+    throw new Error("Invalid trace side in mesh trace response");
+  }
+  return {
+    relayed: value.relayed,
+    ...(typeof value.hubAddress === "string"
+      ? { hubAddress: value.hubAddress }
+      : {}),
+  };
+}
+
+function parseMeshTraceOutcome(value: unknown): MeshTraceResult["outcome"] {
+  if (!isRecord(value)) {
+    throw new Error("Invalid outcome in mesh trace response");
+  }
+  if (value.result === "ok") {
+    return {
+      ...value,
+      result: "ok",
+    };
+  }
+  if (value.result === "error" && typeof value.code === "string") {
+    return {
+      result: "error",
+      code: value.code,
+      ...(typeof value.message === "string" ? { message: value.message } : {}),
+    };
+  }
+  throw new Error("Invalid outcome in mesh trace response");
+}
+
+function parseMeshTraceResult(value: unknown): MeshTraceResult {
+  if (!isRecord(value) || typeof value.rttMs !== "number") {
+    throw new Error("Invalid mesh trace response");
+  }
+  return {
+    rttMs: value.rttMs,
+    local: parseMeshTraceSide(value.local),
+    ...(value.remote !== undefined
+      ? { remote: parseMeshTraceSide(value.remote) }
+      : {}),
+    outcome: parseMeshTraceOutcome(value.outcome),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Upstream HTTP helpers
+// ---------------------------------------------------------------------------
+
+async function requireUpstreamBaseUrl(): Promise<string> {
+  const baseUrl = upstreamBaseUrl;
+  if (baseUrl === undefined) {
+    throw new Error("Not connected to mesh yet");
+  }
+  if (
+    upstreamPairingSecret !== undefined &&
+    !upstreamConnected &&
+    readyGate !== undefined
+  ) {
+    await readyGate.promise;
+    if (upstreamBaseUrl === undefined) {
+      throw new Error("Not connected to mesh yet");
+    }
+    return upstreamBaseUrl;
+  }
+  return baseUrl;
+}
+
+function upstreamHeaders(
+  extra?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return {
+    ...extra,
+    ...(upstreamSession !== undefined
+      ? { [SESSION_HEADER]: upstreamSession }
+      : {}),
+  };
+}
+
+async function postUpstreamAction(
+  action: Readonly<Record<string, unknown>>,
+): Promise<ActionResult> {
+  let baseUrl: string;
+  try {
+    baseUrl = await requireUpstreamBaseUrl();
+  } catch (error) {
+    return {
+      content: error instanceof Error ? error.message : String(error),
+      isError: true,
+    };
+  }
+  const response = await fetch(`${baseUrl}/api/action`, {
+    method: "POST",
+    headers: upstreamHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify(action),
+    cache: "no-store",
+    ...(eventPump !== undefined ? { signal: eventPump.signal } : {}),
+  });
+  if (!response.ok) {
+    return { content: await readHttpError(response), isError: true };
+  }
+  return parseActionResult(parseJsonBody(await response.text()));
+}
+
+async function fetchUpstreamJson<T>(
+  pathAndQuery: string,
+  parse: (value: unknown) => T,
+): Promise<T> {
+  const baseUrl = await requireUpstreamBaseUrl();
+  const response = await fetch(`${baseUrl}${pathAndQuery}`, {
+    method: "GET",
+    headers: upstreamHeaders({ accept: "application/json" }),
+    cache: "no-store",
+    ...(eventPump !== undefined ? { signal: eventPump.signal } : {}),
+  });
+  if (!response.ok) {
+    throw new Error(await readHttpError(response));
+  }
+  return parse(parseJsonBody(await response.text()));
+}
+
+// ---------------------------------------------------------------------------
 // Port management — fan-out to all connected main-thread tabs
 // ---------------------------------------------------------------------------
 
 export const ports = new Set<MessagePortLike>();
 
-function broadcastToPorts(msg: WorkerOutbound): void {
+function broadcastToPorts(msg: Readonly<WorkerOutbound>): void {
   const data = JSON.stringify(msg);
   for (const port of ports) {
     try {
@@ -335,16 +593,15 @@ function broadcastToPorts(msg: WorkerOutbound): void {
   }
 }
 
-function handlePortMessage(msg: WorkerInbound): void {
+function handlePortMessage(msg: Readonly<WorkerInbound>): void {
   switch (msg.type) {
     case "init":
       connect(msg.url, msg.pairing);
       break;
     case "action": {
-      const client = orpcClient;
-      if (!client) break;
+      if (upstreamBaseUrl === undefined) break;
       const id = msg.id;
-      dispatchAction(client, msg.action)
+      postUpstreamAction(msg.action)
         .then((result) => {
           broadcastToPorts({ type: "actionResult", id, result });
         })
@@ -364,7 +621,7 @@ function handlePortMessage(msg: WorkerInbound): void {
 }
 
 function isWorkerInbound(value: unknown): value is WorkerInbound {
-  if (typeof value !== "object" || value === null) return false;
+  if (!isRecord(value)) return false;
   if (!("type" in value)) return false;
   const t = value.type;
   return (
@@ -374,14 +631,14 @@ function isWorkerInbound(value: unknown): value is WorkerInbound {
 }
 
 // ---------------------------------------------------------------------------
-// Tab-facing oRPC downstream -- the worker as a server. Dark: nothing in mesh-client.ts connects via oRPC to this yet (that's a later PR's cutover), but it's fully wired and independently testable via a real MessagePort pair, side by side with the legacy postMessage protocol above, which stays completely untouched on the same port.
+// Tab-facing oRPC downstream — the worker as a server for browser tabs.
 // ---------------------------------------------------------------------------
 
 interface TabRouterContext {
   port: MessagePort;
 }
 
-/** The worker's own merged state, in the same SerialisedState shape the server's state_sync carries -- built from all four local Maps, not just the narrower "agents, rooms" StateSnapshot broadcastToPorts uses for the legacy protocol. */
+/** The worker's own merged state, in the same SerialisedState shape the server's state_sync carries. */
 function buildSerialisedState(): SerialisedState {
   return {
     agents: Object.fromEntries(agents),
@@ -391,41 +648,35 @@ function buildSerialisedState(): SerialisedState {
   };
 }
 
-async function upstream(
-  input: Record<string, unknown>,
-): Promise<{ content: string; isError: boolean }> {
-  if (!orpcClient) {
+async function upstreamAction(
+  input: Readonly<Record<string, unknown>>,
+): Promise<ActionResult> {
+  if (upstreamBaseUrl === undefined) {
     return { content: "Not connected to mesh yet", isError: true };
   }
-  return dispatchAction(orpcClient, input);
-}
-
-/** The three structured one-shot reads (agent-comms#206) have no ActionResult-shaped "not connected" sentinel to return -- unlike upstream() above, a genuine failure here throws, the same way a real network error from the upstream call would. */
-function requireOrpcClient(): MeshOrpcClient {
-  if (!orpcClient) throw new Error("Not connected to mesh yet");
-  return orpcClient;
+  return postUpstreamAction(input);
 }
 
 const tabImpl = implement(tabContract).$context<TabRouterContext>();
 
-// Declared ahead of tabRouter (its .current assigned after it, below) so disconnect's own handler -- itself a value inside tabRouter -- can close over this ref; the closure only reads it once a real call arrives, well after the assignment below has run.
+// Declared ahead of tabRouter so disconnect's handler can close over this ref; assigned synchronously below.
 const tabRpcHandlerRef: { current?: RPCHandler<TabRouterContext> } = {};
 
 const tabRouter = {
   send: tabImpl.send.handler(async ({ input }) =>
-    upstream({ action: "send", ...input }),
+    upstreamAction({ action: "send", ...input }),
   ),
   dm: tabImpl.dm.handler(async ({ input }) =>
-    upstream({ action: "dm", ...input }),
+    upstreamAction({ action: "dm", ...input }),
   ),
   joinRoom: tabImpl.joinRoom.handler(async ({ input }) =>
-    upstream({ action: "join_room", room: input.room }),
+    upstreamAction({ action: "join_room", room: input.room }),
   ),
   leaveRoom: tabImpl.leaveRoom.handler(async ({ input }) =>
-    upstream({ action: "leave_room", room: input.room }),
+    upstreamAction({ action: "leave_room", room: input.room }),
   ),
   createRoom: tabImpl.createRoom.handler(async ({ input }) =>
-    upstream({
+    upstreamAction({
       action: "create_room",
       name: input.name,
       type: input.type,
@@ -433,46 +684,64 @@ const tabRouter = {
     }),
   ),
   listRooms: tabImpl.listRooms.handler(async () =>
-    upstream({ action: "list_rooms" }),
+    upstreamAction({ action: "list_rooms" }),
   ),
   listAgents: tabImpl.listAgents.handler(async () =>
-    upstream({ action: "list_agents" }),
+    upstreamAction({ action: "list_agents" }),
   ),
   readRoom: tabImpl.readRoom.handler(async ({ input }) =>
-    upstream({ action: "read_room", room: input.room }),
+    upstreamAction({ action: "read_room", room: input.room }),
   ),
   destroyRoom: tabImpl.destroyRoom.handler(async ({ input }) =>
-    upstream({ action: "destroy_room", room: input.room }),
+    upstreamAction({ action: "destroy_room", room: input.room }),
   ),
   invite: tabImpl.invite.handler(async ({ input }) =>
-    upstream({ action: "invite", room: input.room, agent: input.agent }),
+    upstreamAction({ action: "invite", room: input.room, agent: input.agent }),
   ),
   declineInvite: tabImpl.declineInvite.handler(async ({ input }) =>
-    upstream({
+    upstreamAction({
       action: "decline_invite",
       room: input.room,
       reason: input.reason,
     }),
   ),
   kick: tabImpl.kick.handler(async ({ input }) =>
-    upstream({ action: "kick", room: input.room, agent: input.agent }),
+    upstreamAction({ action: "kick", room: input.room, agent: input.agent }),
   ),
   renameAgent: tabImpl.renameAgent.handler(async ({ input }) =>
-    upstream({ action: "rename_agent", agent: input.agent, name: input.name }),
+    upstreamAction({
+      action: "rename_agent",
+      agent: input.agent,
+      name: input.name,
+    }),
   ),
 
-  getRoomMessages: tabImpl.getRoomMessages.handler(async ({ input }) =>
-    requireOrpcClient().getRoomMessages(input),
-  ),
+  getRoomMessages: tabImpl.getRoomMessages.handler(async ({ input }) => {
+    const suffix =
+      input.since !== undefined
+        ? `?since=${encodeURIComponent(input.since)}`
+        : "";
+    return fetchUpstreamJson(
+      `/api/rooms/${encodeURIComponent(input.room)}/messages${suffix}`,
+      parseRoomMessages,
+    );
+  }),
   getMeshGraph: tabImpl.getMeshGraph.handler(async () =>
-    requireOrpcClient().getMeshGraph({}),
+    fetchUpstreamJson("/api/mesh/graph", parseMeshGraph),
   ),
   getDisplayNames: tabImpl.getDisplayNames.handler(async () =>
-    requireOrpcClient().getDisplayNames({}),
+    fetchUpstreamJson("/api/display-names", parseDisplayNames),
   ),
-  getMeshTrace: tabImpl.getMeshTrace.handler(async ({ input }) =>
-    requireOrpcClient().getMeshTrace(input),
-  ),
+  getMeshTrace: tabImpl.getMeshTrace.handler(async ({ input }) => {
+    const params = new URLSearchParams({ target: input.target });
+    if (input.timeoutMs !== undefined) {
+      params.set("timeoutMs", String(input.timeoutMs));
+    }
+    return fetchUpstreamJson(
+      `/api/mesh/trace?${params.toString()}`,
+      parseMeshTraceResult,
+    );
+  }),
 
   subscribeEvents: tabImpl.subscribeEvents.handler(async function* ({
     input,
@@ -491,7 +760,7 @@ const tabRouter = {
   }),
 
   disconnect: tabImpl.disconnect.handler(({ context }) => {
-    // Closing the peer synchronously, before this handler returns, tears down the same port the RPC response itself still needs to go out over -- confirmed empirically (a real hang, not assumed): awaiting close() here means the client's disconnect() call never resolves at all. A microtask defer wasn't enough separation either (still hung) -- a macrotask (setTimeout) is what actually lets the response finish being posted before the port closes.
+    // Closing synchronously here would tear down the port before the RPC response leaves; defer to a macrotask.
     setTimeout(() => {
       void tabRpcHandlerRef.current?.close(context.port);
     }, 0);
@@ -506,21 +775,18 @@ tabRpcHandlerRef.current = new RPCHandler(tabRouter);
 // ---------------------------------------------------------------------------
 
 /**
- * Wires the new oRPC tab-contract.ts downstream onto a port -- dark, nothing in mesh-client.ts speaks it yet, but it's real and independently reachable. Exported (read-only: never assigns any of the port's own properties, unlike the legacy protocol's onmessage wiring below) so a test can drive it directly against a real MessagePort pair without simulating a real SharedWorker "connect" event.
+ * Wires the tab-contract.ts downstream onto a port. Exported so tests can drive it directly against a real MessagePort pair.
  */
 export function upgradeTabRpcPort(port: Readonly<MessagePort>): void {
   tabRpcHandlerRef.current?.upgrade(port, { context: { port } });
 }
 
-/** Registers the real SharedWorker entry point. Guarded on `self` actually existing as a SharedWorkerGlobalScope: this module is imported directly (not just bundled) by unit tests exercising the pure reducer functions above, and a plain Node test environment has no global `self` at all. */
 if (typeof self !== "undefined") {
   self.addEventListener("connect", (event: MessageEvent) => {
     const rawPort = event.ports[0];
     if (rawPort === undefined) return;
-    // MessagePort satisfies MessagePortLike (has postMessage, close, onmessage)
     ports.add(rawPort);
 
-    // Send current state to the new port
     try {
       rawPort.postMessage(
         JSON.stringify({
@@ -541,7 +807,6 @@ if (typeof self !== "undefined") {
       }
     };
 
-    // The new oRPC downstream, dark: wired via addEventListener (confirmed against the installed adapter's own source, not assumed), which coexists safely alongside the legacy onmessage assignment above on the same port -- both fire independently, and each side's own message-shape check ignores frames meant for the other.
     upgradeTabRpcPort(rawPort);
   });
 }

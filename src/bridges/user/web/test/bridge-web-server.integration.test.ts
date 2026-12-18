@@ -35,18 +35,7 @@ it("serves the web UI from the bridge's own store, without adding a device or an
     bridgePortBase: testBridgePortBase(),
   });
   if (handle === undefined) throw new Error("expected the web server to start");
-  cleanups.push(async () => {
-    await new Promise<void>((resolve) => {
-      handle.wss.close(() => {
-        resolve();
-      });
-    });
-    await new Promise<void>((resolve) => {
-      handle.server.close(() => {
-        resolve();
-      });
-    });
-  });
+  cleanups.push(async () => handle.close());
 
   expect(handle.controller.meshStore).toBe(store);
   expect(handle.controller.agentId).toBe(registered.id);

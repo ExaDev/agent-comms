@@ -8,6 +8,12 @@ import { describe, it, expect } from "vitest";
 import http from "node:http";
 import net from "node:net";
 import {
+  EVENTS_PATH,
+  PROBE_IDENTITY,
+  PROBE_PATH,
+  openEventStream,
+} from "../event-stream.js";
+import {
   createWebServer,
   getWebPort,
   getWebUrlStatus,
@@ -58,13 +64,7 @@ async function setup(): Promise<{
     port,
     handle,
     cleanup: async () => {
-      // wss.close()/server.close() are asynchronous -- neither actually releases its port until its optional callback fires. Calling them without awaiting that could let cleanup resolve before the OS had genuinely freed the port, so a subsequent test's findFreePort() (an ephemeral, OS-assigned port 0) could be handed that same not-yet-released port and fail to bind it (EADDRINUSE).
-      await new Promise<void>((resolve) => {
-        handle.wss.close(() => resolve());
-      });
-      await new Promise<void>((resolve) => {
-        handle.server.close(() => resolve());
-      });
+      await handle.close();
       await handle.controller.shutdown();
     },
   };
@@ -192,34 +192,47 @@ describe("Web server integration", () => {
     }
   });
 
-  it("rejects a WebSocket upgrade at any path other than /ws/mesh", async () => {
+  it("rejects WebSocket upgrades at / and the removed /ws/mesh path", async () => {
     const { port, cleanup } = await setup();
     try {
-      await new Promise<void>((resolve, reject) => {
-        const ws = new WS(`ws://127.0.0.1:${String(port)}`);
-        ws.on("open", () => {
-          reject(new Error("expected the upgrade to be rejected"));
+      for (const path of ["", "/ws/mesh"]) {
+        await new Promise<void>((resolve, reject) => {
+          const ws = new WS(`ws://127.0.0.1:${String(port)}${path}`);
+          ws.on("open", () => {
+            reject(
+              new Error(
+                `expected the upgrade at ${path || "/"} to be rejected`,
+              ),
+            );
+          });
+          ws.on("error", () => {
+            resolve();
+          });
         });
-        ws.on("error", () => {
-          resolve();
-        });
-      });
+      }
     } finally {
       await cleanup();
     }
   });
 
-  it("accepts a WebSocket upgrade at /ws/mesh", async () => {
+  it("serves GET /api/probe and streams an initial state_sync on GET /api/events", async () => {
     const { port, cleanup } = await setup();
     try {
-      await new Promise<void>((resolve, reject) => {
-        const ws = new WS(`ws://127.0.0.1:${String(port)}/ws/mesh`);
-        ws.on("open", () => {
-          ws.close();
-          resolve();
-        });
-        ws.on("error", reject);
+      const probe = await fetchJson(port, PROBE_PATH);
+      expect(probe.status).toBe(HTTP_OK);
+      expect(probe.body).toEqual(PROBE_IDENTITY);
+
+      const abort = new AbortController();
+      const opened = await openEventStream({
+        url: `http://127.0.0.1:${String(port)}${EVENTS_PATH}`,
+        signal: abort.signal,
       });
+      const iter = opened.events[Symbol.asyncIterator]();
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+      expect(first.value?.event.kind).toBe("state_sync");
+      abort.abort();
+      await iter.return?.(undefined);
     } finally {
       await cleanup();
     }

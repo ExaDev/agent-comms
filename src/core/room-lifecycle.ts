@@ -2,33 +2,9 @@
  * RoomLifecycle — room CRUD and the requester's own outbound half of the wire protocol: create/get/list, join/leave (local CRDT mutation for an already-known room, or a real wire-level room.join/room.leave round trip via joinRemoteRoom/leaveRemoteRoom when this store's own identity isn't yet admitted), invite/decline, membership-grant revocation, kick, and destroy. Split out of mesh-store.ts to reduce it under the repo's max-lines cap.
  */
 
+import * as generatedCore from "../../generated/core.js";
 import type { LedgerGaps } from "./account-ledger.js";
-import {
-  deviceIdFromHex,
-  deviceIdToHex,
-} from "wire-mesh-core/domain/device-id";
-import {
-  mintCapabilityToken,
-  mintRevocationEntry,
-  verifyCapabilityToken,
-} from "wire-mesh-core/domain/tokens";
-import {
-  roomJoinOkSchema,
-  roomMembersOkSchema,
-} from "wire-mesh-core/generated/protocol";
-import {
-  dmRoomPath,
-  ownerNamedRoomPath,
-  parseRoomPath,
-  slugRoomName,
-} from "./room-path.js";
-import {
-  ROOM_MEMBER_CAPABILITY,
-  ROOM_MEMBER_DELEGATION_POLICY,
-} from "./room-token-verification.js";
-import { DM_SEND_CAPABILITY } from "./dm-token-verification.js";
 import { delegateDmSendToDevice } from "./dm-send-delegation.js";
-import { resolveDelegationsRemaining } from "./delegation-policy.js";
 import {
   deleteIssuedRoomGrant,
   deleteRoomToken,
@@ -39,18 +15,8 @@ import {
 } from "./identity-store.js";
 import { randomId } from "./random-id.js";
 import { listDiscoveredRooms } from "./room-discovery.js";
-import { resolveRoomId } from "./room-lookup.js";
 import { CommsError } from "./store.js";
-import {
-  DM_SEND_GRANT_LIFETIME_MS,
-  ROOM_TOKEN_LIFETIME_MS,
-} from "./mesh-store-shared.js";
 import type { MeshStoreIdentity } from "./mesh-store-shared.js";
-import {
-  inviterAgentExtension,
-  parseRoomStateExtension,
-  roomStateExtension,
-} from "./room-wire-extensions.js";
 import type { DeliveryEngine } from "./delivery-engine.js";
 import type { MeshTransport } from "./transport.js";
 import type { CapabilityToken } from "wire-mesh-core/generated/protocol";
@@ -82,9 +48,6 @@ export interface RoomLifecycleDeps {
   >;
 }
 
-/** The verdict reason for a token whose bearer is someone other than the party it was checked against. */
-const BEARER_MISMATCH = "bearer_mismatch";
-
 export class RoomLifecycle {
   constructor(private readonly deps: RoomLifecycleDeps) {}
 
@@ -96,20 +59,12 @@ export class RoomLifecycle {
     owner: string,
   ): Promise<void> {
     const { identity, clock, slot } = this.deps.requireIdentity();
-    const verdict = await mintCapabilityToken({
+    const verdict = await generatedCore.mintRoomMemberGrant({
       identity,
       clock,
       tokenId: randomId(),
-      bearer: deviceIdFromHex(owner),
-      capability: ROOM_MEMBER_CAPABILITY,
-      scope: { kind: "room", path: roomPath },
-      expires: clock.now() + ROOM_TOKEN_LIFETIME_MS,
-      delegationsRemaining: resolveDelegationsRemaining(
-        ROOM_MEMBER_DELEGATION_POLICY,
-        ROOM_MEMBER_CAPABILITY,
-        owner,
-        0,
-      ),
+      bearerHex: owner,
+      roomPath,
     });
     if (!verdict.ok) {
       throw new Error(
@@ -127,52 +82,34 @@ export class RoomLifecycle {
       description: string;
     }>,
   ): Promise<Room> {
-    // slugRoomName sanitises an arbitrary caller-supplied name (e.g. from a live create_room tool call, not just an internal cwd basename) into the room-path grammar's [A-Za-z0-9_-]+ charset -- createRoom is the one choke point every room creation goes through, so this is the right place to do it rather than trusting every caller to have pre-slugged, the way the old bare-name id never required at all.
-    const slugName = slugRoomName(opts.name);
-    const localName = opts.type === "secret" ? `_${slugName}` : slugName;
-    const id = ownerNamedRoomPath(opts.owner, localName);
-    if (this.deps.rooms.has(id))
-      throw new CommsError(`Room ${id} already exists`, "ROOM_EXISTS");
+    const plan = generatedCore.planCreateRoom(
+      opts.name,
+      opts.type,
+      opts.owner,
+      opts.description,
+      new Date().toISOString(),
+      [...this.deps.rooms.keys()],
+    );
 
     // Every room creation this store performs is local: opts.owner is always this bridge's own identity (create_room's caller passes ctx.agentId, and one bridge process is one agent is one device), so minting the owner's own root grant here always signs under the identity this store was wired with, never someone else's.
-    await this.mintOwnerRootGrant(id, opts.owner);
+    await this.mintOwnerRootGrant(plan.roomId, opts.owner);
 
-    const room: Room = {
-      id,
-      version: 1,
-      name: slugName,
-      type: opts.type,
-      owner: opts.owner,
-      createdAt: new Date().toISOString(),
-      description: opts.description,
-      members: [opts.owner],
-      invited: [],
-      memberJoins: { [opts.owner]: 1 },
-      memberLeaves: {},
-      invitedJoins: {},
-      invitedLeaves: {},
-    };
-
-    this.deps.rooms.set(id, room);
-    this.deps.messages.set(id, []);
+    this.deps.rooms.set(plan.roomId, plan.room);
+    this.deps.messages.set(plan.roomId, []);
     await this.deps.deliveryEngine.broadcastPatch({
       type: "room_upsert",
-      room,
+      room: plan.room,
     });
-    return room;
+    return plan.room;
   }
 
   /**
    * Resolves a room id or plain room name to a real room id, against the same set of rooms listRooms shows: rooms this store holds plus rooms other devices advertise as hosted. See resolveRoomId in room-lookup.ts for the exact resolution and ambiguity rules.
    */
   resolveRoomId(roomIdOrName: string): string {
-    return resolveRoomId(
-      [
-        ...this.deps.rooms.values(),
-        ...listDiscoveredRooms(this.deps.requireTransport()).map(
-          ({ path, name }) => ({ id: path, name }),
-        ),
-      ],
+    return generatedCore.resolveLifecycleRoomId(
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
       roomIdOrName,
     );
   }
@@ -187,33 +124,11 @@ export class RoomLifecycle {
    */
   async listRooms(requesterId: string): Promise<Room[]> {
     await Promise.resolve();
-    const result: Room[] = [];
-    for (const room of this.deps.rooms.values()) {
-      if (room.type === "secret" && !room.members.includes(requesterId))
-        continue;
-      result.push(room);
-    }
-    for (const discovered of listDiscoveredRooms(
-      this.deps.requireTransport(),
-    )) {
-      if (this.deps.rooms.has(discovered.path)) continue;
-      result.push({
-        id: discovered.path,
-        version: 0,
-        name: discovered.name,
-        type: discovered.type,
-        owner: discovered.ownerDeviceId,
-        createdAt: "",
-        description: discovered.description ?? "",
-        members: [],
-        invited: [],
-        memberJoins: {},
-        memberLeaves: {},
-        invitedJoins: {},
-        invitedLeaves: {},
-      });
-    }
-    return result;
+    return generatedCore.planListRooms(
+      requesterId,
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
+    );
   }
 
   /**
@@ -221,75 +136,41 @@ export class RoomLifecycle {
    */
   private async joinRemoteRoom(
     roomPath: string,
-    agentId: string,
+    owner: string,
+    localName: string,
   ): Promise<Room> {
-    if (agentId !== this.deps.getPeerId()) {
-      throw new CommsError(`Room ${roomPath} not found`, "ROOM_NOT_FOUND");
-    }
-    const parsed = parseRoomPath(roomPath);
-    if (parsed.kind !== "owner-named") {
-      throw new CommsError(`Room ${roomPath} not found`, "ROOM_NOT_FOUND");
-    }
-
-    const outcome = await this.deps
-      .requireTransport()
-      .sendRoomRequest(
-        parsed.owner,
-        { verb: ROOM_MEMBER_CAPABILITY, params: { verb: "room.join" } },
-        { kind: "room", path: roomPath },
-      );
-    if (outcome.result !== "ok") {
-      throw new CommsError(
-        `Join request for ${roomPath} was refused (${outcome.code})`,
-        "JOIN_REFUSED",
-      );
-    }
-    const parsedOutcome = roomJoinOkSchema.safeParse(outcome);
-    if (!parsedOutcome.success) {
-      throw new CommsError(
-        `Join response for ${roomPath} was malformed`,
-        "MALFORMED_RESPONSE",
-      );
-    }
-    const { "granted-token": grantedToken, members: memberList } =
-      parsedOutcome.data;
+    const outcome = await this.deps.requireTransport().sendRoomRequest(
+      owner,
+      {
+        verb: generatedCore.ROOM_MEMBER_CAPABILITY,
+        params: { verb: "room.join" },
+      },
+      { kind: "room", path: roomPath },
+    );
+    const parsed = generatedCore.parseJoinRemoteRoomOutcome(
+      roomPath,
+      owner,
+      localName,
+      outcome,
+      new Date().toISOString(),
+    );
 
     const { slot } = this.deps.requireIdentity();
-    await saveRoomToken(slot, roomPath, grantedToken);
+    await saveRoomToken(slot, roomPath, parsed.grantedToken);
 
-    const members = memberList.map((member) => deviceIdToHex(member.device));
-    const roomState = parseRoomStateExtension(parsedOutcome.data["room-state"]);
-    const room: Room = {
-      id: roomPath,
-      version: 1,
-      name: roomState?.name ?? parsed.localName,
-      // Falls back to "public" only against a peer running without the room-state extension (an older version); this joiner is always in `members` by construction regardless, so a stale "public" classification here never hides the room from its own member -- the one place type is read (listRooms' secret-room filter).
-      type: roomState?.type ?? "public",
-      owner: parsed.owner,
-      createdAt: new Date().toISOString(),
-      description: roomState?.description ?? "",
-      members,
-      invited: [],
-      memberJoins: Object.fromEntries(members.map((member) => [member, 1])),
-      memberLeaves: {},
-      invitedJoins: {},
-      invitedLeaves: {},
-    };
-    this.deps.rooms.set(roomPath, room);
+    this.deps.rooms.set(roomPath, parsed.room);
     this.deps.messages.set(roomPath, []);
-    return room;
+    return parsed.room;
   }
 
   /**
    * Refreshes this store's own local copy of a named room's membership and room-state via a real room.members request (P3.6): the same information room.join's own response carries at admission time, available on demand for a member whose local copy may have drifted (a kick, an invite, a rename since it joined). Sent to the room's own owner, the authoritative source for that room's real state. Named rooms only, matching joinRemoteRoom's own restriction -- a DM's "membership" is already fully known from the path itself (the sorted pair of exactly two participants), and this codebase has no Room-object representation for a DM to refresh into (DM state lives in this.dms, keyed by message history, not this.rooms). Throws if this store holds no room:member token for roomPath -- refreshing membership presupposes already being a member, the same NOT_A_MEMBER contract sendRoomMessageDirected already uses.
    */
   async refreshRoomMembers(roomPath: string): Promise<Room> {
-    const parsed = parseRoomPath(roomPath);
-    if (parsed.kind !== "owner-named") {
-      throw new CommsError(`Room ${roomPath} not found`, "ROOM_NOT_FOUND");
-    }
+    const start = generatedCore.planRefreshRoomMembersStart(roomPath, true);
     const { slot } = this.deps.requireIdentity();
     const token = loadRoomTokens(slot)[roomPath];
+    generatedCore.planRefreshRoomMembersStart(roomPath, token !== undefined);
     if (token === undefined) {
       throw new CommsError(
         `No room:member token for ${roomPath}`,
@@ -297,48 +178,23 @@ export class RoomLifecycle {
       );
     }
 
-    const outcome = await this.deps
-      .requireTransport()
-      .sendRoomRequest(
-        parsed.owner,
-        { verb: ROOM_MEMBER_CAPABILITY, params: { verb: "room.members" } },
-        { kind: "room", path: roomPath },
-        token,
-      );
-    if (outcome.result !== "ok") {
-      throw new CommsError(
-        `room.members refresh for ${roomPath} failed (${outcome.code})`,
-        "REFRESH_FAILED",
-      );
-    }
-    const parsedOutcome = roomMembersOkSchema.safeParse(outcome);
-    if (!parsedOutcome.success) {
-      throw new CommsError(
-        `room.members response for ${roomPath} was malformed`,
-        "MALFORMED_RESPONSE",
-      );
-    }
-    const members = parsedOutcome.data.members.map((member) =>
-      deviceIdToHex(member.device),
+    const outcome = await this.deps.requireTransport().sendRoomRequest(
+      start.owner,
+      {
+        verb: generatedCore.ROOM_MEMBER_CAPABILITY,
+        params: { verb: "room.members" },
+      },
+      { kind: "room", path: roomPath },
+      token,
     );
-    const roomState = parseRoomStateExtension(parsedOutcome.data["room-state"]);
-
-    const existing = this.deps.rooms.get(roomPath);
-    const room: Room = {
-      id: roomPath,
-      version: (existing?.version ?? 0) + 1,
-      name: roomState?.name ?? existing?.name ?? parsed.localName,
-      type: roomState?.type ?? existing?.type ?? "public",
-      owner: parsed.owner,
-      createdAt: existing?.createdAt ?? new Date().toISOString(),
-      description: roomState?.description ?? existing?.description ?? "",
-      members,
-      invited: existing?.invited ?? [],
-      memberJoins: Object.fromEntries(members.map((member) => [member, 1])),
-      memberLeaves: {},
-      invitedJoins: existing?.invitedJoins ?? {},
-      invitedLeaves: existing?.invitedLeaves ?? {},
-    };
+    const room = generatedCore.parseRefreshRoomMembersOutcome(
+      roomPath,
+      start.owner,
+      start.localName,
+      this.deps.rooms.get(roomPath),
+      outcome,
+      new Date().toISOString(),
+    );
     this.deps.rooms.set(roomPath, room);
     return room;
   }
@@ -352,58 +208,64 @@ export class RoomLifecycle {
     counterpart: string,
     dmSendGrant?: CapabilityToken,
   ): Promise<void> {
-    const dmPath = dmRoomPath(this.deps.getPeerId(), counterpart);
+    const dmPath = generatedCore.planRequestDmAccessStart(
+      this.deps.getPeerId(),
+      counterpart,
+    );
     this.deps.dmRequestsInitiatedByMe.add(dmPath);
-    const outcome = await this.deps
-      .requireTransport()
-      .sendRoomRequest(
-        counterpart,
-        { verb: ROOM_MEMBER_CAPABILITY, params: { verb: "room.join" } },
-        { kind: "room", path: dmPath },
-        dmSendGrant,
-      );
-    if (outcome.result !== "ok") {
-      throw new CommsError(
-        `DM access request to ${counterpart} was refused (${outcome.code})`,
-        "JOIN_REFUSED",
-      );
-    }
-    const parsedOutcome = roomJoinOkSchema.safeParse(outcome);
-    if (!parsedOutcome.success) {
-      throw new CommsError(
-        `DM access response from ${counterpart} was malformed`,
-        "MALFORMED_RESPONSE",
-      );
-    }
+    const outcome = await this.deps.requireTransport().sendRoomRequest(
+      counterpart,
+      {
+        verb: generatedCore.ROOM_MEMBER_CAPABILITY,
+        params: { verb: "room.join" },
+      },
+      { kind: "room", path: dmPath },
+      dmSendGrant,
+    );
+    const parsed = generatedCore.parseRequestDmAccessOutcome(
+      counterpart,
+      outcome,
+    );
     const { slot } = this.deps.requireIdentity();
-    await saveRoomToken(slot, dmPath, parsedOutcome.data["granted-token"]);
+    await saveRoomToken(slot, dmPath, parsed.grantedToken);
   }
 
   /**
    * Joins a room. For this store's own identity, "already known locally" is not the right gate for skipping real admission: the legacy full-state-sync replicates a room's metadata to every mesh-connected peer the moment it's created, well before that peer has ever been admitted, so a room already present in this.rooms says nothing about whether this store actually holds a valid room:member token for it. The real gate is that token's presence -- absent, this always goes through joinRemoteRoom's real wire-level admission regardless of what this.rooms already knows, so a peer that merely heard about a room never mistakes hearing about it for having joined it. Joining on behalf of a DIFFERENT agentId (this store's own convergence/admin bookkeeping, exercised directly by state-sync-convergence.test.ts) is untouched -- that's a pure local CRDT mutation with no admission concept at all.
    */
   async joinRoom(roomIdOrName: string, agentId: string): Promise<Room> {
-    const roomId = this.resolveRoomId(roomIdOrName);
+    const localRooms = [...this.deps.rooms.values()];
+    const discoveredRooms = listDiscoveredRooms(this.deps.requireTransport());
+    const roomId = generatedCore.resolveLifecycleRoomId(
+      localRooms,
+      discoveredRooms,
+      roomIdOrName,
+    );
     const peerId = this.deps.getPeerId();
-    if (agentId === peerId) {
-      const { slot } = this.deps.requireIdentity();
-      if (loadRoomTokens(slot)[roomId] === undefined) {
-        return this.joinRemoteRoom(roomId, agentId);
-      }
+    const hasRoomToken =
+      agentId === peerId
+        ? loadRoomTokens(this.deps.requireIdentity().slot)[roomId] !== undefined
+        : false;
+    const plan = generatedCore.planJoinRoomStart(
+      roomId,
+      agentId,
+      peerId,
+      localRooms,
+      discoveredRooms,
+      hasRoomToken,
+    );
+    if (plan.kind === "remote") {
+      return this.joinRemoteRoom(plan.roomId, plan.owner, plan.localName);
     }
-    const room = this.deps.rooms.get(roomId);
-    if (!room) return this.joinRemoteRoom(roomId, agentId);
 
-    const alreadyMember = room.members.includes(agentId);
-    if (!alreadyMember && room.type !== "public") {
-      if (!room.invited.includes(agentId) && room.owner !== agentId) {
-        throw new CommsError(`Not invited to room ${roomId}`, "NOT_INVITED");
-      }
+    const room = this.deps.rooms.get(plan.roomId);
+    if (!room) {
+      throw new CommsError(`Room ${plan.roomId} not found`, "ROOM_NOT_FOUND");
     }
 
     this.deps.deliveryEngine.bump(room);
     this.deps.deliveryEngine.recordMemberOp(room, "member", "join", agentId);
-    if (alreadyMember || room.type !== "public") {
+    if (plan.recordInvitedLeave) {
       // Consuming an invitation (or re-joining) retires the invited entry.
       this.deps.deliveryEngine.recordMemberOp(
         room,
@@ -413,15 +275,15 @@ export class RoomLifecycle {
       );
     }
     this.deps.deliveryEngine.refreshMembership(room);
-    this.deps.rooms.set(roomId, room);
+    this.deps.rooms.set(plan.roomId, room);
 
     const agent = this.deps.agents.get(agentId);
-    if (agent && !agent.subscribedRooms.includes(roomId)) {
-      agent.subscribedRooms.push(roomId);
+    if (agent && !agent.subscribedRooms.includes(plan.roomId)) {
+      agent.subscribedRooms.push(plan.roomId);
       this.deps.deliveryEngine.bump(agent);
       this.deps.agents.set(agentId, agent);
       // An agent is described to the mesh by its own store, so the record of another agent is not broadcast: its store takes the membership from the room.
-      if (agentId === this.deps.getPeerId()) {
+      if (agentId === peerId) {
         await this.deps.deliveryEngine.broadcastPatch({
           type: "agent_upsert",
           agent,
@@ -446,18 +308,18 @@ export class RoomLifecycle {
         });
       }
     }
-    await this.deps.deliveryEngine.deliverToMember(agentId, roomId, {
+    await this.deps.deliveryEngine.deliverToMember(agentId, plan.roomId, {
       type: "room_members",
-      room: roomId,
+      room: plan.roomId,
       members,
     });
 
     // Notify existing members of the join
     await this.deps.deliveryEngine.deliverToRoom(
-      roomId,
+      plan.roomId,
       {
         type: "member_joined",
-        room: roomId,
+        room: plan.roomId,
         agent: agentId,
       },
       agentId,
@@ -470,28 +332,35 @@ export class RoomLifecycle {
    * Leaves a room. For this store's own identity leaving a room it does not itself own, the local Room object is only ever this store's own static snapshot from when it joined or was invited (P3.6/P3.8) -- mutating it directly, as the legacy branch below does, would tell nobody but this store itself. The real effect needs a wire round trip to the room's own owner instead, so this always defers to leaveRemoteRoom in that case. Leaving on behalf of a DIFFERENT agentId, or the owner leaving their own room (this store's own authoritative copy), is untouched -- that is the legacy CRDT mutation state-sync-convergence.test.ts exercises directly.
    */
   async leaveRoom(roomIdOrName: string, agentId: string): Promise<void> {
-    const roomId = this.resolveRoomId(roomIdOrName);
-    const room = this.deps.rooms.get(roomId);
-    if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    const peerId = this.deps.getPeerId();
-    if (agentId === peerId && room.owner !== peerId) {
-      await this.leaveRemoteRoom(roomId, room.owner);
+    const plan = generatedCore.planLeaveRoom(
+      roomIdOrName,
+      agentId,
+      this.deps.getPeerId(),
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
+    );
+    if (plan.kind === "remote") {
+      await this.leaveRemoteRoom(plan.roomId, plan.owner);
       return;
+    }
+
+    const room = this.deps.rooms.get(plan.roomId);
+    if (!room) {
+      throw new CommsError(`Room ${plan.roomId} not found`, "ROOM_NOT_FOUND");
     }
 
     this.deps.deliveryEngine.bump(room);
     this.deps.deliveryEngine.recordMemberOp(room, "member", "leave", agentId);
     this.deps.deliveryEngine.refreshMembership(room);
-    this.deps.rooms.set(roomId, room);
+    this.deps.rooms.set(plan.roomId, room);
 
     const agent = this.deps.agents.get(agentId);
     if (agent) {
       agent.subscribedRooms = agent.subscribedRooms.filter(
-        (id) => id !== roomId,
+        (id) => id !== plan.roomId,
       );
       this.deps.agents.set(agentId, agent);
-      if (agentId === this.deps.getPeerId()) {
+      if (plan.broadcastAgentUpsert) {
         await this.deps.deliveryEngine.broadcastPatch({
           type: "agent_upsert",
           agent,
@@ -503,14 +372,14 @@ export class RoomLifecycle {
       type: "room_upsert",
       room,
     });
-    await this.deps.deliveryEngine.deliverToRoom(roomId, {
+    await this.deps.deliveryEngine.deliverToRoom(plan.roomId, {
       type: "member_left",
-      room: roomId,
+      room: plan.roomId,
       agent: agentId,
     });
 
-    if (room.members.length === 0 && room.owner === agentId) {
-      await this.destroyRoom(roomId, agentId);
+    if (room.members.length === 0 && plan.isOwner) {
+      await this.destroyRoom(plan.roomId, agentId);
     }
   }
 
@@ -524,6 +393,11 @@ export class RoomLifecycle {
   ): Promise<void> {
     const { slot } = this.deps.requireIdentity();
     const token = loadRoomTokens(slot)[roomPath];
+    const plan = generatedCore.planLeaveRemoteRoom(
+      roomPath,
+      token !== undefined,
+      reason,
+    );
     if (token === undefined) {
       throw new CommsError(
         `No room:member token for ${roomPath}`,
@@ -532,25 +406,25 @@ export class RoomLifecycle {
     }
     const params: Record<string, unknown> = {
       verb: "room.leave",
-      ...(reason !== undefined ? { reason } : {}),
+      ...(plan.reason !== undefined ? { reason: plan.reason } : {}),
     };
     const outcome = await this.deps
       .requireTransport()
       .sendRoomRequest(
         ownerId,
-        { verb: ROOM_MEMBER_CAPABILITY, params },
-        { kind: "room", path: roomPath },
+        { verb: generatedCore.ROOM_MEMBER_CAPABILITY, params },
+        { kind: "room", path: plan.roomPath },
         token,
       );
     if (outcome.result !== "ok") {
       throw new CommsError(
-        `Leaving ${roomPath} failed (${outcome.code})`,
+        `Leaving ${plan.roomPath} failed (${outcome.code})`,
         "LEAVE_FAILED",
       );
     }
-    await deleteRoomToken(slot, roomPath);
-    this.deps.rooms.delete(roomPath);
-    this.deps.messages.delete(roomPath);
+    await deleteRoomToken(slot, plan.roomPath);
+    this.deps.rooms.delete(plan.roomPath);
+    this.deps.messages.delete(plan.roomPath);
   }
 
   /**
@@ -561,15 +435,20 @@ export class RoomLifecycle {
     targetId: string,
     inviterId: string,
   ): Promise<void> {
-    const roomId = this.resolveRoomId(roomIdOrName);
-    const room = this.deps.rooms.get(roomId);
-    if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== inviterId)
-      throw new CommsError("Only the room owner can invite", "NOT_OWNER");
+    const plan = generatedCore.planInviteToRoom(
+      roomIdOrName,
+      targetId,
+      inviterId,
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
+    );
+    const room = this.deps.rooms.get(plan.roomId);
+    if (!room) {
+      throw new CommsError(`Room ${plan.roomId} not found`, "ROOM_NOT_FOUND");
+    }
 
     this.deps.deliveryEngine.bump(room);
-    if (!room.invited.includes(targetId) && !room.members.includes(targetId)) {
+    if (plan.recordInvitedJoin) {
       this.deps.deliveryEngine.recordMemberOp(
         room,
         "invited",
@@ -578,24 +457,16 @@ export class RoomLifecycle {
       );
     }
     this.deps.deliveryEngine.refreshMembership(room);
-    this.deps.rooms.set(roomId, room);
+    this.deps.rooms.set(plan.roomId, room);
 
     const { identity, clock, slot } = this.deps.requireIdentity();
     const tokenId = randomId();
-    const verdict = await mintCapabilityToken({
+    const verdict = await generatedCore.mintRoomMemberGrant({
       identity,
       clock,
       tokenId,
-      bearer: deviceIdFromHex(targetId),
-      capability: ROOM_MEMBER_CAPABILITY,
-      scope: { kind: "room", path: roomId },
-      expires: clock.now() + ROOM_TOKEN_LIFETIME_MS,
-      delegationsRemaining: resolveDelegationsRemaining(
-        ROOM_MEMBER_DELEGATION_POLICY,
-        ROOM_MEMBER_CAPABILITY,
-        targetId,
-        0,
-      ),
+      bearerHex: targetId,
+      roomPath: plan.roomId,
     });
     if (!verdict.ok) {
       throw new CommsError(
@@ -603,26 +474,26 @@ export class RoomLifecycle {
         "MINT_FAILED",
       );
     }
-    await saveIssuedRoomGrant(slot, roomId, targetId, tokenId);
+    await saveIssuedRoomGrant(slot, plan.roomId, targetId, tokenId);
 
     const inviter = this.deps.agents.get(inviterId);
-    const params: Record<string, unknown> = {
-      verb: "room.invite",
-      invitee: deviceIdFromHex(targetId),
-      token: verdict.token,
-      ...roomStateExtension(room),
-      ...(inviter !== undefined ? inviterAgentExtension(inviter) : {}),
-    };
+    const params = generatedCore.buildRoomInviteParams(
+      targetId,
+      verdict.token,
+      room,
+      inviter?.name,
+      inviter?.cwd,
+    );
     const outcome = await this.deps
       .requireTransport()
       .sendRoomRequest(
         targetId,
-        { verb: ROOM_MEMBER_CAPABILITY, params },
-        { kind: "room", path: roomId },
+        { verb: generatedCore.ROOM_MEMBER_CAPABILITY, params },
+        { kind: "room", path: plan.roomId },
       );
     if (outcome.result !== "ok") {
       throw new CommsError(
-        `Invite to ${targetId} for ${roomId} failed (${outcome.code})`,
+        `Invite to ${targetId} for ${plan.roomId} failed (${outcome.code})`,
         "INVITE_FAILED",
       );
     }
@@ -636,18 +507,12 @@ export class RoomLifecycle {
     agentId: string,
     reason: string,
   ): Promise<void> {
-    // Every real caller declines on its own behalf (tool.ts always passes ctx.agentId, which for a real bridge process is always this.peerId, per the design's own "one bridge is one agent is one device" organising fact) -- there is no remote-decline-on-someone-else's-behalf mechanism, so a mismatch here means the caller itself is confused about whose invite it is declining.
-    if (agentId !== this.deps.getPeerId()) {
-      throw new CommsError(
-        `Cannot decline an invite on behalf of ${agentId}`,
-        "NOT_SELF",
-      );
-    }
-    const parsed = parseRoomPath(roomId);
-    if (parsed.kind !== "owner-named") {
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    }
-    return this.leaveRemoteRoom(roomId, parsed.owner, reason);
+    const owner = generatedCore.planDeclineInvite(
+      roomId,
+      agentId,
+      this.deps.getPeerId(),
+    );
+    return this.leaveRemoteRoom(roomId, owner, reason);
   }
 
   /**
@@ -657,7 +522,7 @@ export class RoomLifecycle {
     const { identity, clock, slot, revocation } = this.deps.requireIdentity();
     const tokenId = loadIssuedRoomGrant(slot, roomId, memberId);
     if (tokenId === undefined) return;
-    const entry = await mintRevocationEntry({
+    const entry = await generatedCore.mintRevocationEntry({
       identity,
       tokenId,
       revokedAt: clock.now(),
@@ -675,12 +540,16 @@ export class RoomLifecycle {
     targetId: string,
     kickerId: string,
   ): Promise<void> {
-    const roomId = this.resolveRoomId(roomIdOrName);
+    const roomId = generatedCore.planKickFromRoom(
+      roomIdOrName,
+      kickerId,
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
+    );
     const room = this.deps.rooms.get(roomId);
-    if (!room)
+    if (!room) {
       throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== kickerId)
-      throw new CommsError("Only the room owner can kick", "NOT_OWNER");
+    }
 
     await this.revokeMemberGrant(roomId, targetId);
 
@@ -699,19 +568,19 @@ export class RoomLifecycle {
    * Destroys roomId, revoking every member's own room:member grant for real first (P3.8) -- the same revocation machinery kickFromRoom already uses, since destroying a room out from under its members is exactly as much a membership revocation as kicking them individually would be, just for all of them at once. Room-existence notification (agent_upsert/room_delete) stays on the legacy broadcastPatch for now: replacing it needs the same broader informational-events redesign the rest of P3.8 already tracks as separate, larger work, not something this specific fix should improvise alone.
    */
   async destroyRoom(roomIdOrName: string, agentId: string): Promise<void> {
-    const roomId = this.resolveRoomId(roomIdOrName);
-    const room = this.deps.rooms.get(roomId);
-    if (!room)
-      throw new CommsError(`Room ${roomId} not found`, "ROOM_NOT_FOUND");
-    if (room.owner !== agentId)
-      throw new CommsError("Only the room owner can destroy", "NOT_OWNER");
+    const plan = generatedCore.planDestroyRoom(
+      roomIdOrName,
+      agentId,
+      [...this.deps.rooms.values()],
+      listDiscoveredRooms(this.deps.requireTransport()),
+    );
 
-    for (const memberId of room.members) {
-      await this.revokeMemberGrant(roomId, memberId);
+    for (const memberId of plan.memberIds) {
+      await this.revokeMemberGrant(plan.roomId, memberId);
       const member = this.deps.agents.get(memberId);
       if (member) {
         member.subscribedRooms = member.subscribedRooms.filter(
-          (id) => id !== roomId,
+          (id) => id !== plan.roomId,
         );
         this.deps.agents.set(memberId, member);
         if (memberId === this.deps.getPeerId()) {
@@ -723,11 +592,11 @@ export class RoomLifecycle {
       }
     }
 
-    this.deps.rooms.delete(roomId);
-    this.deps.messages.delete(roomId);
+    this.deps.rooms.delete(plan.roomId);
+    this.deps.messages.delete(plan.roomId);
     await this.deps.deliveryEngine.broadcastPatch({
       type: "room_delete",
-      roomId,
+      roomId: plan.roomId,
     });
   }
 
@@ -742,38 +611,33 @@ export class RoomLifecycle {
   ): Promise<void> {
     const { identity, clock, revocation, userIdentity, accountLedger } =
       this.deps.requireIdentity();
-    const forThisDevice = await verifyCapabilityToken(grant, {
+    const forThisDevice = await generatedCore.verifyCapabilityToken(grant, {
       identity,
       clock,
       revocation,
       expectedBearer: identity.deviceId,
     });
-    if (forThisDevice.ok) {
+    const forThisUser = forThisDevice.ok
+      ? undefined
+      : await generatedCore.verifyCapabilityToken(grant, {
+          identity,
+          clock,
+          revocation,
+          expectedBearer: userIdentity.deviceId,
+        });
+    const decision = generatedCore.classifyPresentDmGrant(
+      forThisDevice.ok,
+      forThisDevice.ok ? undefined : forThisDevice.reason,
+      forThisUser?.ok === true,
+      forThisUser?.ok === false ? forThisUser.reason : undefined,
+      forThisUser?.ok === true
+        ? generatedCore.deviceIdToHex(forThisUser.rootIssuer)
+        : undefined,
+      forThisUser?.ok === true ? forThisUser.claims.expires : undefined,
+    );
+    if (decision.kind === "useDirect") {
       await this.requestDmAccess(counterpart, grant);
       return;
-    }
-    if (forThisDevice.reason !== BEARER_MISMATCH) {
-      throw new CommsError(
-        `The DM grant cannot be used (${forThisDevice.reason})`,
-        "GRANT_REJECTED",
-      );
-    }
-
-    const forThisUser = await verifyCapabilityToken(grant, {
-      identity,
-      clock,
-      revocation,
-      expectedBearer: userIdentity.deviceId,
-    });
-    if (!forThisUser.ok) {
-      throw new CommsError(
-        forThisUser.reason === BEARER_MISMATCH
-          ? "The DM grant was not issued to this device or its user"
-          : `The DM grant cannot be used (${forThisUser.reason})`,
-        forThisUser.reason === BEARER_MISMATCH
-          ? "GRANT_NOT_FOR_US"
-          : "GRANT_REJECTED",
-      );
     }
     const delegated = await delegateDmSendToDevice({
       userIdentity,
@@ -782,8 +646,10 @@ export class RoomLifecycle {
       tokenId: randomId(),
       parent: grant,
       deviceId: identity.deviceId,
-      remoteUserPrincipalDeviceId: forThisUser.rootIssuer,
-      expires: forThisUser.claims.expires,
+      remoteUserPrincipalDeviceId: generatedCore.deviceIdFromHex(
+        decision.rootIssuerHex,
+      ),
+      expires: decision.expires,
     });
     if (!delegated.ok) {
       throw new CommsError(
@@ -805,14 +671,11 @@ export class RoomLifecycle {
   ): Promise<CapabilityToken> {
     const { userIdentity, accountLedger, clock } = this.deps.requireIdentity();
     const tokenId = randomId();
-    const verdict = await mintCapabilityToken({
+    const verdict = await generatedCore.mintDmSendGrant({
       identity: userIdentity,
       clock,
       tokenId,
-      bearer: deviceIdFromHex(bearerId),
-      capability: DM_SEND_CAPABILITY,
-      scope: { kind: "user", path: deviceIdToHex(userIdentity.deviceId) },
-      expires: clock.now() + DM_SEND_GRANT_LIFETIME_MS,
+      bearerHex: bearerId,
       delegationsRemaining,
     });
     if (!verdict.ok) {
@@ -834,7 +697,7 @@ export class RoomLifecycle {
     const { grants: outstanding, unreadable } =
       await accountLedger.outstandingGrantsChecked("dm", bearerId);
     for (const { tokenId } of outstanding) {
-      const entry = await mintRevocationEntry({
+      const entry = await generatedCore.mintRevocationEntry({
         identity: userIdentity,
         tokenId,
         revokedAt: clock.now(),

@@ -5,9 +5,9 @@
  *
  * Design, in one place:
  * - Generation: 32 bytes from the platform's cryptographic random source, written as 64 lower-case hex characters, with owner-only permissions in an owner-only directory. A file that is missing is created exclusively, so two bridges starting together settle on one secret. A file that does not hold exactly that form, or whose mode or owner is not the owner-only one it was written with, is replaced by a fresh secret, which un-pairs every browser: the safe direction.
- * - The secret never crosses a socket. The dashboard opens `/ws/hello` on a port and sends a fresh nonce; the bridge answers with its own nonce and a proof, an HMAC-SHA-256 keyed with the secret over the role, both nonces and the port; the dashboard checks that proof (so a listener that does not hold the secret is not taken for the bridge, and receives nothing but a nonce) and only then sends its own proof, over the nonces in the same order under the other role. The bridge checks it and answers with a single-use ticket that lives a few seconds, which the dashboard offers as a subprotocol, `agent-comms-ticket.<ticket>`, on the mesh socket. The server answers every such upgrade with the fixed subprotocol `agent-comms`, so the ticket is never echoed.
+ * - The secret never crosses a socket. The dashboard opens `/ws/hello` on a port and sends a fresh nonce; the bridge answers with its own nonce and a proof, an HMAC-SHA-256 keyed with the secret over the role, both nonces and the port; the dashboard checks that proof (so a listener that does not hold the secret is not taken for the bridge, and receives nothing but a nonce) and only then sends its own proof, over the nonces in the same order under the other role. The bridge checks it and answers with a single-use ticket that lives a few seconds, which the dashboard presents in the `x-agent-comms-ticket` header of the event stream request (`GET /api/events`). That stream answers with a session in its `x-agent-comms-session` header, which the dashboard presents on its actions and reads; a session lives only while its stream is open and its secret is in force, and neither the ticket nor the session ever appears in a URL.
  * - Comparison: constant time (`timingSafeEqual`) over fixed-length values.
- * - Revocation: `rotatePairingSecret` writes a new secret. The running bridge reads the file again whenever its inode, modification time or size changes, so a rotation refuses every later ticket and proof without a restart, and the server closes every socket it admitted under the old secret the moment the file is reported replaced (watchPairingSecret), with a periodic check as the backstop (server.ts).
+ * - Revocation: `rotatePairingSecret` writes a new secret. The running bridge reads the file again whenever its inode, modification time or size changes, so a rotation refuses every later ticket and proof without a restart, and the server ends every event stream (and with it every session) it admitted under the old secret the moment the file is reported replaced (watchPairingSecret), with a periodic check as the backstop (server.ts).
  * - Pairing: once per browser profile, by a step that proves the person is at this machine: the pairing page is served only to a client on this machine that carries no hosted-dashboard Origin, so a page on the hosted origin cannot fetch or frame it, and it hands the secret over only when the person presses its button, by opening the hosted dashboard at an exact, fixed address with the secret in the fragment. The dashboard stores it in its own storage, removes the fragment from the address, and uses it only as the key of the proof.
  * - Limit: the dashboard keeps the secret in the storage of its own origin, which every page of that origin can read. The secret separates a page that was never paired in this browser from one that was; it cannot separate pages that share the dashboard's storage. A separation between pages of one origin needs the dashboard on an origin of its own.
  */
@@ -21,11 +21,10 @@ import {
   writeFileAtomic,
 } from "../../../core/atomic-file.js";
 import { HOSTED_DASHBOARD_URL } from "./hosted-dashboard.js";
+import { SESSION_HEADER, TICKET_HEADER } from "./event-stream.js";
 import {
-  MESH_SUBPROTOCOL,
   PAIRING_FRAGMENT_PARAM,
   PAIRING_SECRET_PATTERN,
-  TICKET_SUBPROTOCOL_PREFIX,
 } from "./pairing-protocol.js";
 
 /** The route the bridge serves its pairing page at. */
@@ -75,7 +74,7 @@ function writeSecret(file: string, secret: string): void {
 }
 
 /**
- * Replaces the secret with a fresh one, so every browser that was paired has to pair again and every socket admitted under the old one is closed. Returns nothing: the secret is shown only by the pairing page.
+ * Replaces the secret with a fresh one, so every browser that was paired has to pair again and every event stream admitted under the old one is ended. Returns nothing: the secret is shown only by the pairing page.
  */
 export function rotatePairingSecret(dir?: string): void {
   writeSecret(pairingSecretFile(dir), newSecret());
@@ -199,40 +198,26 @@ export function watchPairingSecret(
   }
 }
 
-/** The offered subprotocols of an upgrade, as the `Sec-WebSocket-Protocol` header lists them. */
-function offeredSubprotocols(
-  header: string | readonly string[] | undefined,
-): string[] {
-  const value = typeof header === "string" ? header : header?.join(",");
-  return value === undefined
-    ? []
-    : value
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== "");
+/** The value of a request header that should appear once, or undefined when it is absent or repeated. */
+function singleHeader(
+  value: string | readonly string[] | undefined,
+): string | undefined {
+  if (typeof value === "string") return value.trim();
+  return value?.length === 1 ? value[0]?.trim() : undefined;
 }
 
-/** The ticket a mesh upgrade presents in an offered ticket subprotocol, or undefined when it presents none. */
+/** The ticket an event stream request presents in its ticket header, or undefined when it presents none. */
 export function presentedTicket(
   headers: Readonly<Record<string, string | readonly string[] | undefined>>,
 ): string | undefined {
-  for (const protocol of offeredSubprotocols(
-    headers["sec-websocket-protocol"],
-  )) {
-    if (protocol.startsWith(TICKET_SUBPROTOCOL_PREFIX)) {
-      return protocol.slice(TICKET_SUBPROTOCOL_PREFIX.length);
-    }
-  }
-  return undefined;
+  return singleHeader(headers[TICKET_HEADER]);
 }
 
-/**
- * Which subprotocol a WebSocket server selects: the fixed mesh subprotocol when the client offers it, and none otherwise (a client that offers no protocols, as a page served by the bridge itself does not, gets none). The offered secret is never selected.
- */
-export function selectMeshSubprotocol(
-  protocols: ReadonlySet<string>,
-): string | false {
-  return protocols.has(MESH_SUBPROTOCOL) ? MESH_SUBPROTOCOL : false;
+/** The session a request presents in its session header, or undefined when it presents none. */
+export function presentedSession(
+  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
+): string | undefined {
+  return singleHeader(headers[SESSION_HEADER]);
 }
 
 /** The address the pairing page sends the person to: the hosted dashboard, with the secret in the fragment. */

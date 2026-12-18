@@ -1,5 +1,5 @@
 /**
- * WireMeshTransport's own core/data frame dispatch (data-have, data-request, data-entries), split out under the repo's max-lines cap the same way gossip-directory.ts and hub-forwarding.ts were each split from the same owning file.
+ * Core/data frame connection routing and account ledger replication (agent-comms#344), delegated to the sans-IO Rust core (`#509`).
  */
 
 import {
@@ -17,31 +17,33 @@ import type {
 } from "wire-mesh-core/generated/protocol";
 import type { Connection } from "wire-mesh-core/ports/transport";
 import type { KeyValueStorage } from "wire-mesh-core/ports/storage";
+import * as generatedCore from "../../generated/core.js";
 import type { AccountLedgerReplica } from "./account-ledger.js";
 import { readMembershipProof } from "./gossip-directory.js";
 import { LedgerGapTracker, type StalledLedgerLog } from "./ledger-gaps.js";
 import type { WireMeshTransportOptions } from "./wire-mesh-transport-options.js";
 
-/** The most entries one data-entries reply carries, for every log this side answers for, the account ledger's included: a longer log catches up over several rounds, so the bound only caps one frame's size. */
-export const DATA_ENTRIES_RESPONSE_LIMIT = 100;
+/** The most entries one data-entries reply carries, for every log this side answers for, the account ledger's included. */
+export const DATA_ENTRIES_RESPONSE_LIMIT =
+  generatedCore.DATA_ENTRIES_RESPONSE_LIMIT;
 
-/** What the router needs to replicate the account's grant ledger (agent-comms#344). */
+/** Account replication collaborators supplied by the enclosing transport. */
 export interface AccountReplication {
-  /** The ledger, read on every frame and every announcement round because it opens after the transport is built and is replaced when the machine joins another account. Undefined until it has opened. */
+  /** The ledger, read on every frame and every announcement round because it opens after the transport is built and is replaced when the machine joins another account. */
   ledger: () => AccountLedgerReplica | undefined;
-  /** Whether the peer whose session authenticated it as `deviceHex` holds the same account. Only such a peer is offered the ledger or answered for it, so a device of another account never stores the ciphertext or follows its head. */
+  /** Whether the peer whose session authenticated it as `deviceHex` holds the same account. */
   isAccountPeer: (deviceHex: string) => Promise<boolean>;
 }
 
-/** How core/data frames reach a device that this side meets only through the relay hub, over a relay pairing sealed end to end between the two devices: the hub carries ciphertext and never sees a frame. */
+/** How core/data frames reach a device met only through the relay hub. */
 export interface HubDataChannel {
-  /** The devices (hex) the hub's gossiped directory has admitted, whether or not this side also has a direct session to them. */
+  /** The devices (hex) the hub's gossiped directory has admitted. */
   peers: () => readonly string[];
   /** Sends one frame to `deviceHex` through the hub. Rejects when no hub session is live. */
   send: (deviceHex: string, frame: DataDomainFrame) => Promise<void>;
 }
 
-/** The hub data channel over whatever hub session `hub()` currently returns, read on each call because the router is built before the hub it talks through. */
+/** The hub data channel over whatever hub session `hub()` currently returns. */
 export function hubDataChannel(
   hub: () => {
     peers: () => readonly string[];
@@ -57,7 +59,7 @@ export function hubDataChannel(
   };
 }
 
-/** Builds the router's account replication from the transport option: a peer is an account peer when the membership proof in its gossiped advert (looked up through `advertOf`) verifies against this machine's own principal. Undefined when the transport has no account ledger. */
+/** Builds the router's account replication from the transport option. Undefined when the transport has no account ledger. */
 export function accountReplicationFrom(
   options: Readonly<WireMeshTransportOptions>["accountReplication"],
   advertOf: (
@@ -80,36 +82,40 @@ export function accountReplicationFrom(
   };
 }
 
-/** Routes one frame received on a raw data connection, tracking the connection against its peer's device-id along the way (connectionsByPeer, mutated in place) so a later data-have, data-request or data-entries send addressed to that same peer reuses it. Nothing further happens until the sender is a tracked peer session. A frame naming one of the account's writer logs goes to the account ledger when the sender holds the same account and is dropped otherwise, without reaching dataStorage either way; any other data frame goes to wire-mesh-core's own core/data handlers over dataStorage, and is dropped when this side has no dataStorage. Any handler error is reported via onError and swallowed, never thrown, since this runs inside the transport's own onFrame callback with no caller awaiting it directly. */
-export async function routeDataFrame(
+async function dispatchDirectFrame(
   deps: Readonly<{
-    connectionsByPeer: Map<string, Readonly<Connection>>;
-    /** Whether a connection belongs to a session that has not ended: a frame that was already in flight when its session ended must not put the connection back. */
-    isAdmitted: (connection: Readonly<Connection>) => boolean;
     dataStorage: KeyValueStorage | undefined;
     account: Readonly<AccountReplication> | undefined;
-    peerSessions: ReadonlyMap<string, unknown>;
     gaps?: Pick<LedgerGapTracker, "noteHave"> | undefined;
     onError: ((error: Error) => void) | undefined;
   }>,
-  connection: Readonly<Connection>,
+  target: Readonly<{
+    connection: Readonly<Connection>;
+    deviceIdHex: string;
+    hasPeerSession: boolean;
+  }>,
   frame: Frame,
 ): Promise<void> {
-  const peerDeviceId = connection.peerDeviceId;
-  if (peerDeviceId === undefined) return;
-  const deviceIdHex = deviceIdToHex(peerDeviceId);
-  if (!deps.isAdmitted(connection)) return;
-  deps.connectionsByPeer.set(deviceIdHex, connection);
-  if (!deps.peerSessions.has(deviceIdHex)) return;
+  const { connection, deviceIdHex, hasPeerSession } = target;
   try {
     const ledger = deps.account?.ledger();
-    if (
-      isDataFrame(frame) &&
-      ledger !== undefined &&
-      deps.account !== undefined &&
-      ledger.ownsLog(frame.peer)
-    ) {
-      if (!(await deps.account.isAccountPeer(deviceIdHex))) return;
+    const isData = isDataFrame(frame);
+    const decision = generatedCore.decideDirectDataRoute(
+      hasPeerSession,
+      isData,
+      isData && (ledger?.ownsLog(frame.peer) ?? false),
+      deps.dataStorage !== undefined,
+    );
+    if (decision === "drop") return;
+    if (decision === "accountLedger") {
+      if (
+        !isData ||
+        ledger === undefined ||
+        deps.account === undefined ||
+        !(await deps.account.isAccountPeer(deviceIdHex))
+      ) {
+        return;
+      }
       if (frame.type === "data-have") {
         deps.gaps?.noteHave(deviceIdHex, frame.peer, frame["head-seq"]);
       }
@@ -136,7 +142,37 @@ export async function routeDataFrame(
   }
 }
 
-/** Handles one core/data frame that arrived through a relay pairing, from the device the pairing's secure channel authenticated as `fromDeviceHex`. Only a frame naming one of the account's writer logs, from a device that holds the same account, is acted on, and any answer goes back through the same pairing; every other relayed data frame is dropped, since a device met only through the hub has no standing to read or write this side's other logs. Any handler error is reported via onError and swallowed, as in routeDataFrame. */
+/** Routes one frame received on a raw data connection, tracking the connection against its peer's device-id along the way. */
+export async function routeDataFrame(
+  deps: Readonly<{
+    connectionsByPeer: Map<string, Readonly<Connection>>;
+    isAdmitted: (connection: Readonly<Connection>) => boolean;
+    dataStorage: KeyValueStorage | undefined;
+    account: Readonly<AccountReplication> | undefined;
+    peerSessions: ReadonlyMap<string, unknown>;
+    gaps?: Pick<LedgerGapTracker, "noteHave"> | undefined;
+    onError: ((error: Error) => void) | undefined;
+  }>,
+  connection: Readonly<Connection>,
+  frame: Frame,
+): Promise<void> {
+  const peerDeviceId = connection.peerDeviceId;
+  if (peerDeviceId === undefined) return;
+  const deviceIdHex = deviceIdToHex(peerDeviceId);
+  if (!deps.isAdmitted(connection)) return;
+  deps.connectionsByPeer.set(deviceIdHex, connection);
+  await dispatchDirectFrame(
+    deps,
+    {
+      connection,
+      deviceIdHex,
+      hasPeerSession: deps.peerSessions.has(deviceIdHex),
+    },
+    frame,
+  );
+}
+
+/** Handles one core/data frame that arrived through a relay pairing. */
 export async function routeRelayedDataFrame(
   deps: Readonly<{
     account: Readonly<AccountReplication> | undefined;
@@ -148,10 +184,20 @@ export async function routeRelayedDataFrame(
   frame: Readonly<DataDomainFrame>,
 ): Promise<void> {
   const { account, hub } = deps;
-  if (account === undefined || hub === undefined) return;
   try {
-    const ledger = account.ledger();
-    if (ledger?.ownsLog(frame.peer) !== true) return;
+    const ledger = account?.ledger();
+    if (
+      !generatedCore.decideRelayedDataRoute(
+        account !== undefined,
+        hub !== undefined,
+        ledger?.ownsLog(frame.peer) === true,
+      )
+    ) {
+      return;
+    }
+    if (account === undefined || hub === undefined || ledger === undefined) {
+      return;
+    }
     if (!(await account.isAccountPeer(fromDeviceHex))) return;
     if (frame.type === "data-have") {
       deps.gaps?.noteHave(fromDeviceHex, frame.peer, frame["head-seq"]);
@@ -165,13 +211,13 @@ export async function routeRelayedDataFrame(
 
 /** What one round of offering the account ledger found out. */
 export interface LedgerOfferRound {
-  /** Whether this side reached any device of the account: an offer went out to at least one, or there was nothing to offer and a device was there to offer it to. False means this machine is offline as far as the account goes, which says nothing about whether any peer withholds anything; an offer to one device that failed does not make it false while another got through. */
+  /** Whether this side reached any device of the account. */
   reached: boolean;
   /** This side's head sequence of each log it holds, by log id hex, read once for the round. */
   localHeads: ReadonlyMap<string, number>;
 }
 
-/** Offers every account writer log this machine holds to every device that holds the same account and that this side can reach (agent-comms#344): over a live, trusted data connection, or, for a device it meets only through the relay hub, over a relay pairing. Such a device that is behind asks for what it is missing, which is the data-domain fan-out that carries each machine's grants and revocations to every other. A device reachable both ways is offered the logs once, directly. Called on the gossip cadence, so a machine that was away when an entry was written still catches up the next time it is reachable. A send that fails is reported through onError and the rest carry on; the next round retries it. Resolves with whether any device was reached and with this side's heads, read once. */
+/** Offers every account writer log this machine holds to every reachable account device. */
 export async function announceAccountLedger(
   deps: Readonly<{
     connectionsByPeer: ReadonlyMap<string, Readonly<Connection>>;
@@ -193,7 +239,6 @@ export async function announceAccountLedger(
   const reportError = (error: unknown): void => {
     deps.onError?.(error instanceof Error ? error : new Error(String(error)));
   };
-  // A device whose membership cannot be read is reported and skipped: one device that makes this throw must not stop the round from being counted.
   const isAccountPeer = async (deviceHex: string): Promise<boolean> => {
     try {
       return await deps.account.isAccountPeer(deviceHex);
@@ -230,7 +275,6 @@ export async function announceAccountLedger(
       if (direct.has(deviceHex)) continue;
       if (!(await isAccountPeer(deviceHex))) continue;
       devices += 1;
-      // Each device is offered concurrently: a pairing to a device that is not there waits out its own handshake, which must not hold up the others.
       offers.push(
         (async () => {
           for (const frame of frames) {
@@ -248,47 +292,39 @@ export async function announceAccountLedger(
   await Promise.all(offers);
 
   return {
-    reached: sent > 0 || (frames.length === 0 && devices > 0),
+    reached: generatedCore.ledgerOfferRoundReached(
+      sent,
+      frames.length,
+      devices,
+    ),
     localHeads,
   };
 }
 
+/** Collaborators supplied to `DataFrameRouter`. */
 export interface DataFrameRouterDeps {
   dataStorage: KeyValueStorage | undefined;
   /** Absent for a transport with no account ledger. */
   account: Readonly<AccountReplication> | undefined;
-  /** The transport's own trusted sessions, keyed by device-id hex: the gate every data frame and every announcement passes. */
+  /** The transport's own trusted sessions, keyed by device-id hex. */
   peerSessions: ReadonlyMap<string, unknown>;
   onError: ((error: Error) => void) | undefined;
   /** Absent for a transport that never dials a relay hub. */
   hub: Readonly<HubDataChannel> | undefined;
-  /** How often the account ledger is offered to peers: the transport's own re-advertise cadence. */
+  /** How often the account ledger is offered to peers. */
   announceIntervalMs: number;
 }
 
-/** WireMeshTransport's core/data state and dispatch, split out under the repo's max-lines cap: the connection each peer's frames arrive on, routing of every data frame received, the mechanical send primitive, and the periodic offer of the account ledger's writer logs, and the same exchange with a device met only through the relay hub. */
+/** Stateful core/data connection table, routing incoming frames and periodically offering account ledger logs. */
 export class DataFrameRouter {
-  /** Backs this side's own responder for an incoming data-have, data-request or data-entries frame about any log other than the account ledger's (agent-comms#50's P5 integration). When undefined, such frames are dropped; the account ledger's are routed either way. For those logs, deciding when to proactively call sendDataFrame at all (the catch-up policy: which peers' logs to track, when to send an initial data-have) stays the caller's business and this field only backs the mechanical parts (answering a have or request, storing entries); the account ledger's own offers are the router's, sent every announceIntervalMs. */
+  private readonly registry = new generatedCore.WasmDataConnectionRegistry();
+  private readonly connToId = new WeakMap<Readonly<Connection>, number>();
+  private readonly idToConn = new Map<number, Readonly<Connection>>();
+  private readonly sessionToId = new WeakMap<object, number>();
+  private nextId = 1;
   private readonly dataStorage: KeyValueStorage | undefined;
-
-  /** Every peer this side has ever received a frame from, keyed by device-id hex, tracking the raw wire-mesh-core Connection each frame arrived on: what sendDataFrame needs, since neither AcceptedMeshSession nor MeshSession exposes a generic "send an arbitrary frame" method the way the raw Connection itself does. Registered eagerly on the very first frame from a connection (including one still in quarantine, e.g. before connect_request approval) so a later sendDataFrame call can reach it; routeDataFrame's own trust gate (peerSessions.has) is what actually decides whether to act on anything received this way, not this map. */
-  private readonly connectionsByPeer = new Map<string, Connection>();
-
-  /** The raw connection each live session runs over, so ending a session releases exactly the connection it held in connectionsByPeer and not a newer one a later session of the same peer has put there. */
-  private readonly connectionsBySession = new WeakMap<object, Connection>();
-
-  /** The connections whose sessions are open or opening, which are the only ones a frame may record in connectionsByPeer. */
-  private readonly admitted = new WeakSet<Connection>();
-
-  /** The live sessions of each peer, so ending one hands the peer's entry to another that is still open. */
-  private readonly sessionsByPeer = new Map<string, Set<object>>();
-
-  private announceInterval: ReturnType<typeof setInterval> | undefined;
-
-  /** What each peer says the account's writer logs reach, and the rounds this side has stayed behind it. Undefined for a transport with no account ledger. */
   private readonly gaps: LedgerGapTracker | undefined;
-
-  /** Whether an announcement round is still running, so a round slowed by an unreachable hub peer is not stacked on by the next tick. */
+  private announceInterval: ReturnType<typeof setInterval> | undefined;
   private announcing = false;
 
   constructor(private readonly deps: Readonly<DataFrameRouterDeps>) {
@@ -296,7 +332,9 @@ export class DataFrameRouter {
     const { account } = deps;
     if (account === undefined) return;
     const gaps = new LedgerGapTracker({
-      request: async (source, frame) => this.requestFrom(source, frame),
+      request: async (source, frame) => {
+        await this.requestFrom(source, frame);
+      },
       isLive: (source) =>
         deps.peerSessions.has(source) ||
         (deps.hub?.peers().includes(source) ?? false),
@@ -314,7 +352,7 @@ export class DataFrameRouter {
         );
       };
       announceAccountLedger({
-        connectionsByPeer: this.connectionsByPeer,
+        connectionsByPeer: this.activeConnectionsMap(),
         account,
         hub: deps.hub,
         peerSessions: deps.peerSessions,
@@ -331,13 +369,51 @@ export class DataFrameRouter {
     this.announceInterval.unref();
   }
 
+  private idOfConn(connection: Readonly<Connection>): number {
+    const existing = this.connToId.get(connection);
+    if (existing !== undefined) {
+      this.idToConn.set(existing, connection);
+      return existing;
+    }
+    const id = this.nextId;
+    this.nextId += 1;
+    this.connToId.set(connection, id);
+    this.idToConn.set(id, connection);
+    return id;
+  }
+
+  private idOfSession(session: object): number {
+    const existing = this.sessionToId.get(session);
+    if (existing !== undefined) return existing;
+    const id = this.nextId;
+    this.nextId += 1;
+    this.sessionToId.set(session, id);
+    return id;
+  }
+
+  private activeConnectionsMap(): Map<string, Readonly<Connection>> {
+    const out = new Map<string, Readonly<Connection>>();
+    for (const [peerHex, cid] of this.registry.activePeers()) {
+      const conn = this.idToConn.get(cid);
+      if (conn !== undefined) out.set(peerHex, conn);
+    }
+    return out;
+  }
+
   /** Sends a data-request to one source, over its direct session when it has one and through the relay hub otherwise. */
   private async requestFrom(
     source: string,
     frame: Readonly<DataRequestFrame>,
   ): Promise<void> {
-    const connection = this.connectionsByPeer.get(source);
-    if (connection !== undefined && this.deps.peerSessions.has(source)) {
+    const cid = this.registry.activeConnection(source);
+    const connection = cid === undefined ? undefined : this.idToConn.get(cid);
+    const route = generatedCore.planRequestFrom(
+      connection !== undefined,
+      this.deps.peerSessions.has(source),
+      this.deps.hub !== undefined,
+      source,
+    );
+    if (route === "direct" && connection !== undefined) {
       await connection.send(frame);
       return;
     }
@@ -347,17 +423,18 @@ export class DataFrameRouter {
     await this.deps.hub.send(source, frame);
   }
 
-  /** The account ledger's logs this side has stayed behind for several rounds, for whoami. Empty when there is no account ledger. */
+  /** The account ledger's logs this side has stayed behind for several rounds, for whoami. */
   stalledLogs(): StalledLedgerLog[] {
     return this.gaps?.stalled() ?? [];
   }
 
-  /** Runs `open`, which makes the session of `connection`, with the connection admitted from the start since the peer's first frames can arrive while the session is being opened, and forgets it again when the session never opens. */
+  /** Runs `open` with `connection` admitted from the start, forgetting it again if opening fails. */
   async admitting<T>(
-    connection: Connection,
+    connection: Readonly<Connection>,
     open: () => Promise<T>,
   ): Promise<T> {
-    this.admitted.add(connection);
+    const cid = this.idOfConn(connection);
+    this.registry.admitConnection(cid);
     try {
       return await open();
     } catch (error) {
@@ -367,77 +444,70 @@ export class DataFrameRouter {
   }
 
   /** Stops recording frames of a connection whose session was opened and is not kept. */
-  forget(connection: Connection): void {
-    this.admitted.delete(connection);
-    // What a frame recorded while the session was opening goes too, since no release will come for a session that never bound.
-    for (const [peer, held] of this.connectionsByPeer) {
-      if (held === connection) this.connectionsByPeer.delete(peer);
+  forget(connection: Readonly<Connection>): void {
+    const cid = this.connToId.get(connection);
+    if (cid === undefined) return;
+    if (this.registry.forgetConnection(cid)) {
+      this.idToConn.delete(cid);
     }
   }
 
   /** Releases what `session` held, for a session whose connection names a device. */
-  releaseOf(session: object, connection: Connection): void {
+  releaseOf(session: object, connection: Readonly<Connection>): void {
     if (connection.peerDeviceId === undefined) return;
     this.release(session, deviceIdToHex(connection.peerDeviceId));
   }
 
-  /** Records the connection a session runs over, for release. A peer can have several live sessions (one dialled, one accepted), so each peer's sessions are kept in the order they began. */
-  bind(session: object, connection: Connection): void {
-    this.connectionsBySession.set(session, connection);
-    this.admitted.add(connection);
+  /** Records the connection a session runs over, for release. */
+  bind(session: object, connection: Readonly<Connection>): void {
+    const sid = this.idOfSession(session);
+    const cid = this.idOfConn(connection);
     const peerId = connection.peerDeviceId;
-    if (peerId === undefined) return;
-    const hex = deviceIdToHex(peerId);
-    const sessions = this.sessionsByPeer.get(hex) ?? new Set<object>();
-    sessions.add(session);
-    this.sessionsByPeer.set(hex, sessions);
+    const hex = peerId === undefined ? undefined : deviceIdToHex(peerId);
+    this.registry.bind(sid, cid, hex);
   }
 
-  /** Releases what a session that has ended held. The peer's entry in connectionsByPeer is dropped when it was this session's connection and the peer has no other live session, and handed to the peer's latest remaining session when it has one, so the ledger can still be offered over a connection that is open. An entry that already names a newer connection is left alone. Without it every peer this side ever heard from stays in the map, with its closed socket and buffers, for the life of the process. */
+  /** Releases what a session that has ended held, handing over to the peer's latest remaining open session or freeing the connection. */
   release(session: object, peerDeviceHex: string): void {
-    const connection = this.connectionsBySession.get(session);
-    this.connectionsBySession.delete(session);
-    if (connection !== undefined) this.admitted.delete(connection);
-    const sessions = this.sessionsByPeer.get(peerDeviceHex);
-    sessions?.delete(session);
-    if (sessions?.size === 0) this.sessionsByPeer.delete(peerDeviceHex);
-    if (
-      connection === undefined ||
-      this.connectionsByPeer.get(peerDeviceHex) !== connection
-    ) {
-      return;
+    const sid = this.sessionToId.get(session);
+    if (sid === undefined) return;
+    this.sessionToId.delete(session);
+    const droppedCid = this.registry.release(sid, peerDeviceHex);
+    if (droppedCid !== undefined) {
+      this.idToConn.delete(droppedCid);
     }
-    const remaining = sessions === undefined ? [] : [...sessions];
-    const latest = remaining.at(-1);
-    const next =
-      latest === undefined ? undefined : this.connectionsBySession.get(latest);
-    if (next === undefined) this.connectionsByPeer.delete(peerDeviceHex);
-    else this.connectionsByPeer.set(peerDeviceHex, next);
   }
 
   /** How many peers have a connection held for sending ledger frames on. */
   get heldConnections(): number {
-    return this.connectionsByPeer.size;
+    return this.registry.heldConnections();
   }
 
   /** See routeDataFrame. */
   async route(connection: Readonly<Connection>, frame: Frame): Promise<void> {
-    await routeDataFrame(
+    const peerDeviceId = connection.peerDeviceId;
+    if (peerDeviceId === undefined) return;
+    const deviceIdHex = deviceIdToHex(peerDeviceId);
+    const cid = this.connToId.get(connection);
+    if (cid === undefined) return;
+    if (!this.registry.recordIncomingConnection(cid, deviceIdHex)) return;
+    await dispatchDirectFrame(
       {
-        connectionsByPeer: this.connectionsByPeer,
-        isAdmitted: (candidate) => this.admitted.has(candidate),
         dataStorage: this.dataStorage,
         account: this.deps.account,
-        peerSessions: this.deps.peerSessions,
         gaps: this.gaps,
         onError: this.deps.onError,
       },
-      connection,
+      {
+        connection,
+        deviceIdHex,
+        hasPeerSession: this.deps.peerSessions.has(deviceIdHex),
+      },
       frame,
     );
   }
 
-  /** See routeRelayedDataFrame. An arrow property, so the transport can hand it to the hub session as a callback. */
+  /** See routeRelayedDataFrame. */
   readonly routeRelayed = async (
     fromDeviceHex: string,
     frame: Readonly<DataDomainFrame>,
@@ -454,21 +524,20 @@ export class DataFrameRouter {
     );
   };
 
-  /** Sends one frame on the connection peerDeviceHex's frames last arrived on. Throws if none has arrived from it yet. */
+  /** Sends one frame on the connection `peerDeviceHex`'s frames last arrived on. */
   async send(
     peerDeviceHex: string,
     frame: Readonly<DataHaveFrame> | Readonly<DataRequestFrame>,
   ): Promise<void> {
-    const connection = this.connectionsByPeer.get(peerDeviceHex);
+    const cid = this.registry.activeConnection(peerDeviceHex);
+    const connection = cid === undefined ? undefined : this.idToConn.get(cid);
     if (connection === undefined) {
-      throw new Error(
-        `WireMeshTransport: no live connection for peer ${peerDeviceHex}`,
-      );
+      throw new Error(generatedCore.noLiveConnectionError(peerDeviceHex));
     }
     await connection.send(frame);
   }
 
-  /** Stops offering the account ledger. A router that never started offering it has no timer to clear. */
+  /** Stops offering the account ledger. */
   stop(): void {
     if (this.announceInterval === undefined) return;
     clearInterval(this.announceInterval);

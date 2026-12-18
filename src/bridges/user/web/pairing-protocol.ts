@@ -1,23 +1,14 @@
 /**
- * What the hosted dashboard and the bridge agree on for pairing (web-pairing.ts describes the design): the fragment parameter the pairing page hands the secret over in, the paths and subprotocols of the proof exchange, the shape of its messages, and the bytes each side keys its proof over. Shared by the Node server and the browser frontend, so it imports nothing from either.
+ * What the hosted dashboard and the bridge agree on for pairing (web-pairing.ts describes the design): the fragment parameter the pairing page hands the secret over in, the path of the proof exchange, the shape of its messages, and the bytes each side keys its proof over. Shared by the Node server and the browser frontend, so it imports nothing from either.
  *
- * The secret never crosses a socket. Before the dashboard sends anything to a listener it asks the listener to prove it holds the secret, and only then proves it holds it too (see `proofInput`); the bridge answers with a single-use ticket that admits one mesh socket.
+ * The secret never crosses a socket. Before the dashboard sends anything to a listener it asks the listener to prove it holds the secret, and only then proves it holds it too (see `proofInput`); the bridge answers with a single-use ticket that admits one event stream (`GET /api/events`, the ticket in its `x-agent-comms-ticket` header), and that stream hands back the session the dashboard presents on its actions and reads while the stream stays open.
  */
 
 /** The name of the fragment parameter the pairing page opens the dashboard with. */
 export const PAIRING_FRAGMENT_PARAM = "pair";
 
-/** The path of the mesh socket the dashboard's own traffic runs over. */
-export const MESH_PATH = "/ws/mesh";
-
 /** The path of the socket the proof exchange runs over. It carries nothing but the exchange, and a page of the hosted origin may open it without a ticket. */
 export const HELLO_PATH = "/ws/hello";
-
-/** The subprotocol a server selects for every mesh upgrade that offers the dashboard's protocols, so the offered ticket is never echoed back. */
-export const MESH_SUBPROTOCOL = "agent-comms";
-
-/** The prefix of the subprotocol that carries a ticket on a mesh upgrade, because the browser's WebSocket API cannot set headers and a query string would put the ticket in logs and history. */
-export const TICKET_SUBPROTOCOL_PREFIX = "agent-comms-ticket.";
 
 /** What a secret looks like: exactly 32 bytes in lower-case hex. */
 export const PAIRING_SECRET_PATTERN = /^[0-9a-f]{64}$/;
@@ -50,7 +41,7 @@ export interface HelloAuth {
   proof: string;
 }
 
-/** The bridge's last message: the single-use ticket for one mesh socket. */
+/** The bridge's last message: the single-use ticket for one event stream. */
 export interface HelloTicket {
   type: "ticket";
   ticket: string;
@@ -112,11 +103,4 @@ export function proofInput(
   return new TextEncoder().encode(
     [role, clientNonce, bridgeNonce, String(port)].join("\0"),
   );
-}
-
-/** The subprotocols the dashboard offers when it opens a mesh socket: the fixed one, and the one carrying its ticket when it has one. */
-export function meshSocketProtocols(ticket: string | undefined): string[] {
-  return ticket === undefined
-    ? [MESH_SUBPROTOCOL]
-    : [MESH_SUBPROTOCOL, `${TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
 }

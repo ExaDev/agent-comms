@@ -2,6 +2,11 @@
  * ConnectionApproval — inbound mesh-connection admission: queues a connection_request for the owning agent to accept/reject, and the accept/reject/list/connectToRemote/startDataServerOnly operations around it. Split out of mesh-store.ts to reduce it under the repo's max-lines cap. Owns pendingInboundConnections exclusively -- nothing outside this class ever reads or writes it.
  */
 
+import {
+  WasmConnectionApproval,
+  buildConnectToRemote,
+  buildSelfPeerInfo,
+} from "../../generated/core.js";
 import type { DeliveryEngine } from "./delivery-engine.js";
 import type { ConnectionHandle, MeshTransport } from "./transport.js";
 import type { AgentIdentity, DeliveryEvent } from "./types.js";
@@ -21,10 +26,7 @@ export interface ConnectionApprovalDeps {
 }
 
 export class ConnectionApproval {
-  private readonly pendingInboundConnections = new Map<
-    string,
-    { peerId: string; dataPort: number; name: string; fingerprint: string }
-  >();
+  private readonly pendingInboundConnections = new WasmConnectionApproval();
 
   constructor(private readonly deps: ConnectionApprovalDeps) {}
 
@@ -37,23 +39,11 @@ export class ConnectionApproval {
       fingerprint: string;
     }>,
   ): void {
-    this.pendingInboundConnections.set(handle.id, {
-      peerId: request.peerId,
-      dataPort: request.dataPort,
-      name: request.name,
-      fingerprint: request.fingerprint,
-    });
-
     // Deliver connection_request event to the owning agent
-    const connectionId = handle.id;
-    const event: DeliveryEvent = {
-      type: "connection_request",
-      connectionId,
-      peerId: request.peerId,
-      dataPort: request.dataPort,
-      name: request.name,
-      fingerprint: request.fingerprint,
-    };
+    const event = this.pendingInboundConnections.handleConnectionRequest(
+      handle.id,
+      request,
+    );
     const peerId = this.deps.getPeerId();
     this.deps.queueDelivery(peerId, event);
     const onDelivery = this.deps.getOnDelivery();
@@ -64,22 +54,14 @@ export class ConnectionApproval {
 
   /** Accept a pending inbound connection. */
   async acceptConnection(connectionId: string): Promise<void> {
-    const pending = this.pendingInboundConnections.get(connectionId);
-    if (!pending) {
-      throw new Error(`No pending connection ${connectionId}`);
-    }
-    this.pendingInboundConnections.delete(connectionId);
+    this.pendingInboundConnections.acceptConnection(connectionId);
     const handle: ConnectionHandle = { id: connectionId };
     await this.deps.requireTransport().acceptConnection(handle);
   }
 
   /** Reject a pending inbound connection. */
   async rejectConnection(connectionId: string, reason: string): Promise<void> {
-    const pending = this.pendingInboundConnections.get(connectionId);
-    if (!pending) {
-      throw new Error(`No pending connection ${connectionId}`);
-    }
-    this.pendingInboundConnections.delete(connectionId);
+    this.pendingInboundConnections.rejectConnection(connectionId);
     const handle: ConnectionHandle = { id: connectionId };
     await this.deps.requireTransport().rejectConnection(handle, reason);
   }
@@ -92,10 +74,7 @@ export class ConnectionApproval {
     name: string;
     fingerprint: string;
   }[] {
-    return [...this.pendingInboundConnections.entries()].map(([id, info]) => ({
-      connectionId: id,
-      ...info,
-    }));
+    return this.pendingInboundConnections.listPendingConnections();
   }
 
   /** Initiate an outbound connection to a remote coordinator requiring approval. Fires the connect_request and returns immediately. The connection completes asynchronously when the coordinator accepts or rejects. `host` is either a hostname (TLS-dialled with `port`) or a ws:// / wss:// URL (WebSocket-dialled to a hub such as mesh.exadev.io; the port is ignored). */
@@ -105,14 +84,15 @@ export class ConnectionApproval {
     // Fire-and-forget: don't await the full approval handshake. The coordinator will either accept (triggering normal introduction flow) or reject (closing the socket). Handle rejection to avoid unhandled rejection.
     this.deps
       .requireTransport()
-      .connectToRemote({
-        host,
-        port,
-        peerId,
-        dataPort: this.deps.requireTransport().dataPort,
-        name: agent?.name ?? "",
-        fingerprint: "",
-      })
+      .connectToRemote(
+        buildConnectToRemote(
+          host,
+          port,
+          peerId,
+          this.deps.requireTransport().dataPort,
+          agent?.name,
+        ),
+      )
       .catch(() => {
         // Rejection is expected when the coordinator denies the connection. Log silently — the calling tool already returned success.
       });
@@ -124,11 +104,14 @@ export class ConnectionApproval {
   async startDataServerOnly(): Promise<void> {
     await this.deps.requireTransport().startDataServer();
     const peerId = this.deps.getPeerId();
-    this.deps.peerInfo.set(peerId, {
-      id: peerId,
-      port: this.deps.requireTransport().dataPort,
-      startedAt: this.deps.startedAt,
-    });
+    this.deps.peerInfo.set(
+      peerId,
+      buildSelfPeerInfo(
+        peerId,
+        this.deps.requireTransport().dataPort,
+        this.deps.startedAt,
+      ),
+    );
     this.deps.requireTransport().unref();
   }
 }

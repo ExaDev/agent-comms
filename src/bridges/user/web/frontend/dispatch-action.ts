@@ -1,28 +1,57 @@
 /**
- * Maps a legacy flat action object (`{action: "send", target, content}`, matching the browser Action union in types.ts) onto a call against the matching named oRPC procedure.
+ * Maps a flat action object (`{action: "send", target, content}`, matching the browser Action union in types.ts) onto a call against the matching named procedure of the worker's tab contract (tab-contract.ts).
  *
- * Generic over any client built from a contract that includes meshContract's own 13 action procedures -- both mesh-worker.ts's upstream client (MeshOrpcClient, built from the real server's meshContract) and mesh-client.ts's own client (built from tab-contract.ts's TabContract, which spreads meshContract's procedures verbatim) satisfy this structurally, so the same mapping serves both call sites instead of being hand-duplicated a second time.
+ * The worker's own upstream needs no mapping: it posts the flat object to the bridge's `POST /api/action`, whose dispatcher does this same mapping on the server.
  */
 
-import type { ContractRouterClient } from "@orpc/contract";
-import type { meshContract, ActionResult } from "../contract.js";
+import type { ActionResult } from "../contract.js";
 
-export type ActionDispatchClient = Pick<
-  ContractRouterClient<typeof meshContract>,
-  | "send"
-  | "dm"
-  | "joinRoom"
-  | "leaveRoom"
-  | "createRoom"
-  | "listRooms"
-  | "listAgents"
-  | "readRoom"
-  | "destroyRoom"
-  | "invite"
-  | "declineInvite"
-  | "kick"
-  | "renameAgent"
->;
+type RoomType = "public" | "private" | "secret";
+
+/** The thirteen action procedures, as any client of tab-contract.ts has them. */
+export interface ActionDispatchClient {
+  send: (
+    input: Readonly<{ target: string; content: string }>,
+  ) => Promise<ActionResult>;
+  dm: (
+    input: Readonly<{ target: string; content: string }>,
+  ) => Promise<ActionResult>;
+  joinRoom: (input: Readonly<{ room: string }>) => Promise<ActionResult>;
+  leaveRoom: (
+    input: Readonly<{ room?: string | undefined }>,
+  ) => Promise<ActionResult>;
+  createRoom: (
+    input: Readonly<{
+      name: string;
+      type: RoomType;
+      description?: string | undefined;
+    }>,
+  ) => Promise<ActionResult>;
+  listRooms: (input: Readonly<Record<string, never>>) => Promise<ActionResult>;
+  listAgents: (input: Readonly<Record<string, never>>) => Promise<ActionResult>;
+  readRoom: (
+    input: Readonly<{ room?: string | undefined }>,
+  ) => Promise<ActionResult>;
+  destroyRoom: (input: Readonly<{ room: string }>) => Promise<ActionResult>;
+  invite: (
+    input: Readonly<{ room: string; agent: string }>,
+  ) => Promise<ActionResult>;
+  declineInvite: (
+    input: Readonly<{
+      room: string;
+      reason: string;
+    }>,
+  ) => Promise<ActionResult>;
+  kick: (
+    input: Readonly<{ room: string; agent: string }>,
+  ) => Promise<ActionResult>;
+  renameAgent: (
+    input: Readonly<{
+      agent: string;
+      name: string;
+    }>,
+  ) => Promise<ActionResult>;
+}
 
 export async function dispatchAction(
   client: Readonly<ActionDispatchClient>,

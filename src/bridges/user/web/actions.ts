@@ -1,7 +1,7 @@
 /**
- * Plain action functions -- one per browser-facing action, extracted from server.ts's executeAction switch so both the legacy /api/action REST dispatcher and the new oRPC router call the same implementation instead of two copies drifting apart.
+ * Plain action functions and dispatcher -- one per browser-facing action, shared by `POST /api/action` and tests.
  *
- * Each function preserves executeAction's exact prior validation behaviour (empty string treated the same as missing) even though the oRPC contract's own Zod schemas already enforce presence and type -- the contract validates shape, these functions still validate the same business rules the REST path has always enforced.
+ * Each function treats empty strings the same as missing values to keep validation consistent across every dashboard action.
  */
 
 import type { ChatController } from "../controller.js";
@@ -127,4 +127,87 @@ export async function renameAgentAction(
     return { content: "Missing agent or name", isError: true };
   }
   return controller.renameAgent(input.agent, input.name);
+}
+
+function getString(
+  params: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const value = params[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function getRoomType(
+  params: Readonly<Record<string, unknown>>,
+  key: string,
+): "public" | "private" | "secret" | undefined {
+  const value = params[key];
+  if (value === "public" || value === "private" || value === "secret") {
+    return value;
+  }
+  return undefined;
+}
+
+export async function executeAction(
+  controller: ChatController,
+  params: Readonly<Record<string, unknown>>,
+): Promise<ActionResult> {
+  const action = params.action;
+
+  switch (action) {
+    case "send":
+      return sendAction(controller, {
+        target: getString(params, "target") ?? "",
+        content: getString(params, "content") ?? "",
+      });
+    case "dm":
+      return dmAction(controller, {
+        target: getString(params, "target") ?? "",
+        content: getString(params, "content") ?? "",
+      });
+    case "join_room":
+      return joinRoomAction(controller, {
+        room: getString(params, "room") ?? "",
+      });
+    case "leave_room":
+      return leaveRoomAction(controller, { room: getString(params, "room") });
+    case "create_room":
+      return createRoomAction(controller, {
+        name: getString(params, "name") ?? "",
+        type: getRoomType(params, "type") ?? "public",
+        description: getString(params, "description"),
+      });
+    case "list_rooms":
+      return listRoomsAction(controller);
+    case "list_agents":
+      return listAgentsAction(controller);
+    case "read_room":
+      return readRoomAction(controller, { room: getString(params, "room") });
+    case "destroy_room":
+      return destroyRoomAction(controller, {
+        room: getString(params, "room") ?? "",
+      });
+    case "invite":
+      return inviteAction(controller, {
+        room: getString(params, "room") ?? "",
+        agent: getString(params, "agent") ?? "",
+      });
+    case "decline_invite":
+      return declineInviteAction(controller, {
+        room: getString(params, "room") ?? "",
+        reason: getString(params, "reason") ?? "",
+      });
+    case "kick":
+      return kickAction(controller, {
+        room: getString(params, "room") ?? "",
+        agent: getString(params, "agent") ?? "",
+      });
+    case "rename_agent":
+      return renameAgentAction(controller, {
+        agent: getString(params, "agent") ?? "",
+        name: getString(params, "name") ?? "",
+      });
+    default:
+      return { content: `Unknown action: ${String(action)}`, isError: true };
+  }
 }

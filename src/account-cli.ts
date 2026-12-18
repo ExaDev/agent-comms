@@ -2,26 +2,14 @@
  * `agent-comms account <export|import|invite|join>` (agent-comms#344): the deliberate, consented ways the account key that lets one user principal span machines leaves or reaches a machine. Export and import carry the key as a passphrase-sealed bundle (account-bundle.ts), written to a new owner-only file and never printed; the passphrase comes from AGENT_COMMS_ACCOUNT_PASSPHRASE when set, else from a prompt that does not echo. Invite and join carry it over the mesh (account-join-cli.ts). All four are commands a person runs, never agent_comms tool actions, so nothing an agent is told can move the account and no key or invite lands in an agent's transcript.
  */
 
-import * as fs from "node:fs";
-import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import {
   inviteToAccount,
   joinAccount,
   type AccountCliStore,
 } from "./account-join-cli.js";
-import { openAccountBundle, sealAccountBundle } from "./core/account-bundle.js";
-import {
-  importAccountKey,
-  loadOrCreateUserIdentity,
-  readAccountContents,
-  type UserIdentityOptions,
-} from "./core/user-identity.js";
 
 /** Where a script supplies the passphrase instead of typing it. */
 export const ACCOUNT_PASSPHRASE_ENV = "AGENT_COMMS_ACCOUNT_PASSPHRASE";
-
-/** A bundle holds the account key, so its file is readable by its owner alone. */
-const BUNDLE_FILE_MODE = 0o600;
 
 export const ACCOUNT_USAGE = [
   "Usage: agent-comms account export <file>",
@@ -42,28 +30,10 @@ export interface AccountCliIo {
   openStore: () => Promise<AccountCliStore>;
 }
 
-async function passphrase(
-  io: Readonly<AccountCliIo>,
-  confirm: boolean,
-): Promise<string> {
-  const fromEnv = io.env[ACCOUNT_PASSPHRASE_ENV];
-  if (fromEnv !== undefined) return fromEnv;
-  const first = await io.readSecret("Account bundle passphrase: ");
-  if (!confirm) return first;
-  const second = await io.readSecret("Repeat the passphrase: ");
-  if (first !== second) throw new Error("The passphrases do not match");
-  return first;
-}
-
-function principalOf(identity: Readonly<{ deviceId: Uint8Array }>): string {
-  return deviceIdToHex(Uint8Array.from(identity.deviceId));
-}
-
-/** Runs one `account` subcommand. Throws with a message fit to show the person on any failure: an unknown subcommand or option, a file that already exists (an export never overwrites), a weak or wrong passphrase, a file that is not a bundle, or an invite that is malformed or refused. */
+/** Runs one `account` subcommand (`invite`/`join`; `export`/`import` run natively via host-node.mjs). */
 export async function runAccountCommand(
   args: readonly string[],
   io: Readonly<AccountCliIo>,
-  userIdentityOptions: Readonly<UserIdentityOptions> = {},
 ): Promise<void> {
   const [subcommand, ...rest] = args;
   if (subcommand === "invite") {
@@ -74,41 +44,10 @@ export async function runAccountCommand(
     await joinAccount(rest, io);
     return;
   }
-  const [file, ...extra] = rest;
-  if (file === undefined || extra.length > 0) throw new Error(ACCOUNT_USAGE);
-  if (subcommand === "export") {
-    const identity = loadOrCreateUserIdentity(userIdentityOptions);
-    const bundle = sealAccountBundle(
-      readAccountContents(userIdentityOptions),
-      await passphrase(io, true),
+  if (subcommand === "export" || subcommand === "import") {
+    throw new Error(
+      `Account ${subcommand} runs via the native binary entrypoint (host-node.mjs).`,
     );
-    fs.writeFileSync(file, `${bundle}\n`, {
-      encoding: "utf-8",
-      mode: BUNDLE_FILE_MODE,
-      flag: "wx",
-    });
-    io.log(
-      `Exported account ${principalOf(identity)} to ${file}. Anyone with this file and its passphrase holds the account; import it on your other machine with \`agent-comms account import ${file}\`, then delete it.`,
-    );
-    return;
-  }
-  if (subcommand === "import") {
-    const contents = openAccountBundle(
-      fs.readFileSync(file, "utf-8"),
-      await passphrase(io, false),
-    );
-    const { identity, replacedFile } = await importAccountKey(
-      userIdentityOptions,
-      contents,
-    );
-    io.log(`This machine now holds account ${principalOf(identity)}.`);
-    if (replacedFile !== undefined) {
-      io.log(
-        `The account it held before was moved to ${replacedFile}; it is still the only key that can revoke what that account issued.`,
-      );
-    }
-    io.log("Restart running agent-comms bridges so they use it.");
-    return;
   }
   throw new Error(ACCOUNT_USAGE);
 }

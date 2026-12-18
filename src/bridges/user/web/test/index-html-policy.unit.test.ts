@@ -40,7 +40,7 @@ describe("the dashboard page's content security policy", () => {
   it("states exactly the directives and sources the page needs, and no others", () => {
     expect(Object.fromEntries(policy)).toEqual({
       "default-src": ["'none'"],
-      "script-src": ["'self'"],
+      "script-src": ["'self'", "'wasm-unsafe-eval'"],
       "style-src": ["'self'", "'unsafe-inline'"],
       "img-src": ["'self'", "data:"],
       "connect-src": [
@@ -59,7 +59,7 @@ describe("the dashboard page's content security policy", () => {
 
   it("denies everything by default and allows script only from the page's own origin", () => {
     expect(policy.get("default-src")).toEqual(["'none'"]);
-    expect(policy.get("script-src")).toEqual(["'self'"]);
+    expect(policy.get("script-src")).toEqual(["'self'", "'wasm-unsafe-eval'"]);
   });
 
   it("lets a connection reach only the page's own origin or a bridge on this machine", () => {
@@ -80,7 +80,6 @@ describe("the dashboard page's content security policy", () => {
         expect(source, `${name} ${source}`).not.toBe("*");
         expect(source, `${name} ${source}`).not.toBe("https:");
         expect(source, `${name} ${source}`).not.toBe("'unsafe-eval'");
-        expect(source, `${name} ${source}`).not.toBe("'wasm-unsafe-eval'");
       }
     }
   });

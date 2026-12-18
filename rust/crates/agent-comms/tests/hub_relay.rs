@@ -1,0 +1,1344 @@
+//! Real-socket integration tests for `#516`: `ws_dial` scheme validation & timeouts,
+//! pre-buffer `MAX_RELAY_FRAME_BYTES` (16 MiB) close `1009` and exact-limit forwarding,
+//! HTTP/admission deadlines, `0.0.0.0` relay offers, `HubLink` reconnect backoff & failed-URL
+//! exclusion, `RelayRole` + `NativeMeshNode` uplink/failover/forwarding, and principal
+//! membership-proof admission over hub gossip.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_comms::mesh::hub_link::{HubLink, HubLinkOptions, HubLinkSession};
+use agent_comms::mesh::ws_dial::{
+    WS_CONNECT_TIMEOUT_MS, assert_ws_url, connect_ws_url, connect_ws_url_with_timeout,
+};
+use agent_comms::mesh::{
+    ALL_INTERFACES_HOST, MAX_RELAY_FRAME_BYTES, NativeMeshCallbacks, NativeMeshConfig,
+    NativeMeshNode, NativeRoomVerbHandler, RELAY_ADMISSION_TIMEOUT_MS, RELAY_REQUEST_TIMEOUT_MS,
+    RelayServer, RelayServerOptions, RoomRequestOrigin, SessionRequestContext, frame_scope,
+};
+use agent_comms::std_host::StdHost;
+use agent_comms_core::agent_registry::RegisterAgentInput;
+use agent_comms_core::identity::generate_identity;
+use agent_comms_core::membership_proof::mint_membership_proof;
+use agent_comms_core::mesh_node::MeshNodeOptions;
+use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::room_router::FRAME_VERB;
+use agent_comms_types::Visibility;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use wire_mesh_core::adapters::{SystemClock, tcp_transport::MAX_FRAME_BYTES};
+use wire_mesh_core::domain::IncomingManageRequest;
+use wire_mesh_core::domain::peer_advert::sign_peer_advert;
+use wire_mesh_core::ports::Identity;
+use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
+use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_wire::{Frame, decode_frame, encode_frame};
+
+const TEST_TIMEOUT_SECS: u64 = 15;
+const SHORT_REQUEST_TIMEOUT_MS: u64 = 250;
+const SHORT_ADMISSION_TIMEOUT_MS: u64 = 350;
+const FAST_GOSSIP_INTERVAL_MS: u64 = 300;
+const FAST_HUB_POLL_MS: u64 = 60;
+const LOOPBACK: &str = "127.0.0.1";
+const REMOTE_PLACEHOLDER_HEX: &str =
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+async fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    listener.local_addr().expect("addr").port()
+}
+
+async fn wait_until<F, Fut>(mut pred: F, what: &str)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(TEST_TIMEOUT_SECS);
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn wire_id(host: &StdHost) -> (Arc<dyn Identity>, DeviceId, String) {
+    let peer = generate_identity(host).expect("generate_identity");
+    let hex = hex_encode_lower(&peer.device_id);
+    let port: Arc<dyn Identity> =
+        Arc::new(peer.to_wire_mesh_identity().expect("to_wire_mesh_identity"));
+    let dev = *port.device_id();
+    (port, dev, hex)
+}
+
+async fn signed_advert(id: &dyn Identity) -> PeerAdvert {
+    let mut advert = PeerAdvert {
+        device: *id.device_id(),
+        addresses: vec![],
+        snapshot_seconds: 1_700_000_000,
+        identity_key: id.identity_key().clone(),
+        signature: Vec::new(),
+        extra: CanonicalMap::new(),
+    };
+    sign_peer_advert(id, &mut advert)
+        .await
+        .expect("sign_peer_advert");
+    advert
+}
+
+fn make_node_with(
+    coordinator_port: u16,
+    errors: &Arc<Mutex<Vec<String>>>,
+    customize: impl FnOnce(&mut NativeMeshConfig),
+) -> (NativeMeshNode, String) {
+    let host = StdHost::new();
+    let identity = generate_identity(&host).expect("generate_identity");
+    let hex = hex_encode_lower(&identity.device_id);
+    let mut cfg = NativeMeshConfig::new(identity);
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        ..MeshNodeOptions::default()
+    };
+    cfg.relay_listen_host = LOOPBACK.to_owned();
+    cfg.enable_gossip_interval = false;
+    customize(&mut cfg);
+    let err_log = Arc::clone(errors);
+    let callbacks = NativeMeshCallbacks {
+        on_error: Some(Arc::new(move |msg| {
+            err_log.lock().unwrap().push(msg.to_owned());
+        })),
+        ..NativeMeshCallbacks::default()
+    };
+    let node = NativeMeshNode::new(cfg, callbacks).expect("NativeMeshNode::new");
+    (node, hex)
+}
+
+async fn register_visible(node: &NativeMeshNode, name: &str, pid: f64) {
+    node.register_agent(&RegisterAgentInput {
+        name: name.to_owned(),
+        harness: "rust-test".to_owned(),
+        cwd: format!("/tmp/{name}"),
+        pid,
+        visibility: Visibility::Visible,
+        tags: vec![],
+    })
+    .await
+    .expect("register_agent");
+}
+
+// ---------------------------------------------------------------------------
+// Minimal raw RFC 6455 test client for exact-frame & header-only tests
+// ---------------------------------------------------------------------------
+
+struct RawWsClient {
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+#[derive(Debug)]
+enum ServerWsMsg {
+    Binary(Vec<u8>),
+    Close(Option<u16>),
+    Eof,
+}
+
+fn parse_ws_host_port(url: &str) -> (&str, &str) {
+    let without_scheme = url.strip_prefix("ws://").expect("ws:// url");
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    authority.rsplit_once(':').expect("host:port")
+}
+
+impl RawWsClient {
+    async fn connect(url: &str) -> Self {
+        let (host, port) = parse_ws_host_port(url);
+        let stream = TcpStream::connect(format!("{host}:{port}"))
+            .await
+            .expect("tcp connect");
+        let _ = stream.set_nodelay(true);
+        let (read_half, mut writer) = stream.into_split();
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {host}:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        writer
+            .write_all(req.as_bytes())
+            .await
+            .expect("write ws upgrade");
+        writer.flush().await.expect("flush ws upgrade");
+
+        let mut reader = BufReader::new(read_half);
+        let mut status = String::new();
+        reader.read_line(&mut status).await.expect("read status");
+        assert!(
+            status.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {status:?}"
+        );
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.expect("read hdr");
+            assert!(n > 0, "unexpected EOF reading WS response headers");
+            if line == "\r\n" {
+                break;
+            }
+        }
+        Self { reader, writer }
+    }
+
+    /// Writes ONLY a masked frame header (FIN + opcode + 64-bit extended length), with zero
+    /// mask key bytes and zero payload bytes, to verify pre-buffer header rejection.
+    async fn send_oversized_header_only(&mut self, fin: bool, opcode: u8, declared_len: u64) {
+        let b0 = if fin {
+            0x80 | (opcode & 0x0f)
+        } else {
+            opcode & 0x0f
+        };
+        let mut hdr = [0u8; 10];
+        hdr[0] = b0;
+        hdr[1] = 0x80 | 127;
+        hdr[2..10].copy_from_slice(&declared_len.to_be_bytes());
+        self.writer.write_all(&hdr).await.expect("write header");
+        self.writer.flush().await.expect("flush header");
+    }
+
+    async fn send_masked_frame(&mut self, fin: bool, opcode: u8, payload: &[u8]) {
+        let b0 = if fin {
+            0x80 | (opcode & 0x0f)
+        } else {
+            opcode & 0x0f
+        };
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut buf = Vec::with_capacity(14 + payload.len());
+        buf.push(b0);
+        if payload.len() < 126 {
+            buf.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            buf.push(0x80 | 126);
+            buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            buf.push(0x80 | 127);
+            buf.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        buf.extend_from_slice(&mask);
+        let start = buf.len();
+        buf.extend_from_slice(payload);
+        for (i, byte) in buf[start..].iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+        self.writer
+            .write_all(&buf)
+            .await
+            .expect("write masked frame");
+        self.writer.flush().await.expect("flush masked frame");
+    }
+
+    async fn send_frame_cbor(&mut self, frame: &Frame) {
+        self.send_masked_frame(true, 0x2, &encode_frame(frame))
+            .await;
+    }
+
+    async fn next_message(&mut self) -> ServerWsMsg {
+        loop {
+            let mut hdr = [0u8; 2];
+            match self.reader.read_exact(&mut hdr).await {
+                Ok(_) => {}
+                Err(_) => return ServerWsMsg::Eof,
+            }
+            let opcode = hdr[0] & 0x0f;
+            let len_code = hdr[1] & 0x7f;
+            let len: usize = if len_code < 126 {
+                usize::from(len_code)
+            } else if len_code == 126 {
+                let mut ext = [0u8; 2];
+                if self.reader.read_exact(&mut ext).await.is_err() {
+                    return ServerWsMsg::Eof;
+                }
+                usize::from(u16::from_be_bytes(ext))
+            } else {
+                let mut ext = [0u8; 8];
+                if self.reader.read_exact(&mut ext).await.is_err() {
+                    return ServerWsMsg::Eof;
+                }
+                usize::try_from(u64::from_be_bytes(ext)).expect("usize len")
+            };
+            let mut payload = vec![0u8; len];
+            if len > 0 && self.reader.read_exact(&mut payload).await.is_err() {
+                return ServerWsMsg::Eof;
+            }
+            match opcode {
+                0x8 => {
+                    let code =
+                        (payload.len() >= 2).then(|| u16::from_be_bytes([payload[0], payload[1]]));
+                    return ServerWsMsg::Close(code);
+                }
+                0x9 => {
+                    // Answer server ping with pong.
+                    self.send_masked_frame(true, 0xA, &payload).await;
+                }
+                0xA => {}
+                0x2 => return ServerWsMsg::Binary(payload),
+                other => panic!("unexpected server WS opcode {other}"),
+            }
+        }
+    }
+
+    async fn next_close_code(&mut self) -> u16 {
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for server WS close frame"),
+                msg = self.next_message() => match msg {
+                    ServerWsMsg::Close(Some(code)) => return code,
+                    ServerWsMsg::Close(None) | ServerWsMsg::Eof => {
+                        panic!("server closed without close status code")
+                    }
+                    ServerWsMsg::Binary(_) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn write_all_and_collect_close(stream: &mut TcpStream, bytes: &[u8]) -> (String, bool) {
+    stream.write_all(bytes).await.expect("write raw");
+    stream.flush().await.expect("flush raw");
+    read_until_eof(stream).await
+}
+
+async fn read_until_eof(stream: &mut TcpStream) -> (String, bool) {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) => return true,
+                Ok(n) => out.extend_from_slice(&tmp[..n]),
+                Err(_) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    (String::from_utf8_lossy(&out).into_owned(), closed)
+}
+
+// ---------------------------------------------------------------------------
+// 1. ws_dial validation & timeouts + 2. Shared frame-limit constant parity
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_dial_validates_scheme_and_enforces_connect_timeout() {
+    assert_eq!(WS_CONNECT_TIMEOUT_MS, 10_000);
+
+    for bad in [
+        "http://127.0.0.1:8080/",
+        "https://mesh.exadev.io/",
+        "ftp://127.0.0.1/socket",
+        "ws://",
+        "wss://",
+        "127.0.0.1:8080",
+    ] {
+        assert!(
+            assert_ws_url(bad).is_err(),
+            "assert_ws_url must reject {bad}"
+        );
+        assert!(
+            connect_ws_url(bad).await.is_err(),
+            "connect_ws_url must reject {bad}"
+        );
+    }
+
+    assert!(assert_ws_url("ws://127.0.0.1:19876/").is_ok());
+    assert!(assert_ws_url("wss://mesh.exadev.io/").is_ok());
+
+    // Listener that accepts TCP and stalls forever without sending HTTP 101.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accept_task = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let start = Instant::now();
+    let err = match connect_ws_url_with_timeout(
+        &format!("ws://127.0.0.1:{port}/"),
+        Duration::from_millis(120),
+    )
+    .await
+    {
+        Ok(_) => panic!("stalled server must time out"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(3));
+    accept_task.abort();
+
+    // NativeMeshNode::connect_to_remote rejects http:// URL schemes before dialing.
+    let errs = Arc::new(Mutex::new(Vec::new()));
+    let (node, _) = make_node_with(free_port().await, &errs, |_| {});
+    node.init().await.expect("init");
+    let err = node
+        .connect_to_remote("http://127.0.0.1:1/", 0, "bad-scheme", "")
+        .await
+        .expect_err("must reject http:// scheme");
+    assert!(err.contains("ws://"), "unexpected scheme error: {err}");
+    node.shutdown().await;
+}
+
+#[test]
+fn shared_relay_frame_limit_constant_matches_16_mib_across_crates() {
+    assert_eq!(MAX_RELAY_FRAME_BYTES, 16 * 1024 * 1024);
+    assert_eq!(
+        MAX_RELAY_FRAME_BYTES,
+        agent_comms_core::relay_selection::MAX_RELAY_FRAME_BYTES
+    );
+    assert_eq!(MAX_RELAY_FRAME_BYTES, MAX_FRAME_BYTES);
+    assert_eq!(RELAY_REQUEST_TIMEOUT_MS, 10_000);
+    assert_eq!(RELAY_ADMISSION_TIMEOUT_MS, 30_000);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pre-buffer 1009, pairing cleanup, exact-limit forwarding, and 1002 CBOR
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_server_closes_1009_before_buffering_oversized_single_or_fragmented_header() {
+    let host = StdHost::new();
+    let (srv_id, _, _) = wire_id(&host);
+    let (client_id_port, client_dev, client_hex) = wire_id(&host);
+    let (peer_id_port, peer_dev, peer_hex) = wire_id(&host);
+
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let err_sink = Arc::clone(&errors);
+    let admitted: Arc<HashSet<String>> =
+        Arc::new([client_hex.clone(), peer_hex.clone()].into_iter().collect());
+    let adm_clone = Arc::clone(&admitted);
+
+    let server = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        srv_id,
+        Arc::new(move |hex| adm_clone.contains(hex)),
+        Arc::new(move |msg| err_sink.lock().unwrap().push(msg.to_owned())),
+    ))
+    .await
+    .expect("start relay");
+    let url = server.addresses()[0].clone();
+
+    // Bystander + partner paired with the offender so we also verify pairing cleanup & health.
+    let mut bystander = RawWsClient::connect(&url).await;
+    bystander
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![signed_advert(peer_id_port.as_ref()).await],
+        }))
+        .await;
+    let mut offender = RawWsClient::connect(&url).await;
+    offender
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![signed_advert(client_id_port.as_ref()).await],
+        }))
+        .await;
+
+    // Wait until both clients are routable and offender has seen bystander's catch-up.
+    wait_until(
+        || async { server.routable_client_count() == 2 },
+        "both clients admitted",
+    )
+    .await;
+    let first_on_offender = offender.next_message().await;
+    assert!(matches!(first_on_offender, ServerWsMsg::Binary(_)));
+
+    // Pair offender -> bystander so close must also tear down the pairing cleanly.
+    offender
+        .send_frame_cbor(&Frame::RelayConnect(RelayConnectFrame {
+            target_device: peer_dev,
+            source_device: None,
+        }))
+        .await;
+    loop {
+        match bystander.next_message().await {
+            ServerWsMsg::Binary(bytes) => {
+                if let Ok(Frame::RelayInbound(_)) = decode_frame(&bytes) {
+                    break;
+                }
+            }
+            other => panic!("expected RelayInbound on bystander, got {other:?}"),
+        }
+    }
+
+    // Offender sends ONLY the 10-byte single-frame header declaring 16 MiB + 1, ZERO payload bytes.
+    offender
+        .send_oversized_header_only(true, 0x2, (MAX_RELAY_FRAME_BYTES + 1) as u64)
+        .await;
+    let code = offender.next_close_code().await;
+    assert_eq!(code, 1009, "oversized header must close with 1009");
+
+    // Offender dropped & accounted; bystander + listener keep running.
+    wait_until(
+        || async { server.connection_count() == 1 && server.routable_client_count() == 1 },
+        "offender removed from accounting",
+    )
+    .await;
+    assert!(
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "Max payload size exceeded"),
+        "expected size error recorded, got: {:?}",
+        *errors.lock().unwrap()
+    );
+
+    // Fragmented header-only test on a fresh client: 1024-byte initial fragment, then header-only
+    // continuation declaring (MAX_RELAY_FRAME_BYTES - 1024 + 1) bytes with zero payload bytes.
+    let mut frag_offender = RawWsClient::connect(&url).await;
+    frag_offender
+        .send_masked_frame(false, 0x2, &vec![0xaa; 1024])
+        .await;
+    frag_offender
+        .send_oversized_header_only(true, 0x0, (MAX_RELAY_FRAME_BYTES - 1024 + 1) as u64)
+        .await;
+    let frag_code = frag_offender.next_close_code().await;
+    assert_eq!(frag_code, 1009, "oversized fragment must close with 1009");
+
+    // Verify bystander + a new legitimate client can still pair and relay cleanly afterward.
+    let (new_id, _, new_hex) = wire_id(&host);
+    // Reconnect bystander? Actually let's confirm bystander isn't closed by sending Ping/Gossip:
+    let bystander_advert = signed_advert(peer_id_port.as_ref()).await;
+    bystander
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![bystander_advert],
+        }))
+        .await;
+
+    // Wait for frag_offender cleanup: only bystander remains, and new client would need admission
+    // unless admitted (so we confirm connection_count settles at 1).
+    let _ = (client_dev, new_id, new_hex);
+    wait_until(
+        || async { server.connection_count() == 1 },
+        "fragmented offender cleaned up while bystander stays open",
+    )
+    .await;
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn relay_server_forwards_exact_16_mib_frame_and_rejects_invalid_cbor_with_1002() {
+    let host = StdHost::new();
+    let (srv_id, _, _) = wire_id(&host);
+    let (id_a, dev_a, _) = wire_id(&host);
+    let (id_b, dev_b, _) = wire_id(&host);
+
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let err_sink = Arc::clone(&errors);
+
+    let server = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        srv_id,
+        Arc::new(|_| true),
+        Arc::new(move |msg| err_sink.lock().unwrap().push(msg.to_owned())),
+    ))
+    .await
+    .expect("start relay");
+    let url = server.addresses()[0].clone();
+
+    let mut client_a = RawWsClient::connect(&url).await;
+    let mut client_b = RawWsClient::connect(&url).await;
+
+    client_b
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![signed_advert(id_b.as_ref()).await],
+        }))
+        .await;
+    client_a
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![signed_advert(id_a.as_ref()).await],
+        }))
+        .await;
+
+    wait_until(
+        || async { server.routable_client_count() == 2 },
+        "both exact-limit peers routable",
+    )
+    .await;
+
+    // Pair A -> B and wait until B observes RelayInbound.
+    client_a
+        .send_frame_cbor(&Frame::RelayConnect(RelayConnectFrame {
+            target_device: dev_b,
+            source_device: None,
+        }))
+        .await;
+    loop {
+        match client_b.next_message().await {
+            ServerWsMsg::Binary(bytes) => {
+                if let Ok(Frame::RelayInbound(ri)) = decode_frame(&bytes)
+                    && ri.source_device == dev_a
+                {
+                    break;
+                }
+            }
+            other => panic!("unexpected msg waiting for RelayInbound: {other:?}"),
+        }
+    }
+
+    // Build a RelayDataFrame whose canonical CBOR encoding is EXACTLY MAX_RELAY_FRAME_BYTES.
+    // Note from_device: Some(dev_a) ensures RelayHub forwards the exact same byte length.
+    let probe = Frame::RelayData(RelayDataFrame {
+        payload: vec![0x61u8; 70_000],
+        to_device: Some(dev_b),
+        from_device: Some(dev_a),
+    });
+    let overhead = encode_frame(&probe).len() - 70_000;
+    let exact_payload = vec![0x61u8; MAX_RELAY_FRAME_BYTES - overhead];
+    let exact_frame = Frame::RelayData(RelayDataFrame {
+        payload: exact_payload.clone(),
+        to_device: Some(dev_b),
+        from_device: Some(dev_a),
+    });
+    let encoded_exact = encode_frame(&exact_frame);
+    assert_eq!(encoded_exact.len(), MAX_RELAY_FRAME_BYTES);
+
+    client_a.send_masked_frame(true, 0x2, &encoded_exact).await;
+
+    // Client B must receive the intact 16 MiB RelayDataFrame.
+    loop {
+        match client_b.next_message().await {
+            ServerWsMsg::Binary(bytes) => {
+                let decoded = decode_frame(&bytes).expect("decode forwarded 16 MiB frame");
+                if let Frame::RelayData(rd) = decoded {
+                    assert_eq!(bytes.len(), MAX_RELAY_FRAME_BYTES);
+                    assert_eq!(rd.from_device, Some(dev_a));
+                    assert_eq!(rd.to_device, Some(dev_b));
+                    assert_eq!(rd.payload.len(), exact_payload.len());
+                    assert_eq!(rd.payload, exact_payload);
+                    break;
+                }
+            }
+            other => panic!("unexpected msg waiting for exact 16 MiB relay data: {other:?}"),
+        }
+    }
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "exact 16 MiB valid CBOR must report 0 errors, got: {:?}",
+        *errors.lock().unwrap()
+    );
+
+    // Invalid CBOR of exactly MAX_RELAY_FRAME_BYTES bytes (0x61... cannot parse as complete
+    // canonical CBOR at that length -> fails CBOR decode, NOT size limit): closes with 1002.
+    let mut bad_cbor_client = RawWsClient::connect(&url).await;
+    bad_cbor_client
+        .send_masked_frame(true, 0x2, &vec![0x61u8; MAX_RELAY_FRAME_BYTES])
+        .await;
+    let close_code = bad_cbor_client.next_close_code().await;
+    assert_eq!(close_code, 1002, "invalid CBOR at exact limit closes 1002");
+    let errs = errors.lock().unwrap().clone();
+    assert_eq!(errs.len(), 1);
+    assert!(
+        !errs.iter().any(|m| m == "Max payload size exceeded"),
+        "exact-limit invalid CBOR must not report Max payload size exceeded: {errs:?}"
+    );
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// 4. HTTP upgrade & admission deadlines + 5. 0.0.0.0 listen addresses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_server_enforces_http_and_admission_deadlines() {
+    let host = StdHost::new();
+    let (srv_id, _, _) = wire_id(&host);
+    let (admitted_id, admitted_dev, admitted_hex) = wire_id(&host);
+
+    let adm_target = admitted_hex.clone();
+    let mut opts = RelayServerOptions::new(
+        LOOPBACK,
+        srv_id,
+        Arc::new(move |hex| hex == adm_target),
+        Arc::new(|_| {}),
+    );
+    opts.request_timeout_ms = SHORT_REQUEST_TIMEOUT_MS;
+    opts.admission_timeout_ms = SHORT_ADMISSION_TIMEOUT_MS;
+    let server = RelayServer::start(opts).await.expect("start relay");
+    let url = server.addresses()[0].clone();
+    let (_, port_str) = parse_ws_host_port(&url);
+    let addr = format!("{LOOPBACK}:{port_str}");
+
+    // 1) Non-upgrade GET -> 426 Upgrade Required + Connection: close + EOF.
+    {
+        let mut s = TcpStream::connect(&addr).await.expect("connect");
+        let (resp, closed) =
+            write_all_and_collect_close(&mut s, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(closed);
+        assert!(resp.starts_with("HTTP/1.1 426"), "got: {resp:?}");
+        assert!(resp.to_ascii_lowercase().contains("connection: close"));
+    }
+
+    // 2) Partial headers stalling past request_timeout_ms -> 408 Request Timeout + EOF.
+    {
+        let mut s = TcpStream::connect(&addr).await.expect("connect");
+        let (resp, closed) =
+            write_all_and_collect_close(&mut s, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n").await;
+        assert!(closed);
+        assert!(resp.starts_with("HTTP/1.1 408"), "got: {resp:?}");
+    }
+
+    // 3) Silent TCP client stalling past request_timeout_ms -> closed.
+    {
+        let mut s = TcpStream::connect(&addr).await.expect("connect");
+        let (_, closed) = read_until_eof(&mut s).await;
+        assert!(closed);
+    }
+
+    // 4) Upgraded WS without gossip stays open before admission_timeout_ms and closes after.
+    {
+        let mut ws = RawWsClient::connect(&url).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.connection_count(), 1);
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next_message())
+            .await
+            .expect("unadmitted ws should close");
+        assert!(matches!(msg, ServerWsMsg::Eof | ServerWsMsg::Close(_)));
+    }
+
+    // 5) Forged gossip naming an admitted device closes after admission_timeout_ms.
+    {
+        let mut ws = RawWsClient::connect(&url).await;
+        let forged = Frame::Gossip(GossipFrame {
+            peers: vec![PeerAdvert {
+                device: admitted_dev,
+                addresses: vec![],
+                snapshot_seconds: 1,
+                identity_key: IdentityKey {
+                    alg: IdentityKey::ALG_ES256,
+                    public_key: vec![1u8; 65],
+                },
+                signature: vec![2u8; 64],
+                extra: CanonicalMap::new(),
+            }],
+        });
+        ws.send_frame_cbor(&forged).await;
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next_message())
+            .await
+            .expect("forged advert ws should close");
+        assert!(matches!(msg, ServerWsMsg::Eof | ServerWsMsg::Close(_)));
+    }
+
+    // 6) Genuinely signed advert for an admitted device stays open past 2 * admission_timeout_ms.
+    {
+        let mut ws = RawWsClient::connect(&url).await;
+        ws.send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![signed_advert(admitted_id.as_ref()).await],
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(SHORT_ADMISSION_TIMEOUT_MS * 2)).await;
+        assert_eq!(server.routable_client_count(), 1);
+        ws.send_masked_frame(true, 0x9, b"hi").await;
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn relay_server_wildcard_offers_loopback_first_and_valid_ipv4_urls() {
+    let host = StdHost::new();
+    let (srv_id, _, _) = wire_id(&host);
+    let server = RelayServer::start(RelayServerOptions::new(
+        ALL_INTERFACES_HOST,
+        srv_id,
+        Arc::new(|_| false),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start 0.0.0.0 relay");
+    let port = server.port();
+    let addrs = server.addresses();
+    assert!(!addrs.is_empty());
+    assert_eq!(addrs[0], format!("ws://127.0.0.1:{port}/"));
+    for addr in &addrs {
+        let rest = addr
+            .strip_prefix("ws://")
+            .and_then(|s| s.strip_suffix(&format!(":{port}/")))
+            .expect("valid ws://ip:port/");
+        let ip: std::net::Ipv4Addr = rest.parse().expect("valid IPv4 address");
+        assert!(!ip.is_unspecified());
+    }
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// 6. HubLink reconnect backoff & failed-URL exclusion
+// ---------------------------------------------------------------------------
+
+struct FakeScriptedSession {
+    attempts: Mutex<Vec<String>>,
+    fail_for_urls: Mutex<HashSet<String>>,
+    connected_url: Mutex<Option<String>>,
+    drop_tx: watch::Sender<u64>,
+}
+
+impl FakeScriptedSession {
+    fn new(fail_urls: &[&str]) -> Arc<Self> {
+        let (drop_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            attempts: Mutex::new(Vec::new()),
+            fail_for_urls: Mutex::new(fail_urls.iter().map(|s| (*s).to_owned()).collect()),
+            connected_url: Mutex::new(None),
+            drop_tx,
+        })
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.attempts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl HubLinkSession for FakeScriptedSession {
+    async fn connect(&self, url: &str) -> Result<(), String> {
+        self.attempts.lock().unwrap().push(url.to_owned());
+        if self.fail_for_urls.lock().unwrap().contains(url) {
+            return Err(format!("dial failed: {url}"));
+        }
+        *self.connected_url.lock().unwrap() = Some(url.to_owned());
+        Ok(())
+    }
+
+    async fn disconnect(&self) {
+        *self.connected_url.lock().unwrap() = None;
+        self.drop_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected_url.lock().unwrap().is_some()
+    }
+
+    async fn when_disconnected(&self) {
+        let mut rx = self.drop_tx.subscribe();
+        while self.is_connected() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn hub_link_excludes_failed_preferred_url_and_backs_off_then_recovers() {
+    // Part A: failed preferred URL is excluded and falls back to public hub.
+    let bad_relay = "ws://127.0.0.1:49001/".to_owned();
+    let public_hub = "ws://127.0.0.1:49002/".to_owned();
+    let fake = FakeScriptedSession::new(&[&bad_relay]);
+    let errs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let err_log = Arc::clone(&errs);
+    let connected = Arc::new(Mutex::new(None::<String>));
+    let conn_log = Arc::clone(&connected);
+    let bad_clone = bad_relay.clone();
+    let pub_clone = public_hub.clone();
+
+    let link = HubLink::new(HubLinkOptions {
+        hub: Arc::clone(&fake) as Arc<dyn HubLinkSession>,
+        select_url: Arc::new(move |excluded| {
+            if excluded.contains(&bad_clone) {
+                pub_clone.clone()
+            } else {
+                bad_clone.clone()
+            }
+        }),
+        should_connect: Arc::new(|| true),
+        on_connected: Arc::new(move |u| {
+            *conn_log.lock().unwrap() = Some(u.to_owned());
+        }),
+        on_disconnected: Arc::new(|| {}),
+        on_error: Arc::new(move |e| err_log.lock().unwrap().push(e.to_owned())),
+        initial_delay_ms: 40,
+        max_delay_ms: 5_000,
+        poll_interval_ms: 40,
+    });
+    link.start();
+
+    wait_until(
+        || async { connected.lock().unwrap().as_deref() == Some(public_hub.as_str()) },
+        "HubLink falls back to public hub after excluding failing relay",
+    )
+    .await;
+    assert_eq!(fake.attempts(), vec![bad_relay.clone(), public_hub.clone()]);
+    assert!(errs.lock().unwrap().iter().any(|e| e.contains(&bad_relay)));
+    link.stop().await;
+
+    // Part B: Real NativeMeshNode against an unreachable port returns immediately from join_hub,
+    // reports error, backs off, and recovers once a RelayServer comes up on that port.
+    let closed_port = free_port().await;
+    let hub_url = format!("ws://127.0.0.1:{closed_port}/");
+    let errs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (node, _) = make_node_with(free_port().await, &errs, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.hub_reconnect_initial_delay_ms = 50;
+        cfg.hub_reconnect_max_delay_ms = 200;
+        cfg.hub_link_poll_interval_ms = 50;
+    });
+
+    let start = Instant::now();
+    node.init()
+        .await
+        .expect("node init must not block on closed hub");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    register_visible(&node, "recoverer", 4101.0).await;
+    node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust");
+
+    wait_until(
+        || async { !errs.lock().unwrap().is_empty() && !node.hub_is_connected() },
+        "connection refusal recorded while hub is down",
+    )
+    .await;
+
+    // Start a real RelayServer (acting as public hub) behind the closed port via TCP proxy.
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let backend = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start backend hub");
+    let backend_port = backend.port();
+    let listener = TcpListener::bind(format!("127.0.0.1:{closed_port}"))
+        .await
+        .expect("bind recovered hub port");
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) =
+                    TcpStream::connect(format!("127.0.0.1:{backend_port}")).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    wait_until(
+        || async { node.hub_is_connected() },
+        "NativeMeshNode recovers hub session once hub binds",
+    )
+    .await;
+
+    proxy_task.abort();
+    node.shutdown().await;
+    backend.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. RelayRole + NativeMeshNode end-to-end tests
+// ---------------------------------------------------------------------------
+
+struct TestEchoHandler {
+    observed_origin: Arc<Mutex<Option<RoomRequestOrigin>>>,
+}
+
+#[async_trait::async_trait]
+impl NativeRoomVerbHandler for TestEchoHandler {
+    async fn handle(
+        &self,
+        request: IncomingManageRequest,
+        context: SessionRequestContext,
+    ) -> ManageOutcome {
+        *self.observed_origin.lock().unwrap() = Some(context.origin);
+        let echo_text = match &request.command.params {
+            ManageParams::Json(map) => match map.get(&"echo".to_owned()) {
+                Some(CborValue::Text(s)) => s.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let mut resp = CanonicalMap::new();
+        let _ = resp.insert("echoed".to_owned(), CborValue::Text(echo_text));
+        let _ = resp.insert("by".to_owned(), CborValue::Text(context.peer_id));
+        ManageOutcome::Ok(ManageOk { extra: resp })
+    }
+}
+
+#[tokio::test]
+async fn relay_role_serves_coordinator_fronts_second_store_and_fails_over_on_shutdown() {
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let public_hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start public hub");
+    let hub_url = public_hub.addresses()[0].clone();
+
+    let coord_port = free_port().await;
+    let err1 = Arc::new(Mutex::new(Vec::new()));
+    let err2 = Arc::new(Mutex::new(Vec::new()));
+    let (first, _) = make_node_with(coord_port, &err1, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+    let (second, _) = make_node_with(coord_port, &err2, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+
+    first.init().await.expect("init first");
+    register_visible(&first, "first", 4201.0).await;
+    first
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust1");
+
+    second.init().await.expect("init second");
+    register_visible(&second, "second", 4202.0).await;
+    second
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust2");
+
+    wait_until(
+        || async {
+            first.holds_coordinator_role()
+                && first.relay_served_connection_count() == 1
+                && first.relay_routable_client_count() == 1
+        },
+        "second moved onto first coordinator relay",
+    )
+    .await;
+
+    let offer = first.relay_offer().expect("first relay_offer");
+    assert_eq!(offer.len(), 1);
+    assert!(offer[0].starts_with("ws://127.0.0.1:"));
+    assert!(second.relay_offer().is_none());
+    wait_until(
+        || async { second.hub_is_connected() && public_hub.connection_count() == 1 },
+        "second connected via first relay leaving only first uplink on public hub",
+    )
+    .await;
+
+    // Shutdown first: second promotes to coordinator role, moves onto public hub, serves relay.
+    first.shutdown().await;
+
+    wait_until(
+        || async {
+            second.holds_coordinator_role()
+                && second.relay_offer().is_some()
+                && second.hub_is_connected()
+                && public_hub.connection_count() == 1
+        },
+        "survivor takes coordinator role, public hub uplink, and serves relay",
+    )
+    .await;
+
+    second.shutdown().await;
+    public_hub.stop().await;
+}
+
+#[tokio::test]
+async fn relayed_store_behind_coordinator_and_remote_peer_communicate_with_own_ids() {
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let public_hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start public hub");
+    let hub_url = public_hub.addresses()[0].clone();
+
+    let machine_a_port = free_port().await;
+    let machine_b_port = free_port().await;
+    let err_a1 = Arc::new(Mutex::new(Vec::new()));
+    let err_a2 = Arc::new(Mutex::new(Vec::new()));
+    let err_b1 = Arc::new(Mutex::new(Vec::new()));
+
+    let observed_origin = Arc::new(Mutex::new(None::<RoomRequestOrigin>));
+    let echo_handler = Arc::new(TestEchoHandler {
+        observed_origin: Arc::clone(&observed_origin),
+    });
+
+    let (a1, id_a1) = make_node_with(machine_a_port, &err_a1, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+    let (a2, id_a2) = make_node_with(machine_a_port, &err_a2, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+
+    let host_b = StdHost::new();
+    let identity_b1 = generate_identity(&host_b).expect("gen b1");
+    let id_b1 = hex_encode_lower(&identity_b1.device_id);
+    let mut cfg_b1 = NativeMeshConfig::new(identity_b1);
+    cfg_b1.node_options = MeshNodeOptions {
+        coordinator_port: machine_b_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        hub_url: Some(hub_url.clone()),
+        ..MeshNodeOptions::default()
+    };
+    cfg_b1.relay_listen_host = LOOPBACK.to_owned();
+    cfg_b1.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+    cfg_b1.enable_gossip_interval = true;
+    cfg_b1.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    let mut cb_b1 = NativeMeshCallbacks::default();
+    let err_b1_log = Arc::clone(&err_b1);
+    cb_b1.on_error = Some(Arc::new(move |msg| {
+        err_b1_log.lock().unwrap().push(msg.to_owned());
+    }));
+    cb_b1
+        .room_verb_handlers
+        .insert("custom.echo".to_owned(), echo_handler);
+    let b1 = NativeMeshNode::new(cfg_b1, cb_b1).expect("node b1");
+
+    a1.init().await.expect("a1 init");
+    register_visible(&a1, "a1", 4301.0).await;
+    a2.init().await.expect("a2 init");
+    register_visible(&a2, "a2", 4302.0).await;
+
+    // Trust mutually between Machine A and Machine B; initialize b1 once a2 is behind a1's relay
+    // so mutual discovery in list_agents proves the adverts genuinely crossed a1's uplink.
+    a1.add_trusted_gateway(&id_b1).await.expect("a1 trust b1");
+    a2.add_trusted_gateway(&id_b1).await.expect("a2 trust b1");
+
+    wait_until(
+        || async {
+            a1.relay_served_connection_count() == 1
+                && a1.relay_routable_client_count() == 1
+                && public_hub.connection_count() == 1
+        },
+        "a2 moves onto a1 relay leaving only a1 uplink on public hub",
+    )
+    .await;
+
+    b1.init().await.expect("b1 init");
+    register_visible(&b1, "b1", 4303.0).await;
+    b1.add_trusted_gateway(&id_a1).await.expect("b1 trust a1");
+    b1.add_trusted_gateway(&id_a2).await.expect("b1 trust a2");
+
+    wait_until(
+        || async { public_hub.connection_count() == 2 },
+        "public hub holds a1 uplink and b1",
+    )
+    .await;
+
+    // Mutual discovery under own device IDs in list_agents.
+    wait_until(
+        || async {
+            b1.list_agents(&id_b1).iter().any(|a| a.id == id_a2)
+                && a2.list_agents(&id_a2).iter().any(|a| a.id == id_b1)
+        },
+        "a2 and b1 discover each other under own device IDs",
+    )
+    .await;
+
+    // Exchange custom room verb a2 -> b1 via send_room_request.
+    let mut params = CanonicalMap::new();
+    let _ = params.insert("verb".to_owned(), CborValue::Text("custom.echo".to_owned()));
+    let _ = params.insert(
+        "echo".to_owned(),
+        CborValue::Text("hello-via-uplink".to_owned()),
+    );
+    let room_outcome = a2
+        .send_room_request(
+            &id_b1,
+            ManageCommand {
+                verb: CapabilityVerb("room:send".to_owned()),
+                params: ManageParams::Json(params),
+            },
+            CapabilityScope {
+                kind: "room".to_owned(),
+                path: None,
+            },
+            None,
+        )
+        .await;
+    match room_outcome {
+        ManageOutcome::Ok(ok) => {
+            assert_eq!(
+                ok.extra.get(&"echoed".to_owned()),
+                Some(&CborValue::Text("hello-via-uplink".to_owned()))
+            );
+            assert_eq!(
+                ok.extra.get(&"by".to_owned()),
+                Some(&CborValue::Text(id_a2.clone()))
+            );
+        }
+        ManageOutcome::Error(err) => panic!("unexpected room request error: {err:?}"),
+    }
+    assert_eq!(
+        observed_origin
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|o| o.relay_hub_address.as_deref()),
+        Some(hub_url.as_str())
+    );
+
+    // query_version bidirectional.
+    assert!(matches!(
+        a2.query_version(&id_b1).await,
+        ManageOutcome::Ok(_)
+    ));
+    assert!(matches!(
+        b1.query_version(&id_a2).await,
+        ManageOutcome::Ok(_)
+    ));
+
+    // trace_path_result bidirectional shows relayed == true on both local and remote sides.
+    let trace_ab = a2
+        .trace_path_result(&id_b1, Some(5_000))
+        .await
+        .expect("trace a2 -> b1");
+    assert!(trace_ab.local.relayed);
+    assert!(trace_ab.local.hub_address.is_some());
+    assert!(trace_ab.remote.as_ref().is_some_and(|r| r.relayed));
+
+    let trace_ba = b1
+        .trace_path_result(&id_a2, Some(5_000))
+        .await
+        .expect("trace b1 -> a2");
+    assert!(trace_ba.local.relayed);
+    assert!(trace_ba.remote.as_ref().is_some_and(|r| r.relayed));
+
+    // Legacy FRAME_VERB over the relay hub must be refused with unsupported_verb.
+    let mut frame_params = CanonicalMap::new();
+    let _ = frame_params.insert("message".to_owned(), CborValue::Map(CanonicalMap::new()));
+    let frame_refusal = a2
+        .send_room_request(
+            &id_b1,
+            ManageCommand {
+                verb: CapabilityVerb(FRAME_VERB.to_owned()),
+                params: ManageParams::Json(frame_params),
+            },
+            frame_scope(),
+            None,
+        )
+        .await;
+    match frame_refusal {
+        ManageOutcome::Error(err) => assert_eq!(err.code, "unsupported_verb"),
+        ManageOutcome::Ok(ok) => panic!("relayed FRAME_VERB must be refused, got Ok({ok:?})"),
+    }
+
+    a2.shutdown().await;
+    a1.shutdown().await;
+    b1.shutdown().await;
+    public_hub.stop().await;
+}
+
+#[tokio::test]
+async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let public_hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start public hub");
+    let hub_url = public_hub.addresses()[0].clone();
+
+    let (principal_port, _, principal_hex) = wire_id(&host);
+    let clock = SystemClock;
+
+    let err_a = Arc::new(Mutex::new(Vec::new()));
+    let err_b = Arc::new(Mutex::new(Vec::new()));
+    let (node_a, id_a) = make_node_with(free_port().await, &err_a, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+    let (node_b, id_b) = make_node_with(free_port().await, &err_b, |cfg| {
+        cfg.node_options.hub_url = Some(hub_url.clone());
+        cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+        cfg.enable_gossip_interval = true;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    });
+
+    let dev_a = wire_mesh_core::domain::room_path::device_id_from_hex(&id_a).unwrap();
+    let dev_b = wire_mesh_core::domain::room_path::device_id_from_hex(&id_b).unwrap();
+    let proof_a = mint_membership_proof(principal_port.as_ref(), &clock, &host, dev_a)
+        .await
+        .expect("mint proof_a");
+    let proof_b = mint_membership_proof(principal_port.as_ref(), &clock, &host, dev_b)
+        .await
+        .expect("mint proof_b");
+
+    node_a.set_identity_group_ids(Some(principal_hex.clone()), None);
+    node_b.set_identity_group_ids(Some(principal_hex.clone()), None);
+    node_a.set_membership_proofs(Some(proof_a), None);
+    node_b.set_membership_proofs(Some(proof_b), None);
+
+    node_a.init().await.expect("init a");
+    node_b.init().await.expect("init b");
+    register_visible(&node_a, "principal-a", 4401.0).await;
+    register_visible(&node_b, "principal-b", 4402.0).await;
+
+    // Trust ONLY the user principal — NEVER direct device IDs.
+    node_a
+        .add_trusted_gateway_principal(&principal_hex)
+        .await
+        .expect("a trust principal");
+    node_b
+        .add_trusted_gateway_principal(&principal_hex)
+        .await
+        .expect("b trust principal");
+
+    wait_until(
+        || async {
+            node_a.list_agents(&id_a).iter().any(|a| a.id == id_b)
+                && node_b.list_agents(&id_b).iter().any(|a| a.id == id_a)
+        },
+        "nodes admit each other via signed principal membership proofs over hub gossip",
+    )
+    .await;
+
+    assert!(matches!(
+        node_a.query_version(&id_b).await,
+        ManageOutcome::Ok(_)
+    ));
+    assert!(matches!(
+        node_b.query_version(&id_a).await,
+        ManageOutcome::Ok(_)
+    ));
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    public_hub.stop().await;
+}

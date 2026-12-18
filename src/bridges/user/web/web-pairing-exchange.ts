@@ -1,11 +1,12 @@
 /**
- * The bridge's half of the proof exchange that admits the hosted dashboard (web-pairing.ts describes the design): the keyed proof, the single-use tickets a completed exchange issues, and the handler of one `/ws/hello` socket.
+ * The bridge's half of the proof exchange that admits the hosted dashboard (web-pairing.ts describes the design): the keyed proof, the single-use tickets a completed exchange issues, the handler of one `/ws/hello` socket, and the sessions of the event streams those tickets admit.
  *
  * A listener that does not hold the secret is told nothing and given nothing by this module beyond a nonce: the bridge's proof is keyed with the secret, and the dashboard's proof is checked before any ticket is issued.
  */
 
 import * as crypto from "node:crypto";
 import {
+  HEX_32_PATTERN,
   NONCE_BYTES,
   isHelloAuth,
   isHelloRequest,
@@ -17,7 +18,7 @@ import {
 } from "./pairing-protocol.js";
 import type { PairingSecretStore } from "./web-pairing.js";
 
-/** How long a ticket admits a mesh socket after it is issued. The dashboard opens the socket at once, so a few seconds is far above the real delay and keeps an unused ticket from being worth holding. */
+/** How long a ticket admits an event stream after it is issued. The dashboard opens the stream at once, so a few seconds is far above the real delay and keeps an unused ticket from being worth holding. */
 export const TICKET_LIFETIME_MS = 10_000;
 
 /** The most tickets that wait to be used at once: a bridge has one dashboard, so a few is generous, and a client that asks for more is refused rather than served. */
@@ -238,55 +239,71 @@ export function serveHello(
   });
 }
 
-/** How often the server looks for sockets admitted under a secret that has been replaced, as a backstop to the watch on the secret file: a file system need not report every change, and the watch can fail to start. A rotation is otherwise acted on at once. */
+/** How often the server looks for event streams admitted under a secret that has been replaced, as a backstop to the watch on the secret file: a file system need not report every change, and the watch can fail to start. A rotation is otherwise acted on at once. */
 export const ROTATION_SWEEP_MS = 1000;
 
-/** WebSocket close code a socket gets when the secret it was admitted under is gone. */
-const CLOSE_REVOKED = 1008;
-
-/** The parts of a `ws` socket the guard uses. */
-export interface AdmittedSocket {
-  close: (code?: number) => void;
-  on: (event: "close", listener: () => void) => unknown;
+/** One hosted event stream's session, as the book hands it to the stream that opened it. */
+export interface HostedSession {
+  /** The session, presented on the hosted dashboard's actions and reads. 32 random bytes in hex. */
+  readonly token: string;
+  /** Ends the session because its stream ended. Idempotent. */
+  readonly close: () => void;
 }
 
-/** Tracks the mesh sockets admitted to the hosted dashboard, so that replacing the secret ends them. */
-export interface HostedSocketGuard {
-  /** Starts tracking a socket admitted under the secret now in force, and ends it when that secret is replaced. */
-  track: (socket: Readonly<AdmittedSocket>) => void;
-  /** Whether the socket is still admitted; closes it and answers false when its secret has been replaced. */
-  check: (socket: Readonly<AdmittedSocket>) => boolean;
-  /** Closes every tracked socket whose secret has been replaced. Run on a timer, so an idle socket ends too. */
+/**
+ * The sessions of the event streams admitted to the hosted dashboard. A session is opened by a stream admitted with a ticket, lives while that stream is open, and belongs to the secret in force when it was opened: replacing the secret ends the session and its stream, so a revoked browser keeps neither its stream nor its actions.
+ */
+export interface HostedSessionBook {
+  /** Opens a session for a stream admitted under the secret now in force. `onRevoked` ends the stream; it runs once, when the secret is replaced. */
+  open: (onRevoked: () => void) => HostedSession;
+  /** Whether `presented` is a live session under the secret in force. A session whose secret was replaced is ended here (its stream with it), and answers false. */
+  check: (presented: string | undefined) => boolean;
+  /** Ends every session whose secret has been replaced. Run on a timer and on a change of the secret file, so an idle stream ends too. */
   sweep: () => void;
+  /** How many sessions are open. */
+  size: () => number;
 }
 
-export function createHostedSocketGuard(
+export function createHostedSessionBook(
   secret: Readonly<PairingSecretStore>,
-): HostedSocketGuard {
-  const admitted = new Map<AdmittedSocket, number>();
+): HostedSessionBook {
+  const sessions = new Map<
+    string,
+    { generation: number; onRevoked: () => void }
+  >();
   const revoked = (generation: number): boolean => {
     secret.current();
     return secret.generation() !== generation;
   };
-  const check = (socket: Readonly<AdmittedSocket>): boolean => {
-    const generation = admitted.get(socket);
-    if (generation === undefined) return true;
-    if (!revoked(generation)) return true;
-    admitted.delete(socket);
-    socket.close(CLOSE_REVOKED);
+  const end = (token: string): boolean => {
+    const entry = sessions.get(token);
+    if (entry === undefined) return false;
+    if (!revoked(entry.generation)) return true;
+    sessions.delete(token);
+    entry.onRevoked();
     return false;
   };
   return {
-    track: (socket) => {
+    open: (onRevoked) => {
       secret.current();
-      admitted.set(socket, secret.generation());
-      socket.on("close", () => {
-        admitted.delete(socket);
-      });
+      const token = crypto.randomBytes(NONCE_BYTES).toString("hex");
+      sessions.set(token, { generation: secret.generation(), onRevoked });
+      return {
+        token,
+        close: () => {
+          sessions.delete(token);
+        },
+      };
     },
-    check,
+    check: (presented) => {
+      if (presented === undefined || !HEX_32_PATTERN.test(presented)) {
+        return false;
+      }
+      return end(presented);
+    },
     sweep: () => {
-      for (const socket of [...admitted.keys()]) check(socket);
+      for (const token of [...sessions.keys()]) end(token);
     },
+    size: () => sessions.size,
   };
 }

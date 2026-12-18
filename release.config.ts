@@ -48,7 +48,7 @@ const config: GlobalConfig = {
     [
       "@semantic-release/exec",
       {
-        prepareCmd: "tsx scripts/sync-release-metadata.ts",
+        prepareCmd: "sh scripts/rust.sh xtask sync-release-metadata",
       },
     ],
     [
@@ -65,7 +65,43 @@ const config: GlobalConfig = {
         message: "chore(release): v${nextRelease.version} [skip ci]",
       },
     ],
-    "@semantic-release/github",
+    [
+      "@semantic-release/github",
+      {
+        assets: [
+          {
+            path: "bin/linux-x64/agent-comms",
+            name: "agent-comms-linux-x64",
+            label: "agent-comms-linux-x64",
+          },
+          {
+            path: "bin/linux-arm64/agent-comms",
+            name: "agent-comms-linux-arm64",
+            label: "agent-comms-linux-arm64",
+          },
+          {
+            path: "bin/darwin-arm64/agent-comms",
+            name: "agent-comms-darwin-arm64",
+            label: "agent-comms-darwin-arm64",
+          },
+          {
+            path: "bin/darwin-x64/agent-comms",
+            name: "agent-comms-darwin-x64",
+            label: "agent-comms-darwin-x64",
+          },
+          {
+            path: "bin/win32-x64/agent-comms.exe",
+            name: "agent-comms-win32-x64.exe",
+            label: "agent-comms-win32-x64.exe",
+          },
+          {
+            path: "bin/win32-arm64/agent-comms.exe",
+            name: "agent-comms-win32-arm64.exe",
+            label: "agent-comms-win32-arm64.exe",
+          },
+        ],
+      },
+    ],
   ],
 };
 

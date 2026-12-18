@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// Expected `$schema` URI pointing to `ExaDev/agent-session`'s extension meta-schema.
 pub const EXTENSION_SCHEMA_URL: &str = "https://raw.githubusercontent.com/ExaDev/agent-session/main/schema/agent-session-extension.schema.json";

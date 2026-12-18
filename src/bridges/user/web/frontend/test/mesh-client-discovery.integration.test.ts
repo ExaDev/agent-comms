@@ -6,7 +6,7 @@ import {
   TeardownStack,
   testBridgePortBase,
 } from "../../../../../test/hub-helpers.js";
-import { bridgeMeshUrl } from "../../bridge-port-range.js";
+import { bridgeBaseUrl } from "../../bridge-port-range.js";
 import { startTestBridge } from "../../test/bridge-web-server.helper.js";
 import { MeshClient } from "../mesh-client.js";
 import { getWebPort } from "../../server.js";
@@ -46,7 +46,7 @@ async function nextInitUrl(port: Readonly<MessagePort>): Promise<string> {
   });
 }
 
-it("posts the mesh socket address of the bridge it found in the range to the worker", async () => {
+it("posts the base address of the bridge it found in the range to the worker", async () => {
   const base = testBridgePortBase();
   const bridge = await startTestBridge(cleanups, base);
   const channel = new MessageChannel();
@@ -71,5 +71,5 @@ it("posts the mesh socket address of the bridge it found in the range to the wor
 
   const port = getWebPort(bridge);
   if (port === undefined) throw new Error("expected a bound port");
-  expect(await init).toBe(bridgeMeshUrl(port));
+  expect(await init).toBe(bridgeBaseUrl(port));
 });

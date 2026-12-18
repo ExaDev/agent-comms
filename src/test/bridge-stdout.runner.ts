@@ -4,11 +4,12 @@
 
 import { z } from "zod";
 import { run as runClaudeCode } from "../bridges/claude-code/channel.js";
+import { run as runCodex } from "../bridges/codex/tool.js";
 import { run as runMcp } from "../bridges/mcp/server.js";
 import { main } from "../cli-main.js";
 
 const argumentSchema = z.object({
-  entry: z.enum(["mcp", "claude-code", "bare-command"]),
+  entry: z.enum(["mcp", "codex", "claude-code", "bare-command"]),
   coordinatorPort: z.number(),
   firstContactPort: z.number(),
   hubUrl: z.string(),
@@ -35,6 +36,13 @@ switch (args.entry) {
       mesh,
       webPortBase,
       slot: { harness: "mcp", cwd: process.cwd(), dir: args.slotDir },
+    });
+    break;
+  case "codex":
+    await runCodex({
+      mesh,
+      webPortBase,
+      slot: { harness: "codex", cwd: process.cwd(), dir: args.slotDir },
     });
     break;
   case "claude-code":

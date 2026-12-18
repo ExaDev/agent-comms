@@ -1,0 +1,44 @@
+[package]
+name = "agent-comms"
+description = "Native command-line interface for agent-comms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+agent-comms-cc-peer.workspace = true
+agent-comms-core.workspace = true
+agent-comms-mcp.workspace = true
+agent-comms-protocol.workspace = true
+agent-comms-types.workspace = true
+agent-session = { workspace = true, features = ["portable"] }
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+getrandom.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+minicbor.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+wire-mesh-core = { workspace = true, features = ["session", "net", "tls", "websocket"] }
+wire-mesh-wire.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+
+[lints]
+workspace = true

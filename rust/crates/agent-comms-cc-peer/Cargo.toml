@@ -1,0 +1,19 @@
+[package]
+name = "agent-comms-cc-peer"
+description = "Sans-IO client for Claude Code's local cross-session peer messaging protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+
+[lints]
+workspace = true

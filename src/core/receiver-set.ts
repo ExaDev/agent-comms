@@ -2,19 +2,32 @@
  * ReceiverSet: the observers a MeshStore fans one of its events out to (agent-comms#293). A store has a single assignable callback per event (onDelivery, onPatch), so the bridge that owns the store and anything else serving from it, the web UI, would silence each other by assigning last. The callback keeps working, and a ReceiverSet adds any number of observers alongside it.
  */
 
+import { WasmReceiverSetIndex } from "../../generated/core.js";
+
 /** A callback for an event whose payload is Args. */
 export type Receiver<Args extends unknown[]> = (
   ...args: Args
 ) => void | Promise<void>;
 
 export class ReceiverSet<Args extends unknown[]> {
-  private readonly receivers = new Set<Receiver<Args>>();
+  private readonly index = new WasmReceiverSetIndex();
+  private readonly receivers = new Map<number, Receiver<Args>>();
 
   /** Adds an observer and returns a function that removes it. */
   add(receiver: Receiver<Args>): () => void {
-    this.receivers.add(receiver);
+    for (const [id, existing] of this.receivers) {
+      if (existing === receiver) {
+        return () => {
+          this.index.remove(id);
+          this.receivers.delete(id);
+        };
+      }
+    }
+    const token = this.index.add();
+    this.receivers.set(token, receiver);
     return () => {
-      this.receivers.delete(receiver);
+      this.index.remove(token);
+      this.receivers.delete(token);
     };
   }
 
@@ -25,12 +38,14 @@ export class ReceiverSet<Args extends unknown[]> {
     primary: Receiver<Args> | undefined,
     onError: (error: unknown) => void,
   ): ((...args: Args) => Promise<void>) | undefined {
-    if (primary === undefined && this.receivers.size === 0) return undefined;
+    if (!this.index.hasAny(primary !== undefined)) return undefined;
     return async (...args) => {
-      const all = [
-        ...(primary !== undefined ? [primary] : []),
-        ...this.receivers,
-      ];
+      const registered: Receiver<Args>[] = [];
+      for (const token of this.index.snapshot()) {
+        const entry = this.receivers.get(token);
+        if (entry !== undefined) registered.push(entry);
+      }
+      const all = [...(primary !== undefined ? [primary] : []), ...registered];
       const outcomes = await Promise.allSettled(
         all.map(async (receive) => receive(...args)),
       );

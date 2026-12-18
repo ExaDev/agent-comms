@@ -8,10 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import WS from "ws";
 import { scratchDirectory } from "../../../../test/scratch-directory.helper.js";
+import {
+  EVENTS_PATH,
+  PROBE_PATH,
+  SESSION_HEADER,
+  TICKET_HEADER,
+} from "../event-stream.js";
 import { acquireTicket } from "../pairing-handshake.js";
-import { meshSocketProtocols } from "../pairing-protocol.js";
 import { openPairingSecret } from "../web-pairing.js";
 import {
   freeLocalPort,
@@ -84,16 +88,7 @@ async function start(
     firstContactPort: await freeLocalPort(),
   });
   cleanups.push(async () => {
-    await new Promise<void>((resolve) => {
-      handle.wss.close(() => {
-        resolve();
-      });
-    });
-    await new Promise<void>((resolve) => {
-      handle.server.close(() => {
-        resolve();
-      });
-    });
+    await handle.close();
     await handle.controller.shutdown();
   });
   if (!handle.server.listening) {
@@ -154,25 +149,54 @@ async function call(
   });
 }
 
-async function upgrade(
+interface SseCheck {
+  status: number;
+  session: string | undefined;
+  close: () => void;
+}
+
+async function openSse(
   target: string,
   port: number,
   headers: Readonly<Record<string, string>>,
-  protocols?: readonly string[],
-): Promise<"open" | "rejected"> {
-  return new Promise((resolve) => {
-    const ws = new WS(
-      `ws://${target}:${String(port)}/ws/mesh`,
-      protocols === undefined ? undefined : [...protocols],
-      { headers },
+): Promise<SseCheck> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: target,
+        port,
+        method: "GET",
+        path: EVENTS_PATH,
+        headers: { accept: "text/event-stream", ...headers },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const rawSession = res.headers[SESSION_HEADER];
+        const session =
+          typeof rawSession === "string" ? rawSession : rawSession?.[0];
+        if (status !== HTTP_OK) {
+          res.resume();
+          resolve({
+            status,
+            session: undefined,
+            close: () => {
+              req.destroy();
+            },
+          });
+          return;
+        }
+        res.on("data", () => undefined);
+        resolve({
+          status,
+          session,
+          close: () => {
+            req.destroy();
+          },
+        });
+      },
     );
-    ws.on("open", () => {
-      ws.close();
-      resolve("open");
-    });
-    ws.on("error", () => {
-      resolve("rejected");
-    });
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -222,6 +246,12 @@ describe("Origin check on loopback", () => {
       const read = await call("127.0.0.1", port, { headers: FOREIGN });
       expect(read.status).toBe(HTTP_FORBIDDEN);
       expect(read.headers["access-control-allow-origin"]).toBeUndefined();
+      const probe = await call("127.0.0.1", port, {
+        path: PROBE_PATH,
+        headers: FOREIGN,
+      });
+      expect(probe.status).toBe(HTTP_FORBIDDEN);
+      expect(probe.headers["access-control-allow-origin"]).toBeUndefined();
       const action = await call("127.0.0.1", port, {
         method: "POST",
         path: "/api/action",
@@ -233,28 +263,61 @@ describe("Origin check on loopback", () => {
   );
 
   it.each([undefined, "0.0.0.0"])(
-    "refuses a websocket upgrade from loopback carrying a foreign Origin and opens one without an Origin or with the server's own, under bind %s",
+    "refuses the event stream from loopback carrying a foreign Origin and opens one without an Origin or with the server's own, under bind %s",
     async (host) => {
       const { port } = await start(host);
-      expect(await upgrade("127.0.0.1", port, FOREIGN)).toBe("rejected");
-      expect(await upgrade("127.0.0.1", port, {})).toBe("open");
+      expect((await openSse("127.0.0.1", port, FOREIGN)).status).toBe(
+        HTTP_FORBIDDEN,
+      );
+      const noOrigin = await openSse("127.0.0.1", port, {});
+      expect(noOrigin.status).toBe(HTTP_OK);
+      noOrigin.close();
+
       const own = { origin: `http://127.0.0.1:${String(port)}` };
-      expect(await upgrade("127.0.0.1", port, own)).toBe("open");
+      const ownOrigin = await openSse("127.0.0.1", port, own);
+      expect(ownOrigin.status).toBe(HTTP_OK);
+      ownOrigin.close();
     },
   );
 
-  it("admits the hosted dashboard's Origin from loopback only with a ticket the pairing exchange issued", async () => {
+  it("admits the hosted dashboard's Origin from loopback only with a ticket the pairing exchange issued and accepts its session on POST /api/action", async () => {
     const { port, pairingDir } = await start(undefined);
     const hosted = { origin: HOSTED_DASHBOARD_ORIGIN };
-    expect(await upgrade("127.0.0.1", port, hosted)).toBe("rejected");
+    expect((await openSse("127.0.0.1", port, hosted)).status).toBe(
+      HTTP_FORBIDDEN,
+    );
     const secret = openPairingSecret({ dir: pairingDir }).current();
     expect(
-      await upgrade("127.0.0.1", port, hosted, meshSocketProtocols(secret)),
-    ).toBe("rejected");
+      (
+        await openSse("127.0.0.1", port, {
+          ...hosted,
+          [TICKET_HEADER]: secret,
+        })
+      ).status,
+    ).toBe(HTTP_FORBIDDEN);
     const ticket = await acquireTicket(port, secret);
-    expect(
-      await upgrade("127.0.0.1", port, hosted, meshSocketProtocols(ticket)),
-    ).toBe("open");
+    if (ticket === undefined) throw new Error("expected pairing ticket");
+    const stream = await openSse("127.0.0.1", port, {
+      ...hosted,
+      [TICKET_HEADER]: ticket,
+    });
+    expect(stream.status).toBe(HTTP_OK);
+    expect(stream.session).toBeDefined();
+
+    const action = await call("127.0.0.1", port, {
+      method: "POST",
+      path: "/api/action",
+      headers: {
+        ...hosted,
+        "content-type": "application/json",
+        ...(stream.session !== undefined && {
+          [SESSION_HEADER]: stream.session,
+        }),
+      },
+      body: JSON.stringify({ action: "list_rooms" }),
+    });
+    expect(action.status).toBe(HTTP_OK);
+    stream.close();
   });
 });
 
@@ -282,7 +345,7 @@ describe("bind beyond loopback", () => {
   });
 
   it.skipIf(LAN === undefined)(
-    "rejects a LAN client without the token, for reads, POST /api/action and the websocket",
+    "rejects a LAN client without the token, for reads, POST /api/action and the event stream",
     async () => {
       const { port } = await start("0.0.0.0");
       if (LAN === undefined) throw new Error("unreachable");
@@ -293,7 +356,7 @@ describe("bind beyond loopback", () => {
         body: JSON.stringify({ action: "list_rooms" }),
       });
       expect(action.status).toBe(HTTP_UNAUTHORIZED);
-      expect(await upgrade(LAN, port, {})).toBe("rejected");
+      expect((await openSse(LAN, port, {})).status).toBe(HTTP_UNAUTHORIZED);
       const wrong = await call(LAN, port, {
         headers: { authorization: "Bearer wrong" },
       });
@@ -302,7 +365,7 @@ describe("bind beyond loopback", () => {
   );
 
   it.skipIf(LAN === undefined)(
-    "admits a LAN client with the bearer token, including a mutating action and the websocket",
+    "admits a LAN client with the bearer token, including a mutating action and the event stream",
     async () => {
       const { handle, port } = await start("0.0.0.0");
       if (LAN === undefined || handle.accessToken === undefined) {
@@ -319,12 +382,14 @@ describe("bind beyond loopback", () => {
         body: JSON.stringify({ action: "list_rooms" }),
       });
       expect(action.status).toBe(HTTP_OK);
-      expect(await upgrade(LAN, port, { authorization })).toBe("open");
+      const stream = await openSse(LAN, port, { authorization });
+      expect(stream.status).toBe(HTTP_OK);
+      stream.close();
     },
   );
 
   it.skipIf(LAN === undefined)(
-    "exchanges the one-time URL token for a cookie that then admits the websocket",
+    "exchanges the one-time URL token for a cookie that then admits the event stream",
     async () => {
       const { handle, port } = await start("0.0.0.0");
       if (LAN === undefined || handle.accessToken === undefined) {
@@ -337,7 +402,9 @@ describe("bind beyond loopback", () => {
       expect(exchange.headers.location).toBe("/");
       const cookie = `${accessCookieName(port)}=${handle.accessToken}`;
       expect(String(exchange.headers["set-cookie"])).toContain(cookie);
-      expect(await upgrade(LAN, port, { cookie })).toBe("open");
+      const stream = await openSse(LAN, port, { cookie });
+      expect(stream.status).toBe(HTTP_OK);
+      stream.close();
     },
   );
 

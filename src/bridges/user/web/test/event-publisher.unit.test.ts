@@ -1,11 +1,10 @@
 /**
  * Resume rules of the event publisher: an id is `<instance>.<seq>`, a known id replays exactly the later events, and an id that cannot be resumed from (another instance, or older than the retained events) starts from a snapshot.
  */
-import { getEventMeta } from "@orpc/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { meshContract, type MeshEvent } from "../contract.js";
+import type { MeshEvent } from "../contract.js";
 import { INSTANCE_BYTES, MAX_EVENT_ID_LENGTH } from "../event-id.js";
-import { MeshEventPublisher } from "../event-publisher.js";
+import { MeshEventPublisher, type PublishedEvent } from "../event-publisher.js";
 
 /** Retention short enough to age events out by moving the faked clock. */
 const RETENTION_MS = 1_000;
@@ -59,8 +58,8 @@ async function take(
   while (labels.length < count) {
     const next = await subscription.next();
     if (next.done === true) break;
-    labels.push(label(next.value));
-    ids.push(getEventMeta(next.value)?.id);
+    labels.push(label(next.value.event));
+    ids.push(next.value.id);
   }
   await subscription.return(undefined);
   return { labels, ids };
@@ -77,7 +76,7 @@ async function firstEvent(
   const next = await first;
   await subscription.return(undefined);
   if (next.done === true) throw new Error("the subscription ended");
-  return label(next.value);
+  return label(next.value.event);
 }
 
 /** Publishes `e1` to `eN` and returns the id each was given, as a live subscriber saw them. */
@@ -94,7 +93,7 @@ async function publishNumbered(
   const ids: string[] = [];
   for (let n = 0; n < count; n++) {
     const next = await live.next();
-    const id = next.done === true ? undefined : getEventMeta(next.value)?.id;
+    const id = next.done === true ? undefined : next.value.id;
     if (id === undefined) throw new Error("expected an id");
     ids.push(id);
   }
@@ -106,6 +105,13 @@ function idAt(ids: readonly string[], index: number): string {
   const id = ids[index];
   if (id === undefined) throw new Error("no such id");
   return id;
+}
+
+function unwrapEvent(result: IteratorResult<PublishedEvent, void>): MeshEvent {
+  if (result.done === true) {
+    throw new Error("expected event from publisher stream");
+  }
+  return result.value.event;
 }
 
 it("numbers events as a 16 hex character instance and a sequence", async () => {
@@ -130,9 +136,9 @@ it("starts a subscriber with no id from a snapshot, then live events", async () 
   await publishNumbered(publisher, 2);
   const live = publisher.subscribe({ snapshot });
 
-  expect(label((await live.next()).value as MeshEvent)).toBe("snapshot");
+  expect(label(unwrapEvent(await live.next()))).toBe("snapshot");
   publisher.publish(patch("later"));
-  expect(label((await live.next()).value as MeshEvent)).toBe("later");
+  expect(label(unwrapEvent(await live.next()))).toBe("later");
   await live.return(undefined);
 });
 
@@ -152,7 +158,7 @@ it("replays nothing for the latest id, then delivers live events", async () => {
   const first = live.next();
   publisher.publish(patch("live"));
 
-  expect(label((await first).value as MeshEvent)).toBe("live");
+  expect(label(unwrapEvent(await first))).toBe("live");
   await live.return(undefined);
 });
 
@@ -166,9 +172,11 @@ it("loses no event published while a replay is being delivered, and repeats none
   const rest = [await live.next(), await live.next()];
   await live.return(undefined);
 
-  expect(
-    [first, ...rest].map((next) => label(next.value as MeshEvent)),
-  ).toEqual(["e2", "e3", "during"]);
+  expect([first, ...rest].map((next) => label(unwrapEvent(next)))).toEqual([
+    "e2",
+    "e3",
+    "during",
+  ]);
 });
 
 it("starts from a snapshot when the id is from another instance, as after a restart", async () => {
@@ -216,7 +224,7 @@ it("treats the latest id as caught up when nothing is retained", async () => {
   const first = live.next();
   publisher.publish(patch("live"));
 
-  expect(label((await first).value as MeshEvent)).toBe("live");
+  expect(label(unwrapEvent(await first))).toBe("live");
   await live.return(undefined);
 });
 
@@ -260,19 +268,18 @@ it("accepts an id of the longest length a publisher can issue", () => {
   );
 });
 
-it("bounds what a client may send back as an id in the contract", async () => {
-  const schema = meshContract.subscribeEvents["~orpc"].inputSchemas?.[0];
-  if (!schema) throw new Error("subscribeEvents has no input schema");
+it("resumes for a well-formed id up to MAX_EVENT_ID_LENGTH and rejects one character longer", async () => {
+  const publisher = new MeshEventPublisher();
+  const ids = await publishNumbered(publisher, TWO);
+  const [instance] = idAt(ids, 0).split(".");
+  const padLength = MAX_EVENT_ID_LENGTH - (instance ?? "").length - TWO;
+  const atLimit = `${instance ?? ""}.${"0".repeat(padLength)}1`;
+  const pastLimit = `${instance ?? ""}.${"0".repeat(padLength + 1)}1`;
 
-  const atLimit = await schema["~standard"].validate({
-    lastEventId: "x".repeat(MAX_EVENT_ID_LENGTH),
-  });
-  const pastLimit = await schema["~standard"].validate({
-    lastEventId: "x".repeat(MAX_EVENT_ID_LENGTH + 1),
-  });
-
-  expect(atLimit.issues).toBeUndefined();
-  expect(pastLimit.issues).toBeDefined();
+  expect(atLimit.length).toBe(MAX_EVENT_ID_LENGTH);
+  expect(pastLimit.length).toBe(MAX_EVENT_ID_LENGTH + 1);
+  expect(await firstEvent(publisher, atLimit)).toBe("e2");
+  expect(await firstEvent(publisher, pastLimit)).toBe("snapshot");
 });
 
 it("keeps at most the configured count of events, judging an id that fell off the end as it judges an aged-out one", async () => {

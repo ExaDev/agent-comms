@@ -110,7 +110,7 @@ const HTTP_STATUS_OK_MIN = 200;
 /** Upper bound (exclusive) of the HTTP success status range worth caching. */
 const HTTP_STATUS_OK_MAX_EXCLUSIVE = 300;
 
-/** True for a GET response whose status falls in the cacheable success range. */
+/** True for a GET response whose status falls in the cacheable success range and is not an event stream. */
 function isCacheableGetResponse(
   request: Readonly<Request>,
   response: Readonly<Response>,
@@ -118,7 +118,10 @@ function isCacheableGetResponse(
   return (
     request.method === "GET" &&
     response.status >= HTTP_STATUS_OK_MIN &&
-    response.status < HTTP_STATUS_OK_MAX_EXCLUSIVE
+    response.status < HTTP_STATUS_OK_MAX_EXCLUSIVE &&
+    !(response.headers.get("content-type") ?? "").startsWith(
+      "text/event-stream",
+    )
   );
 }
 
@@ -172,6 +175,9 @@ self.addEventListener("fetch", (event: FetchEvent) => {
     );
     return;
   }
+
+  // Event streams never finish and live probes must reflect bridge liveness: let the network handle both directly.
+  if (url.pathname === "/api/events" || url.pathname === "/api/probe") return;
 
   // API calls: network-first so stale data doesn't linger
   if (url.pathname.startsWith("/api/")) {

@@ -70,9 +70,7 @@ export function MeshTraceView({
         <Stack gap={4}>
           <Group gap="xs">
             <Badge color={result.outcome.result === "ok" ? "green" : "red"}>
-              {result.outcome.result === "ok"
-                ? "ok"
-                : (result.outcome.code ?? "error")}
+              {result.outcome.result === "ok" ? "ok" : result.outcome.code}
             </Badge>
             <Text size="sm">{result.rttMs}ms round trip</Text>
           </Group>

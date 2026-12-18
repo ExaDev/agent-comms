@@ -40,15 +40,9 @@ afterEach(async () => {
   ports.clear();
   agents.clear();
   rooms.clear();
-  // disconnect() first, before closing the server's own wss/http listeners -- ws's WebSocketServer.close() callback only fires once every client connection it's still tracking has actually closed, and this test always leaves a live, reconnected client connection open at the end. Without disconnect() first, wss.close() below waits forever for a client that was never going to disconnect on its own.
   disconnect();
   if (handle) {
-    await new Promise<void>((resolve) => {
-      handle?.wss.close(() => resolve());
-    });
-    await new Promise<void>((resolve) => {
-      handle?.server.close(() => resolve());
-    });
+    await handle.close();
     await handle.controller.shutdown();
     handle = undefined;
   }
@@ -80,7 +74,7 @@ function countBroadcastsOfType(
 }
 
 describe("mesh-worker upstream reconnect", () => {
-  it("reconnects and keeps receiving state after the server-side socket is forcibly closed", async () => {
+  it("reconnects and keeps receiving state after the server-side event stream is severed", async () => {
     const port = await startServer();
 
     const received: unknown[] = [];
@@ -96,25 +90,40 @@ describe("mesh-worker upstream reconnect", () => {
       onmessage: null,
     });
 
-    connect(`ws://127.0.0.1:${String(port)}/ws/mesh`);
+    connect(`http://127.0.0.1:${String(port)}`);
 
-    // Baseline: a real connection produces "connected" then a "state" broadcast.
-    await waitFor(() => countBroadcastsOfType(received, "connected") > 0);
+    // Baseline: a real SSE stream produces "connected" then a "state" broadcast.
+    await waitFor(
+      () =>
+        countBroadcastsOfType(received, "connected") > 0 &&
+        countBroadcastsOfType(received, "state") > 0,
+    );
     const connectedCountBefore = countBroadcastsOfType(received, "connected");
+    expect(handle?.openEventStreams()).toBe(1);
 
-    // Sever the connection from the server side -- not a client-initiated close, a real mid-session drop.
-    const serverSideSockets = [...handle!.wss.clients];
-    expect(serverSideSockets.length).toBe(1);
-    serverSideSockets[0]?.terminate();
+    // Sever the live SSE stream from the server side.
+    handle?.dropEventStreams();
 
     await waitFor(() => countBroadcastsOfType(received, "disconnected") > 0);
 
-    // RPCLink's reconnect option should re-establish the connection on its own -- prove it by waiting for a second "connected" broadcast, not just asserting the option was passed.
+    // While disconnected, mutate server state so reconnect replay can be observed.
+    await fetch(`http://127.0.0.1:${String(port)}/api/action`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "create_room",
+        name: "after-sse-drop-room",
+        type: "public",
+      }),
+    });
+
+    // The worker's event pump must re-open GET /api/events and replay missed state.
     await waitFor(
       () => countBroadcastsOfType(received, "connected") > connectedCountBefore,
     );
 
-    // And the worker must still be receiving real state after reconnecting, not just a bare socket-level handshake.
-    await waitFor(() => countBroadcastsOfType(received, "state") > 0);
+    await waitFor(() =>
+      [...rooms.values()].some((r) => r.name === "after-sse-drop-room"),
+    );
   });
 });

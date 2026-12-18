@@ -6,12 +6,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { scratchDirectory } from "../../../../test/scratch-directory.helper.js";
-import {
-  MESH_SUBPROTOCOL,
-  PAIRING_SECRET_PATTERN,
-  TICKET_SUBPROTOCOL_PREFIX,
-  meshSocketProtocols,
-} from "../pairing-protocol.js";
+import { SESSION_HEADER, TICKET_HEADER } from "../event-stream.js";
+import { PAIRING_SECRET_PATTERN } from "../pairing-protocol.js";
 import {
   HOSTED_DASHBOARD_ORIGIN,
   HOSTED_DASHBOARD_URL,
@@ -22,10 +18,10 @@ import {
   openPairingSecret,
   pairingPageHtml,
   pairingSecretFile,
+  presentedSession,
   presentedTicket,
   rotatePairingSecret,
   watchPairingSecret,
-  selectMeshSubprotocol,
 } from "../web-pairing.js";
 
 const OWNER_ONLY_FILE = 0o600;
@@ -104,27 +100,25 @@ describe("the secret store", () => {
 });
 
 describe("what a request presents", () => {
-  it("reads the ticket from an offered subprotocol among others", () => {
-    const offered = meshSocketProtocols(SECRET).join(", ");
-
-    expect(presentedTicket({ "sec-websocket-protocol": offered })).toBe(SECRET);
+  it("reads the ticket from x-agent-comms-ticket, trimmed", () => {
+    expect(presentedTicket({ [TICKET_HEADER]: ` ${SECRET} ` })).toBe(SECRET);
+    expect(presentedTicket({ [TICKET_HEADER]: [SECRET] })).toBe(SECRET);
   });
 
-  it("presents nothing when no ticket subprotocol is offered", () => {
+  it("ignores absent or repeated ticket headers", () => {
     expect(presentedTicket({})).toBeUndefined();
     expect(
-      presentedTicket({ "sec-websocket-protocol": MESH_SUBPROTOCOL }),
+      presentedTicket({ [TICKET_HEADER]: [SECRET, OTHER_SECRET] }),
     ).toBeUndefined();
   });
 
-  it("selects only the fixed subprotocol, never the one carrying the ticket", () => {
-    const offered = new Set(meshSocketProtocols(SECRET));
-
-    expect(selectMeshSubprotocol(offered)).toBe(MESH_SUBPROTOCOL);
+  it("reads the session from x-agent-comms-session, trimmed, and rejects repeated headers", () => {
+    expect(presentedSession({ [SESSION_HEADER]: ` ${SECRET} ` })).toBe(SECRET);
+    expect(presentedSession({ [SESSION_HEADER]: [SECRET] })).toBe(SECRET);
+    expect(presentedSession({})).toBeUndefined();
     expect(
-      selectMeshSubprotocol(new Set([`${TICKET_SUBPROTOCOL_PREFIX}${SECRET}`])),
-    ).toBe(false);
-    expect(selectMeshSubprotocol(new Set())).toBe(false);
+      presentedSession({ [SESSION_HEADER]: [SECRET, OTHER_SECRET] }),
+    ).toBeUndefined();
   });
 });
 

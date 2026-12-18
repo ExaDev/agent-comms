@@ -4,7 +4,7 @@
  * Drives the tab router directly through a real MessagePort pair (a genuine MessageChannel, not a mock) rather than simulating a SharedWorker "connect" event -- this is the isolated downstream half in isolation, with no real upstream server: mutating procedures correctly report "not connected" since nothing has called connect() in this test. Also spikes the pagehide/disconnect mechanism the migration plan flagged as a real, unverified risk: does MessagePortHandler expose a public way to evict a specific peer on demand? Confirmed here empirically, not just by reading the adapter's source -- calling disconnect actually closes the underlying peer without throwing.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { createORPCClient, getEventMeta } from "@orpc/client";
+import { createORPCClient } from "@orpc/client";
 import { RPCLink } from "@orpc/client/message-port";
 import type { ContractRouterClient } from "@orpc/contract";
 import {
@@ -14,6 +14,7 @@ import {
   agents,
   rooms,
 } from "../mesh-worker.js";
+import type { StreamedEvent } from "../event-pump.js";
 import type { TabContract } from "../tab-contract.js";
 import type { MeshEvent } from "../../contract.js";
 
@@ -27,13 +28,15 @@ function connectTab(): { client: TabClient; port1: MessagePort } {
   return { client: createORPCClient(link), port1 };
 }
 
-function toMeshIterator(value: unknown): AsyncIterator<MeshEvent> {
-  return value as AsyncIterator<MeshEvent>;
+function toMeshIterator(
+  value: unknown,
+): AsyncIterator<StreamedEvent<MeshEvent>> {
+  return value as AsyncIterator<StreamedEvent<MeshEvent>>;
 }
 
 async function nextMeshEvent(
-  iterator: Readonly<AsyncIterator<MeshEvent>>,
-): Promise<MeshEvent | undefined> {
+  iterator: Readonly<AsyncIterator<StreamedEvent<MeshEvent>>>,
+): Promise<StreamedEvent<MeshEvent> | undefined> {
   const result = await iterator.next();
   return result.done === true ? undefined : result.value;
 }
@@ -49,7 +52,7 @@ describe("tab-facing oRPC downstream", () => {
     const { client } = connectTab();
     const iterator = toMeshIterator(await client.subscribeEvents({}));
     const first = await nextMeshEvent(iterator);
-    expect(first?.kind).toBe("state_sync");
+    expect(first?.event.kind).toBe("state_sync");
     await iterator.return?.(undefined);
   });
 
@@ -63,8 +66,8 @@ describe("tab-facing oRPC downstream", () => {
       patch: { type: "agent_offline", agentId: "agent-1" },
     });
 
-    const event = await nextMeshEvent(iterator);
-    expect(event?.kind).toBe("state_patch");
+    const item = await nextMeshEvent(iterator);
+    expect(item?.event.kind).toBe("state_patch");
     await iterator.return?.(undefined);
   });
 
@@ -78,8 +81,7 @@ describe("tab-facing oRPC downstream", () => {
       patch: { type: "agent_offline", agentId: "before-disconnect" },
     });
     const before = await nextMeshEvent(iterator);
-    const lastEventId =
-      before !== undefined ? getEventMeta(before)?.id : undefined;
+    const lastEventId = before?.id;
     expect(lastEventId).toBeDefined();
 
     await iterator.return?.(undefined);
@@ -94,9 +96,12 @@ describe("tab-facing oRPC downstream", () => {
       await resumeClient.subscribeEvents({ lastEventId }),
     );
     const replayed = await nextMeshEvent(resumed);
-    expect(replayed?.kind).toBe("state_patch");
-    if (replayed?.kind === "state_patch" && "agentId" in replayed.patch) {
-      expect(replayed.patch.agentId).toBe("while-offline");
+    expect(replayed?.event.kind).toBe("state_patch");
+    if (
+      replayed?.event.kind === "state_patch" &&
+      "agentId" in replayed.event.patch
+    ) {
+      expect(replayed.event.patch.agentId).toBe("while-offline");
     }
     await resumed.return?.(undefined);
   });
@@ -113,7 +118,7 @@ describe("tab-facing oRPC downstream", () => {
     );
     const first = await nextMeshEvent(iterator);
 
-    expect(first?.kind).toBe("state_sync");
+    expect(first?.event.kind).toBe("state_sync");
     await iterator.return?.(undefined);
   });
 

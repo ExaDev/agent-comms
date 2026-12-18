@@ -11,74 +11,16 @@ import type {
   IncomingManageRequest,
   ManageOutcome,
 } from "wire-mesh-core/domain/mesh-session";
+import * as generatedCore from "../../generated/core.js";
 import { consumeEach, type ConsumeStep } from "./detached-work.js";
-import { isMeshMessage } from "./wire-protocol.js";
 import type { MeshMessage } from "./wire-protocol.js";
 import type { ConnectionHandle, TransportEvents } from "./transport.js";
-import { FRAME_VERB } from "./wire-mesh-transport.js";
 
 /** Extracts and validates the carried MeshMessage from an incoming FRAME_VERB command. Returns undefined for anything that isn't a well-formed frame -- an unrecognised or malformed payload is dropped, not thrown. Exported for WireMeshTransport's own quarantine-gate pre-approval check (introduce/connect_request detection), the one place outside this router that still needs to decode a legacy frame directly. */
 export function extractMessage(
   command: IncomingManageRequest["command"],
 ): MeshMessage | undefined {
-  if (command.verb !== FRAME_VERB) return undefined;
-  const params: unknown = command.params;
-  if (typeof params !== "object" || params === null) return undefined;
-  if (!("message" in params)) return undefined;
-  const message: unknown = params.message;
-  return isMeshMessage(message) ? message : undefined;
-}
-
-/** Routes an already-decoded legacy MeshMessage to the matching TransportEvents callback -- moved verbatim from WireMeshTransport's own former route() method. */
-function routeLegacyMessage(
-  handle: Readonly<ConnectionHandle>,
-  message: MeshMessage,
-  events: Readonly<TransportEvents>,
-): void {
-  switch (message.method) {
-    case "introduce": {
-      events.onIntroduction(handle, {
-        peerId: handle.id,
-        dataPort: message.dataPort,
-      });
-      return;
-    }
-    case "peer_list": {
-      events.onPeerList(message.peers);
-      return;
-    }
-    case "peer_joined": {
-      events.onPeerJoined(message.peer);
-      return;
-    }
-    case "become_coordinator": {
-      events.onBecomeCoordinator(message.peerList);
-      return;
-    }
-    case "connect_request": {
-      // Only ever reaches here if a session was somehow promoted without going through WireMeshTransport's own consumeQuarantined handling of it -- can't happen given every requiresApproval accept path routes through consumeQuarantined first, kept here only so an unrecognised-in-context method fails closed rather than falling to the onMessage case below.
-      return;
-    }
-    // Every other wire method -- mesh-state gossip (state_sync/state_update/peer_left) -- has no dedicated TransportEvents callback and falls to the generic onMessage handler, exactly as the old unconditional default case did.
-    case "state_sync":
-    case "state_update":
-    case "peer_left": {
-      events.onMessage(handle, message);
-      return;
-    }
-    default: {
-      // A peer running a newer build can send a wire method this closed union doesn't know about yet -- isMeshMessage's own runtime check only requires a string method field, deliberately looser than MeshMessage's compile-time type, so this branch is reachable at runtime even though every known case above is already covered.
-      events.onMessage(handle, message);
-      return;
-    }
-  }
-}
-
-/** Reads params.verb from an incoming command's params, or undefined if it isn't a plain object with a string verb field. */
-function extractParamsVerb(params: unknown): string | undefined {
-  if (typeof params !== "object" || params === null) return undefined;
-  if (!("verb" in params)) return undefined;
-  return typeof params.verb === "string" ? params.verb : undefined;
+  return generatedCore.extractRouterMessage(command);
 }
 
 /** Extra facts about a request's own transport-level origin that a room-verb handler may need beyond its resolved ConnectionHandle -- currently just the hub-relay address, since RoomVerbHandler's own (request, handle) shape has no way to reach "which raw session/connection this arrived on" (agent-comms#216). Every field is optional, and every call site with nothing to report supplies an empty object rather than omitting origin altogether -- only the hub-relayed dispatch path (dispatchHubRequest, hub-session.ts) has ever anything to report here. */
@@ -122,38 +64,97 @@ export interface RoomRouter {
 }
 
 export function createRoomRouter(options: RoomRouterOptions): RoomRouter {
-  /** A room verb is never carried under FRAME_VERB, so a frame reaching here is not a room request whatever its params claim, and is refused like any other unregistered verb. */
-  async function dispatchRoomVerb(
+  async function handleCommand(
+    isRelayed: boolean,
     request: IncomingManageRequest,
     handle: Readonly<ConnectionHandle>,
     origin: Readonly<RoomRequestOrigin>,
   ): Promise<void> {
-    const verb = extractParamsVerb(request.command.params);
-    // The verb is what a peer sent: look it up among the handlers' own names only, never the members every object has (`constructor`, `toString`), which would be called as a handler.
-    const handler =
-      request.command.verb !== FRAME_VERB &&
-      verb !== undefined &&
-      options.handlers !== undefined &&
-      Object.hasOwn(options.handlers, verb)
-        ? options.handlers[verb]
-        : undefined;
-    if (handler === undefined) {
-      await request
-        .respond({ result: "error", code: "unsupported_verb" })
-        .catch(() => undefined);
-      return;
+    const handlers = options.handlers;
+    // The verb is what a peer sent: look it up among the handlers' own defined names only, never Object.prototype members (`constructor`, `toString`).
+    const registeredVerbs =
+      handlers === undefined
+        ? []
+        : Object.keys(handlers).filter(
+            (verb) =>
+              Object.hasOwn(handlers, verb) && handlers[verb] !== undefined,
+          );
+    const decision = generatedCore.planIncomingRouterRequest(
+      isRelayed,
+      handle.id,
+      request.command,
+      registeredVerbs,
+    );
+    switch (decision.kind) {
+      case "legacyNoopOk": {
+        await request.respond({ result: "ok" }).catch(() => undefined);
+        return;
+      }
+      case "legacyRoute": {
+        try {
+          const action = decision.action;
+          switch (action.kind) {
+            case "onIntroduction":
+              options.events.onIntroduction(handle, {
+                peerId: action.peerId,
+                dataPort: action.dataPort,
+              });
+              break;
+            case "onPeerList":
+              options.events.onPeerList(action.peers);
+              break;
+            case "onPeerJoined":
+              options.events.onPeerJoined(action.peer);
+              break;
+            case "onBecomeCoordinator":
+              options.events.onBecomeCoordinator(action.peerList);
+              break;
+            case "ignoreConnectRequest":
+              break;
+            case "onMessage":
+              options.events.onMessage(handle, action.message);
+              break;
+          }
+        } catch (err) {
+          options.events.onError?.(
+            err instanceof Error ? err : new Error(String(err)),
+          );
+          await request
+            .respond({ result: "error", code: "internal_error" })
+            .catch(() => undefined);
+          return;
+        }
+        await request.respond({ result: "ok" }).catch(() => undefined);
+        return;
+      }
+      case "dispatchRoomVerb": {
+        const handler = handlers?.[decision.verb];
+        if (handler === undefined) {
+          await request
+            .respond({ result: "error", code: "unsupported_verb" })
+            .catch(() => undefined);
+          return;
+        }
+        // A handler that throws on what a peer sent answers that request with an error and is reported; it must not end the loop that reads this session's requests, or the process.
+        let outcome: ManageOutcome;
+        try {
+          outcome = await handler(request, handle, origin);
+        } catch (err) {
+          options.events.onError?.(
+            err instanceof Error ? err : new Error(String(err)),
+          );
+          outcome = { result: "error", code: "internal_error" };
+        }
+        await request.respond(outcome).catch(() => undefined);
+        return;
+      }
+      case "unsupportedVerb": {
+        await request
+          .respond({ result: "error", code: "unsupported_verb" })
+          .catch(() => undefined);
+        return;
+      }
     }
-    // A handler that throws on what a peer sent answers that request with an error and is reported; it must not end the loop that reads this session's requests, or the process.
-    let outcome: ManageOutcome;
-    try {
-      outcome = await handler(request, handle, origin);
-    } catch (err) {
-      options.events.onError?.(
-        err instanceof Error ? err : new Error(String(err)),
-      );
-      outcome = { result: "error", code: "internal_error" };
-    }
-    await request.respond(outcome).catch(() => undefined);
   }
 
   async function handleLocalRequest(
@@ -161,25 +162,7 @@ export function createRoomRouter(options: RoomRouterOptions): RoomRouter {
     handle: Readonly<ConnectionHandle>,
     origin: Readonly<RoomRequestOrigin> = {},
   ): Promise<void> {
-    if (request.command.verb === FRAME_VERB) {
-      const message = extractMessage(request.command);
-      try {
-        if (message !== undefined) {
-          routeLegacyMessage(handle, message, options.events);
-        }
-      } catch (err) {
-        options.events.onError?.(
-          err instanceof Error ? err : new Error(String(err)),
-        );
-        await request
-          .respond({ result: "error", code: "internal_error" })
-          .catch(() => undefined);
-        return;
-      }
-      await request.respond({ result: "ok" }).catch(() => undefined);
-      return;
-    }
-    await dispatchRoomVerb(request, handle, origin);
+    await handleCommand(false, request, handle, origin);
   }
 
   async function handleRelayedRequest(
@@ -187,7 +170,7 @@ export function createRoomRouter(options: RoomRouterOptions): RoomRouter {
     handle: Readonly<ConnectionHandle>,
     origin: Readonly<RoomRequestOrigin> = {},
   ): Promise<void> {
-    await dispatchRoomVerb(request, handle, origin);
+    await handleCommand(true, request, handle, origin);
   }
 
   return {

@@ -1,20 +1,14 @@
 /**
- * Which grouping issuer each known device belongs to, for one kind of issuer: the machine (agent-comms#343, list_agents' machine-grouped output) or the user principal (agent-comms#266). This device's own issuer is known directly; every other device's is read from the proof of that kind in its gossiped agent/self advert and identified cryptographically (membership-proof.ts's identifyMembershipProofIssuer), so a device is placed under an issuer only when that issuer's key signed a current proof for it. A device with no such proof (a hidden agent, which sends no agent/self advert, or a bridge that predates the proof) has no issuer here.
- *
- * The same pass reads each issuer's self display name claim (agent-comms#345, agent-comms#359) from the adverts of the devices it vouches for, and keeps a name only when the claim is signed by that very issuer's key: the issuer is authentic, the content is its own choice.
- *
- * Grouping is display, not trust: a proof names who vouches for a device id, not that the device gossiping it is that device, so nothing here is used to authorise anything. Identifying a proof is cryptography, so verdicts are remembered per proof text until the proof lapses, and the cache is bounded. For the same reason a failure to identify one proof is reported and leaves that device unplaced rather than failing the listing it feeds.
+ * Which grouping issuer each known device belongs to, for one kind of issuer: the machine (agent-comms#343, list_agents' machine-grouped output) or the user principal (agent-comms#266), backed by `WasmIssuerGrouping` (`#503`).
  */
 
+import * as generatedCore from "../../generated/core.js";
 import {
   readMembershipProof,
   type MembershipProofField,
 } from "./gossip-directory.js";
 import type { IdentifiedMembershipProof } from "./membership-proof.js";
 import type { NameClaimVerdict } from "./name-claim.js";
-
-/** The most proofs, and separately the most name claims, whose verdict is remembered. */
-const VERDICT_CACHE_LIMIT = 1024;
 
 export interface IssuerGroupingDeps {
   /** Which agent/self field carries the proofs of the issuer kind this grouping places devices under. */
@@ -28,7 +22,7 @@ export interface IssuerGroupingDeps {
     deviceId: string;
     advert: Readonly<Record<string, unknown>>;
   }[];
-  /** Identifies which issuer a proof shows vouching for a device (MembershipProofs.identify). Called only once getMachineId answers, so the store's identity is attached. */
+  /** Identifies which issuer a proof shows vouching for a device (MembershipProofs.identify). */
   identify: (
     claim: Readonly<{ proof: string; deviceHex: string }>,
   ) => Promise<IdentifiedMembershipProof>;
@@ -46,31 +40,17 @@ export interface IssuerGroupingDeps {
   getOwnName: () => string | undefined;
 }
 
-interface CachedName {
-  subject: string;
-  name: string | undefined;
-  until: number;
-}
-
-interface CachedVerdict {
-  deviceHex: string;
-  /** The issuer the proof names, undefined for a proof that did not verify. */
-  issuer: string | undefined;
-  /** When the verdict stops holding (epoch ms): the proof's own expiry, or never for a refusal, since the same text can never become valid later. */
-  until: number;
-}
-
 export class IssuerGrouping {
-  private readonly verdicts = new Map<string, CachedVerdict>();
-  private readonly names = new Map<string, CachedName>();
+  private readonly core: generatedCore.WasmIssuerGrouping;
 
-  constructor(private readonly deps: Readonly<IssuerGroupingDeps>) {}
+  constructor(private readonly deps: Readonly<IssuerGroupingDeps>) {
+    this.core = new generatedCore.WasmIssuerGrouping(deps.field);
+  }
 
-  /** The issuer (hex) of each device this side can place under one, keyed by device id: this device's own, and every gossiped device with a current, valid proof of this kind. */
+  /** The issuer (hex) of each device this side can place under one, keyed by device id. */
   async issuersByDevice(): Promise<Map<string, string>> {
     const issuers = new Map<string, string>();
     const own = this.deps.getOwnIssuerId();
-    // Without an identity attached there is no clock or revocation view to identify a proof against, and no own issuer either.
     if (own === undefined) return issuers;
     issuers.set(this.deps.getPeerId(), own);
     for (const { deviceId, advert } of this.deps.listKnownDevices()) {
@@ -83,7 +63,7 @@ export class IssuerGrouping {
     return issuers;
   }
 
-  /** The self display name of each issuer this side can place a device under, keyed by issuer id: this device's own from its file, every other one from a claim its own key signed, gossiped by a device it vouches for. */
+  /** The self display name of each issuer this side can place a device under, keyed by issuer id. */
   async issuerNames(): Promise<Map<string, string>> {
     const names = new Map<string, string>();
     const issuers = await this.issuersByDevice();
@@ -105,17 +85,16 @@ export class IssuerGrouping {
     claim: string,
     subject: string,
   ): Promise<string | undefined> {
-    const cached = this.names.get(claim);
-    if (cached?.subject === subject && cached.until > Date.now()) {
+    const cached = this.core.lookupName(claim, subject, Date.now());
+    if (cached.hit) {
       return cached.name;
     }
     const verdict = await this.deps.verifyName({ claim, subject });
-    remember(
-      this.names,
+    this.core.rememberName(
       claim,
-      verdict.ok
-        ? { subject, name: verdict.name, until: verdict.expires }
-        : { subject, name: undefined, until: Number.POSITIVE_INFINITY },
+      subject,
+      verdict.ok ? verdict.name : undefined,
+      verdict.ok ? verdict.expires : Number.POSITIVE_INFINITY,
     );
     return verdict.ok ? verdict.name : undefined;
   }
@@ -124,42 +103,27 @@ export class IssuerGrouping {
     proof: string,
     deviceHex: string,
   ): Promise<string | undefined> {
-    const cached = this.verdicts.get(proof);
-    if (cached?.deviceHex === deviceHex && cached.until > Date.now()) {
+    const cached = this.core.lookupVerdict(proof, deviceHex, Date.now());
+    if (cached.hit) {
       return cached.issuer;
     }
     let verdict: IdentifiedMembershipProof;
     try {
       verdict = await this.deps.identify({ proof, deviceHex });
     } catch (err) {
-      // Not remembered: the failure is in this side's own view (a revocation view that threw, say), not a verdict on the proof, so the next listing tries again.
       this.deps.onError(
-        new Error(
-          `could not identify the ${this.deps.field} proof of ${deviceHex}`,
-          {
-            cause: err,
-          },
-        ),
+        new Error(this.core.errorMessageFor(deviceHex), {
+          cause: err,
+        }),
       );
       return undefined;
     }
-    remember(
-      this.verdicts,
+    this.core.rememberVerdict(
       proof,
-      verdict.ok
-        ? { deviceHex, issuer: verdict.issuerHex, until: verdict.expires }
-        : { deviceHex, issuer: undefined, until: Number.POSITIVE_INFINITY },
+      deviceHex,
+      verdict.ok ? verdict.issuerHex : undefined,
+      verdict.ok ? verdict.expires : Number.POSITIVE_INFINITY,
     );
     return verdict.ok ? verdict.issuerHex : undefined;
-  }
-}
-
-/** Records verdict under key, evicting the oldest entry once the cache holds more than VERDICT_CACHE_LIMIT. */
-function remember<V>(cache: Map<string, V>, key: string, verdict: V): void {
-  cache.delete(key);
-  cache.set(key, verdict);
-  if (cache.size > VERDICT_CACHE_LIMIT) {
-    const oldest = cache.keys().next();
-    if (oldest.done !== true) cache.delete(oldest.value);
   }
 }
