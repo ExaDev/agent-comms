@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.3.0 - 2026-12-18
+#### Features
+- (**bridge**) add napi-rs host plugins, isomorphic protocol wasm, and pure-rust workspace - (8e23213) - *Mearman*
+- (**cli**) implement Phase 1 native bridges, account join, gateway, drain, and session archive - (bb756b5) - *Mearman*
+- (**core**) port mesh runtime, MCP, web server, CLI, and cc-peer bridge to Rust - (7c3a2c7) - *Mearman*
+#### Bug Fixes
+- (**ci**) fix cross-platform tests and prepare Cocogitto release workflow - (8dce81f) - *Mearman*
+
+- - -
+
 
 ## [11.2.0](https://github.com/ExaDev/agent-comms/compare/v11.1.1...v11.2.0) (2026-12-16)
 
