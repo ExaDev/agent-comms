@@ -30,7 +30,9 @@ use agent_comms_core::cc_peer_bridge::{
 };
 use agent_comms_core::host::Host as _;
 use agent_comms_core::identity::generate_identity;
-use agent_comms_core::identity_store::{SlotStore, load_or_create_identity, release_identity_lock};
+use agent_comms_core::identity_store::{
+    IdentitySlot, SlotStore, load_or_create_identity, release_identity_lock,
+};
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_types::{CommsAction, DeliveryEvent, Visibility};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -352,7 +354,7 @@ async fn start_mesh_node(
 ) -> (NativeMeshNode, String) {
     let host = StdHost::new();
     let identity = generate_identity(&host).expect("generate test identity");
-    let slot = agent_comms_core::identity_store::IdentitySlot {
+    let slot = IdentitySlot {
         harness: harness.to_owned(),
         cwd: cwd.to_owned(),
         dir: None,
@@ -796,6 +798,27 @@ async fn default_cc_peer_front_end_to_end_replies_approvals_yield_and_role_loss(
     wait_until(
         || async { front_handle.front().fronted_pids() == vec![sim.pid] },
         "default front re-attaches after bridge lock clears",
+    )
+    .await;
+
+    // 6b. A bare `agent-comms` (the stdio MCP server) holds the session's slot as harness `mcp`, not
+    // `claude-code`. It serves the session just as the channel bridge does, so the front must yield to
+    // it too, or the coordinator builds a second mesh node for every such session.
+    let mcp_slot = IdentitySlot {
+        harness: "mcp".to_owned(),
+        ..slot.clone()
+    };
+    let _ = load_or_create_identity(&mut slot_store, &host, &mcp_slot)
+        .expect("acquire live mcp bridge slot lock");
+    wait_until(
+        || async { front_handle.front().fronted_pids().is_empty() },
+        "default front yields session once a live mcp bridge acquires its slot lock",
+    )
+    .await;
+    release_identity_lock(&host, &mcp_slot).expect("release mcp bridge slot lock");
+    wait_until(
+        || async { front_handle.front().fronted_pids() == vec![sim.pid] },
+        "default front re-attaches after the mcp bridge lock clears",
     )
     .await;
 
