@@ -13,8 +13,8 @@ use crate::identity_store::IdentitySlot;
 pub const CC_PEER_BRIDGE_HARNESS: &str = "cc-peer";
 /// Harness identifier shared by `claude-code` bridges and the default `cc-peer` front.
 pub const CC_PEER_FRONT_HARNESS: &str = "claude-code";
-/// Harnesses a Claude Code session can run its own bridge as, each holding the session's `(harness, cwd)` slot lock while it lives.
-pub const CLAUDE_SESSION_BRIDGE_HARNESSES: [&str; 1] = [CC_PEER_FRONT_HARNESS];
+/// Harnesses a Claude Code session can run its own bridge as, each holding the session's `(harness, cwd)` slot lock while it lives: the channel bridge (`claude-code`) and the generic stdio MCP server that a bare `agent-comms` starts (`mcp`).
+pub const CLAUDE_SESSION_BRIDGE_HARNESSES: [&str; 2] = [CC_PEER_FRONT_HARNESS, "mcp"];
 /// Default agent display name registered by `agent-comms bridge cc-peer`.
 pub const CC_PEER_BRIDGE_AGENT_NAME: &str = "cc-peer-bridge";
 /// Local `cc-peer` peer name registered by the one-shot `bridge cc-peer` process.
