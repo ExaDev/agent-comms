@@ -13,6 +13,8 @@ use crate::identity_store::IdentitySlot;
 pub const CC_PEER_BRIDGE_HARNESS: &str = "cc-peer";
 /// Harness identifier shared by `claude-code` bridges and the default `cc-peer` front.
 pub const CC_PEER_FRONT_HARNESS: &str = "claude-code";
+/// Harnesses a Claude Code session can run its own bridge as, each holding the session's `(harness, cwd)` slot lock while it lives.
+pub const CLAUDE_SESSION_BRIDGE_HARNESSES: [&str; 1] = [CC_PEER_FRONT_HARNESS];
 /// Default agent display name registered by `agent-comms bridge cc-peer`.
 pub const CC_PEER_BRIDGE_AGENT_NAME: &str = "cc-peer-bridge";
 /// Local `cc-peer` peer name registered by the one-shot `bridge cc-peer` process.
@@ -157,7 +159,8 @@ pub fn default_session_name(name: Option<&str>, pid: u32) -> String {
 }
 
 /// Filters `roster` down to live local Claude Code sessions that are not `cc-peer` library peers
-/// and do not already have a live bridge holding their `(claude-code, cwd)` slot lock.
+/// and do not already have a live bridge of any flavour a Claude Code session runs (see
+/// [`CLAUDE_SESSION_BRIDGE_HARNESSES`]) holding their `(harness, cwd)` slot lock.
 #[must_use]
 pub fn select_sessions_to_front<F>(
     roster: &[CcPeerRosterEntrySummary],
@@ -174,8 +177,14 @@ where
         if entry.cwd.is_empty() || entry.messaging_socket_path.is_empty() {
             continue;
         }
-        let slot = compute_front_slot(&entry.cwd, None);
-        if probe_slot_owner(&slot).is_some() {
+        let served = CLAUDE_SESSION_BRIDGE_HARNESSES.iter().any(|harness| {
+            let slot = IdentitySlot {
+                harness: (*harness).to_owned(),
+                ..compute_front_slot(&entry.cwd, None)
+            };
+            probe_slot_owner(&slot).is_some()
+        });
+        if served {
             continue;
         }
         selected.push(entry);
@@ -519,8 +528,7 @@ mod tests {
 
         let roster = [lib, held, entry.clone()];
         let selected = select_sessions_to_front(&roster, |slot| {
-            assert_eq!(slot.harness, "claude-code");
-            (slot.cwd == "/tmp/held").then_some(9999)
+            (slot.harness == "claude-code" && slot.cwd == "/tmp/held").then_some(9999)
         });
         assert_eq!(selected, vec![&entry]);
 
@@ -538,6 +546,58 @@ mod tests {
             None
         );
         assert_eq!(match_inbound_session_index(&["/tmp/a.sock"], None), None);
+    }
+
+    fn session_at(pid: u32, cwd: &str) -> CcPeerRosterEntrySummary {
+        CcPeerRosterEntrySummary {
+            pid,
+            cwd: cwd.to_owned(),
+            name: None,
+            version: Some("2.1.278".to_owned()),
+            messaging_socket_path: format!("/tmp/cc-socks/{pid}.sock"),
+        }
+    }
+
+    /// Every live bridge that serves a Claude Code session holds that session's slot under its own harness name: `claude-code` for the channel bridge and `mcp` for the generic stdio server a bare `agent-comms` starts. A session served by either must not also be fronted, or the coordinator builds a second full mesh node for it, and the nodes of N such sessions dial each other (about 2 * N * N loopback sessions).
+    #[test]
+    fn a_session_served_by_any_claude_bridge_flavour_is_not_fronted() {
+        let channel = session_at(1, "/tmp/channel");
+        let generic = session_at(2, "/tmp/generic");
+        let other_harness = session_at(3, "/tmp/other-harness");
+        let unserved = session_at(4, "/tmp/unserved");
+        let roster = [
+            channel.clone(),
+            generic.clone(),
+            other_harness.clone(),
+            unserved.clone(),
+        ];
+
+        let mut probes = 0_usize;
+        let selected = select_sessions_to_front(&roster, |slot| {
+            probes += 1;
+            match (slot.harness.as_str(), slot.cwd.as_str()) {
+                ("claude-code", "/tmp/channel") => Some(101),
+                ("mcp", "/tmp/generic") => Some(102),
+                // A codex bridge in the same directory serves a Codex session, not this Claude Code one.
+                ("codex", "/tmp/other-harness") => Some(103),
+                _ => None,
+            }
+        });
+
+        assert_eq!(selected, vec![&other_harness, &unserved]);
+        // A session is probed under every harness a Claude Code session can run a bridge as, and no more, so the probe count is bounded by the roster size times that list.
+        assert!(probes <= roster.len() * CLAUDE_SESSION_BRIDGE_HARNESSES.len());
+    }
+
+    /// The work unit behind the CPU report: the number of mesh nodes the coordinator would build for a machine on which every one of N sessions already runs its own bridge.
+    #[test]
+    fn a_machine_whose_sessions_all_run_their_own_bridge_fronts_none() {
+        let roster: Vec<CcPeerRosterEntrySummary> = (1..=27_u32)
+            .map(|pid| session_at(pid, &format!("/tmp/session-{pid}")))
+            .collect();
+        let fronted =
+            select_sessions_to_front(&roster, |slot| (slot.harness == "mcp").then_some(9000));
+        assert_eq!(fronted.len(), 0);
     }
 
     #[test]
