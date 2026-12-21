@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.3.1 - 2026-12-21
+#### Bug Fixes
+- (**cc-peer**) the default front yields to a session's generic mcp bridge - (7ea2451) - *Mearman*
+
+- - -
+
 ## v11.3.0 - 2026-12-18
 #### Features
 - (**bridge**) add napi-rs host plugins, isomorphic protocol wasm, and pure-rust workspace - (8e23213) - *Mearman*
