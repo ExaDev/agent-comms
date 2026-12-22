@@ -6,33 +6,48 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use agent_comms::codex_delivery::{CodexPushOptions, push_to_codex};
+use agent_comms::codex_delivery::{CodexPushOptions, PushError, push_to_codex};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 
 const THREAD_ID: &str = "019a0000-0000-7000-8000-000000000001";
 
-/// A `CODEX_HOME` with a `codex` that logs its arguments and exits with `status`.
+/// How the bridge's own `codex app-server` answers a request to queue.
+#[derive(Clone, Copy)]
+enum Server {
+    Queues,
+    Refuses,
+    Vanishes,
+}
+
+/// A `CODEX_HOME` with a `codex` that logs its arguments and what it is sent.
 struct Home {
     dir: PathBuf,
     options: CodexPushOptions,
 }
 
 impl Home {
-    fn new(label: &str, status: u8) -> Self {
+    fn new(label: &str, server: Server) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         // Under /tmp: a Unix socket path is limited to about a hundred bytes.
         let dir = PathBuf::from(format!("/tmp/ac-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("app-server-control")).unwrap();
         let program = dir.join("codex");
+        let queued = match server {
+            Server::Queues => r#"echo '{"id":2,"result":{}}'"#,
+            Server::Refuses => r#"echo '{"id":2,"error":{"message":"refused"}}'"#,
+            Server::Vanishes => "exit 1",
+        };
         fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho refused >&2\nexit {status}\n",
-                dir.join("queue.log").display()
+                "#!/bin/sh\necho \"$@\" >> '{args}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{log}'\n  case \"$line\" in\n    *'\"id\":1'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *thread/queue/add*) {queued} ;;\n  esac\ndone\n",
+                args = dir.join("args.log").display(),
+                log = dir.join("queue.log").display(),
             ),
         )
         .unwrap();
@@ -40,8 +55,13 @@ impl Home {
         let options = CodexPushOptions {
             program,
             home: Some(dir.clone()),
+            pause: Duration::ZERO,
         };
         Self { dir, options }
+    }
+
+    fn arguments(&self) -> String {
+        fs::read_to_string(self.dir.join("args.log")).unwrap_or_default()
     }
 
     fn socket(&self) -> PathBuf {
@@ -55,7 +75,7 @@ impl Home {
     }
 
     /// Pushes `text` and returns the errors reported along the way.
-    async fn push(&self, text: &str, steer: bool) -> (Result<(), String>, Vec<String>) {
+    async fn push(&self, text: &str, steer: bool) -> (Result<(), PushError>, Vec<String>) {
         let errors = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&errors);
         let result = push_to_codex(&self.options, THREAD_ID, text, steer, &move |err: &str| {
@@ -79,6 +99,7 @@ enum Daemon {
     Idle,
     NotHoldingTheThread,
     RefusingSteer,
+    DroppingSteer,
 }
 
 async fn read_frame(stream: &mut UnixStream) -> Option<Value> {
@@ -145,6 +166,9 @@ fn serve(socket: &Path, daemon: Daemon) -> (tokio::task::JoinHandle<()>, Arc<Mut
                     &json!({ "method": "thread/status/changed", "params": {} }),
                 )
                 .await;
+                if matches!(daemon, Daemon::DroppingSteer) && request["method"] == "turn/steer" {
+                    break;
+                }
                 let reply = if matches!(daemon, Daemon::RefusingSteer)
                     && request["method"] == "turn/steer"
                 {
@@ -159,62 +183,85 @@ fn serve(socket: &Path, daemon: Daemon) -> (tokio::task::JoinHandle<()>, Arc<Mut
     (task, requests)
 }
 
-fn steered(requests: &Mutex<Vec<Value>>) -> Option<Value> {
+/// The parameters of the first `method` request.
+fn asked(requests: &Mutex<Vec<Value>>, method: &str) -> Option<Value> {
     requests
         .lock()
         .unwrap()
         .iter()
-        .find(|request| request["method"] == "turn/steer")
+        .find(|request| request["method"] == method)
         .map(|request| request["params"].clone())
 }
 
 #[tokio::test]
 async fn a_running_turn_is_steered_and_a_daemon_restart_is_picked_up() {
-    let home = Home::new("steer", 0);
+    let home = Home::new("steer", Server::Queues);
 
     let (daemon, requests) = serve(&home.socket(), Daemon::Running);
     assert_eq!(home.push("while-busy", true).await, (Ok(()), Vec::new()));
-    let params = steered(&requests).expect("steered");
+    let params = asked(&requests, "turn/steer").expect("steered");
     assert_eq!(params["expectedTurnId"], "turn-1");
     assert_eq!(params["input"][0]["text"], "while-busy");
     assert_eq!(home.queued(), "");
 
-    // Gone: queued instead. Back again: steered again.
+    // Gone: queued through the bridge's own server. Back again: steered again.
     daemon.abort();
     let _ = daemon.await;
     fs::remove_file(home.socket()).unwrap();
     assert_eq!(home.push("while-down", true).await, (Ok(()), Vec::new()));
     assert!(home.queued().contains("while-down"));
+    // The text never reaches a command line.
+    assert_eq!(home.arguments(), "app-server\n");
 
     let (_daemon, requests) = serve(&home.socket(), Daemon::Running);
     assert_eq!(home.push("after-restart", true).await, (Ok(()), Vec::new()));
-    assert!(steered(&requests).is_some());
+    assert!(asked(&requests, "turn/steer").is_some());
     assert!(!home.queued().contains("after-restart"));
 }
 
 #[tokio::test]
-async fn what_cannot_be_steered_is_queued() {
+async fn what_cannot_be_steered_is_queued_through_the_daemon() {
     for (label, daemon, steer, reported) in [
         ("idle", Daemon::Idle, true, false),
         ("elsewhere", Daemon::NotHoldingTheThread, true, false),
         ("refused", Daemon::RefusingSteer, true, true),
         ("follow-up", Daemon::Running, false, false),
     ] {
-        let home = Home::new(label, 0);
-        let (_daemon, _requests) = serve(&home.socket(), daemon);
+        let home = Home::new(label, Server::Queues);
+        let (_daemon, requests) = serve(&home.socket(), daemon);
         let (result, errors) = home.push(label, steer).await;
         assert_eq!(result, Ok(()), "{label}");
         assert_eq!(!errors.is_empty(), reported, "{label}: {errors:?}");
-        assert_eq!(
-            home.queued(),
-            format!("queue\n--thread\n{THREAD_ID}\n--message\n{label}\n"),
-        );
+        let params = asked(&requests, "thread/queue/add").expect(label);
+        assert_eq!(params["threadId"], THREAD_ID);
+        assert_eq!(params["input"][0]["text"], label);
+        assert_eq!(home.arguments(), "", "{label}");
     }
 }
 
 #[tokio::test]
-async fn a_refused_queue_is_an_error() {
-    let home = Home::new("broken", 1);
-    let (result, _) = home.push("lost", true).await;
-    assert!(result.is_err_and(|err| err.contains("refused")));
+async fn an_unanswered_request_is_never_repeated_another_way() {
+    let home = Home::new("dropped", Server::Queues);
+    let (_daemon, requests) = serve(&home.socket(), Daemon::DroppingSteer);
+    let (result, _) = home.push("once", true).await;
+    assert!(
+        matches!(result, Err(PushError::Unconfirmed(_))),
+        "{result:?}"
+    );
+    assert!(asked(&requests, "thread/queue/add").is_none());
+    assert_eq!(home.queued(), "");
+}
+
+#[tokio::test]
+async fn a_queue_that_fails_says_whether_the_message_may_have_arrived() {
+    let refused = Home::new("broken", Server::Refuses);
+    let (result, _) = refused.push("lost", true).await;
+    assert!(matches!(result, Err(PushError::NotSent(_))), "{result:?}");
+
+    let vanished = Home::new("vanished", Server::Vanishes);
+    let (result, _) = vanished.push("maybe", true).await;
+    assert!(
+        matches!(result, Err(PushError::Unconfirmed(_))),
+        "{result:?}"
+    );
 }
