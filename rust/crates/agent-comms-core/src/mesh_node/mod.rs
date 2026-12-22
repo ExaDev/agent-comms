@@ -142,6 +142,7 @@ pub struct MeshNode {
     pub room_router: RoomRouterCore,
 
     pub delivery_receivers: ReceiverSetIndex,
+    pub delivery_observers: ReceiverSetIndex,
     pub patch_receivers: ReceiverSetIndex,
     has_on_delivery_primary: bool,
     has_on_patch_primary: bool,
@@ -226,6 +227,7 @@ impl MeshNode {
             data_connections: DataConnectionRegistry::new(),
             room_router: RoomRouterCore::new(),
             delivery_receivers: ReceiverSetIndex::new(),
+            delivery_observers: ReceiverSetIndex::new(),
             patch_receivers: ReceiverSetIndex::new(),
             has_on_delivery_primary: false,
             has_on_patch_primary: false,
@@ -327,6 +329,20 @@ impl MeshNode {
         removed
     }
 
+    /// Registers a watcher of arriving events that neither consumes them nor marks them read.
+    pub fn add_delivery_observer(&mut self) -> u64 {
+        let token = self.delivery_observers.add();
+        self.refresh_delivery_observer_flags();
+        token
+    }
+
+    /// Unregisters a token from [`Self::add_delivery_observer`].
+    pub fn remove_delivery_observer(&mut self, token: u64) -> bool {
+        let removed = self.delivery_observers.remove(token);
+        self.refresh_delivery_observer_flags();
+        removed
+    }
+
     /// Updates primary `onPatch` presence and refreshes [`DeliveryEngineCore::has_on_patch`].
     pub fn set_has_on_patch(&mut self, has_primary: bool) {
         self.has_on_patch_primary = has_primary;
@@ -352,6 +368,7 @@ impl MeshNode {
             .delivery_receivers
             .has_any(self.has_on_delivery_primary);
         self.delivery.has_on_patch = self.patch_receivers.has_any(self.has_on_patch_primary);
+        self.delivery.has_delivery_observer = self.delivery_observers.has_any(false);
     }
 
     #[must_use]
@@ -783,6 +800,9 @@ impl MeshNode {
             match fx {
                 DeliveryEffect::DeliverLocally { agent_id, event } => {
                     out.push(MeshEffect::DeliverLocally { agent_id, event });
+                }
+                DeliveryEffect::ObserveDelivery { agent_id, event } => {
+                    out.push(MeshEffect::ObserveDelivery { agent_id, event });
                 }
                 DeliveryEffect::ScheduleMarkReadTimer {
                     timer_id,
@@ -1675,6 +1695,33 @@ impl MeshNode {
                 .deliver_locally_and_broadcast(agent_id, event, &env, host.now_ms()),
             &mut effects,
         );
+        effects
+    }
+
+    /// The unread events queued for `agent_id`, left in the queue.
+    #[must_use]
+    pub fn peek_delivery(&self, agent_id: &str) -> Vec<DeliveryEvent> {
+        self.delivery.peek_delivery(agent_id)
+    }
+
+    /// Removes events returned by [`Self::peek_delivery`] and emits their read receipts.
+    pub fn consume_delivery(
+        &mut self,
+        host: &dyn Host,
+        agent_id: &str,
+        consumed: &[DeliveryEvent],
+    ) -> Vec<MeshEffect> {
+        let slot = self.effective_slot().clone();
+        let env = DeliveryTokenEnv {
+            slot_store: &self.slot_store,
+            host,
+            slot: &slot,
+        };
+        let dfx = self
+            .delivery
+            .consume_delivery(agent_id, consumed, &env, host.now_ms());
+        let mut effects = Vec::new();
+        Self::push_delivery_effects(dfx, &mut effects);
         effects
     }
 

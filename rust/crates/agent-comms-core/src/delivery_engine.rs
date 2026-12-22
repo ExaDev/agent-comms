@@ -849,6 +849,11 @@ pub enum DeliveryEffect {
     BroadcastStateUpdate(MeshMessage),
     NotifyPatch(MeshStatePatch),
     SendRoomRequest(DirectedRoomRequest),
+    /// An event for this peer reached its queue, for listeners that watch without consuming it.
+    ObserveDelivery {
+        agent_id: String,
+        event: DeliveryEvent,
+    },
 }
 
 /// Full sans-IO `DeliveryEngine` holding convergent mesh state, delivery queues, FIFO dedup keys,
@@ -867,6 +872,9 @@ pub struct DeliveryEngineCore {
     pub shut_down: bool,
     pub has_on_delivery: bool,
     pub has_on_patch: bool,
+    /// Whether anything watches arrivals without consuming them (see [`DeliveryEffect::ObserveDelivery`]).
+    pub has_delivery_observer: bool,
+    observed_delivery_keys: VecDeque<String>,
 }
 
 /// Slot/host context required when loading persisted room capability tokens for directed requests.
@@ -992,6 +1000,8 @@ impl DeliveryEngineCore {
         event: &DeliveryEvent,
         _now_ms: u64,
     ) -> Vec<DeliveryEffect> {
+        let mut fx: Vec<DeliveryEffect> =
+            self.observe_delivery(agent_id, event).into_iter().collect();
         let queued = self
             .delivery_queues
             .get(agent_id)
@@ -1007,7 +1017,7 @@ impl DeliveryEngineCore {
             self.shut_down,
         );
         if !decision.fire {
-            return Vec::new();
+            return fx;
         }
         if decision.evict_key.is_some() {
             let _ = self.local_delivery_keys.pop_front();
@@ -1022,14 +1032,83 @@ impl DeliveryEngineCore {
             q.remove(idx);
         }
 
-        let mut fx = vec![DeliveryEffect::DeliverLocally {
+        fx.push(DeliveryEffect::DeliverLocally {
             agent_id: agent_id.to_owned(),
             event: event.clone(),
-        }];
+        });
         if decision.schedule_mark_read
             && let Some(timer_fx) = self.maybe_schedule_mark_read(agent_id, event)
         {
             fx.push(timer_fx);
+        }
+        fx
+    }
+
+    /// Reports a new arrival for this peer to watchers, once per distinct event.
+    fn observe_delivery(
+        &mut self,
+        agent_id: &str,
+        event: &DeliveryEvent,
+    ) -> Option<DeliveryEffect> {
+        if !self.has_delivery_observer
+            || self.shut_down
+            || agent_id != self.peer_id
+            || is_event_already_read(agent_id, event)
+        {
+            return None;
+        }
+        let seen: Vec<String> = self.observed_delivery_keys.iter().cloned().collect();
+        let decision = check_and_record_dedup_key(&seen, canonical_event_key(event), false);
+        if !decision.fire {
+            return None;
+        }
+        if decision.evict_key.is_some() {
+            let _ = self.observed_delivery_keys.pop_front();
+        }
+        self.observed_delivery_keys.extend(decision.event_key);
+        Some(DeliveryEffect::ObserveDelivery {
+            agent_id: agent_id.to_owned(),
+            event: event.clone(),
+        })
+    }
+
+    /// The unread events queued for `agent_id`, in arrival order and without repeats. Nothing is
+    /// removed or marked read: pass what was actually handed over to [`Self::consume_delivery`].
+    #[must_use]
+    pub fn peek_delivery(&self, agent_id: &str) -> Vec<DeliveryEvent> {
+        let mut seen = HashSet::new();
+        self.delivery_queues
+            .get(agent_id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|event| !is_event_already_read(agent_id, event))
+            .filter(|event| seen.insert(canonical_event_key(event)))
+            .cloned()
+            .collect()
+    }
+
+    /// Removes `consumed` from `agent_id`'s queue and sends their read receipts. Events that
+    /// arrived after the matching [`Self::peek_delivery`] stay queued.
+    pub fn consume_delivery(
+        &mut self,
+        agent_id: &str,
+        consumed: &[DeliveryEvent],
+        env: &DeliveryTokenEnv<'_>,
+        now_ms: u64,
+    ) -> Vec<DeliveryEffect> {
+        let keys: HashSet<String> = consumed.iter().map(canonical_event_key).collect();
+        if let Some(queue) = self.delivery_queues.get_mut(agent_id) {
+            queue.retain(|event| !keys.contains(&canonical_event_key(event)));
+        }
+        let mut fx = Vec::new();
+        for target in plan_drain_delivery(consumed) {
+            fx.extend(self.mark_read(
+                &target.message_id,
+                agent_id,
+                target.room.as_deref(),
+                env,
+                now_ms,
+            ));
         }
         fx
     }
@@ -1199,6 +1278,7 @@ impl DeliveryEngineCore {
             }
             MeshStatePatch::Delivery { agent_id, event } => {
                 self.queue_delivery(agent_id, event.clone());
+                fx.extend(self.observe_delivery(agent_id, event));
                 let current_keys: Vec<String> = self.local_delivery_keys.iter().cloned().collect();
                 let decision = plan_apply_patch_delivery(
                     &self.peer_id,

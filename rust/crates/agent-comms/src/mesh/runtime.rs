@@ -327,6 +327,7 @@ pub(super) struct RuntimeInner {
     config: NativeMeshConfig,
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     extra_delivery_listeners: StdMutex<Vec<(u64, DeliveryCallback)>>,
+    delivery_observers: StdMutex<Vec<(u64, DeliveryCallback)>>,
     extra_patch_listeners: StdMutex<Vec<(u64, PatchCallback)>>,
     web_url_status_provider: StdMutex<Option<WebUrlStatusProvider>>,
     pub(super) account_invite_settlers:
@@ -620,6 +621,7 @@ impl NativeMeshNode {
                 config,
                 callbacks,
                 extra_delivery_listeners: StdMutex::new(Vec::new()),
+                delivery_observers: StdMutex::new(Vec::new()),
                 extra_patch_listeners: StdMutex::new(Vec::new()),
                 state: StdMutex::new(core_state),
                 hub,
@@ -3230,6 +3232,61 @@ impl NativeMeshNode {
         }
     }
 
+    fn emit_observed_delivery(&self, agent_id: &str, event: &DeliveryEvent) {
+        let observers: Vec<DeliveryCallback> = self
+            .inner
+            .delivery_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in observers {
+            cb(agent_id, event);
+        }
+    }
+
+    /// Registers a watcher of arriving events. Unlike [`Self::add_delivery_listener`] it does not
+    /// consume them: they stay queued, unread, until [`Self::consume_delivery`].
+    pub fn add_delivery_observer(&self, cb: DeliveryCallback) -> u64 {
+        let token = self.lock_state().node.add_delivery_observer();
+        self.inner
+            .delivery_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((token, cb));
+        token
+    }
+
+    /// Unregisters a token from [`Self::add_delivery_observer`].
+    pub fn remove_delivery_observer(&self, token: u64) -> bool {
+        self.inner
+            .delivery_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != token);
+        self.lock_state().node.remove_delivery_observer(token)
+    }
+
+    /// The unread events queued for `agent_id`, left in the queue.
+    #[must_use]
+    pub fn peek_delivery(&self, agent_id: &str) -> Vec<DeliveryEvent> {
+        self.lock_state().node.peek_delivery(agent_id)
+    }
+
+    /// Removes events returned by [`Self::peek_delivery`] once they have reached the agent, and
+    /// sends their read receipts.
+    pub async fn consume_delivery(&self, agent_id: &str, consumed: &[DeliveryEvent]) {
+        let effects = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            state.node.consume_delivery(&host, agent_id, consumed)
+        };
+        if let Err(err) = self.execute_effects(effects).await {
+            self.emit_error(&err);
+        }
+    }
+
     fn emit_patch(&self, patch: &MeshStatePatch) {
         let primary = self
             .inner
@@ -4525,6 +4582,9 @@ impl NativeMeshNode {
                     MeshEffect::DeliverLocally { agent_id, event } => {
                         self.emit_delivery(&agent_id, &event);
                     }
+                    MeshEffect::ObserveDelivery { agent_id, event } => {
+                        self.emit_observed_delivery(&agent_id, &event);
+                    }
                     MeshEffect::NotifyPatch(patch) => {
                         self.emit_patch(&patch);
                     }
@@ -4922,6 +4982,9 @@ pub(super) fn push_delivery_effect(fx: DeliveryEffect, out: &mut Vec<MeshEffect>
     match fx {
         DeliveryEffect::DeliverLocally { agent_id, event } => {
             out.push(MeshEffect::DeliverLocally { agent_id, event });
+        }
+        DeliveryEffect::ObserveDelivery { agent_id, event } => {
+            out.push(MeshEffect::ObserveDelivery { agent_id, event });
         }
         DeliveryEffect::ScheduleMarkReadTimer {
             timer_id,
