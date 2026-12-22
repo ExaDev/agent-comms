@@ -397,7 +397,16 @@ async fn port_range_probing_ephemeral_fallback_and_validation() {
     let mut opts = default_test_options(tmp.path());
     opts.port = None;
     opts.port_base = Some(base);
-    let handle = start_web_server(opts).await.unwrap();
+    // A process another test is spawning can hold the released ports a moment longer.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let handle = loop {
+        let handle = start_web_server(opts.clone()).await.unwrap();
+        if handle.fallback_from().is_none() || tokio::time::Instant::now() > deadline {
+            break handle;
+        }
+        handle.close().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(handle.port(), base + 2);
     assert_eq!(handle.fallback_from(), None);
     handle.close().await;
