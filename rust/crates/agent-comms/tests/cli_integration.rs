@@ -261,7 +261,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     );
     assert_eq!(
         fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
-        "model = \"gpt-5\"\n# Agent Comms MCP tool server\n[mcp_servers.agent-comms]\ncommand = \"npx\"\nargs = [\"agent-comms\", \"bridge\", \"codex\"]\n"
+        "model = \"gpt-5\"\n# Agent Comms MCP tool server\n[mcp_servers.agent-comms]\ncommand = \"npx\"\nargs = [\"agent-comms\", \"bridge\", \"codex\"]\nenv_vars = [\"CODEX_HOME\"]\n"
     );
     let expected_opencode = OrderedJsonObject::from(vec![
         (
@@ -340,7 +340,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     );
     assert_eq!(
         fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
-        "model = \"gpt-5\"\ncommand = \"npx\"\n"
+        "model = \"gpt-5\"\n"
     );
     assert_eq!(
         fs::read_to_string(cwd.join("opencode.json")).unwrap(),

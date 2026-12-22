@@ -466,7 +466,9 @@ const CODEX_BLOCK: &str = concat!(
     "# Agent Comms MCP tool server\n",
     "[mcp_servers.agent-comms]\n",
     "command = \"npx\"\n",
-    "args = [\"agent-comms\", \"bridge\", \"codex\"]",
+    "args = [\"agent-comms\", \"bridge\", \"codex\"]\n",
+    // Codex passes an MCP server only a few variables; the bridge queues messages under this one.
+    "env_vars = [\"CODEX_HOME\"]",
 );
 
 fn configure_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
@@ -502,9 +504,17 @@ fn remove_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     }
     let content = fs::read_to_string(&toml_path)
         .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
+    let mut in_own_table = false;
     let kept: Vec<&str> = content
         .split('\n')
-        .filter(|line| !line.contains("agent-comms") && !line.contains("Agent Comms"))
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_own_table = trimmed.starts_with("[mcp_servers.agent-comms]")
+                    || trimmed.starts_with("[mcp_servers.agent-comms.");
+            }
+            !in_own_table && trimmed != "# Agent Comms MCP tool server"
+        })
         .collect();
     let joined = kept.join("\n");
     let next = format!("{}\n", joined.trim_end());
