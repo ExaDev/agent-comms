@@ -618,10 +618,17 @@ fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
     fs::create_dir_all(&stub_bin).unwrap();
     make_executable(&stub_bin, "codex");
     let config = codex_home.join("config.toml");
-    // An install from before `env_vars` was written.
+    // An install from before `env_vars` was written, beside values a line scanner misreads.
+    let others = concat!(
+        "note = \"\"\"\n[not a table]\nagent-comms = in prose\n\"\"\"\n",
+        "args = [\"x\\\"[\"]\n",
+        "\n# about the next table\n",
+        "[mcp_servers.\"agent-comms.beta\"]\nkey = 1\n",
+        "[mcp_servers]\nagent-comms-dev = { command = \"x\" }\n",
+    );
     fs::write(
         &config,
-        "[mcp_servers.agent-comms]\ncommand = \"npx\"\n\n# about the next table\n[mcp_servers.\"agent-comms.beta\"]\nkey = 1\n[mcp_servers]\nagent-comms-dev = { command = \"x\" }\nagent-comms.args = [\n  \"a\",\n]\n",
+        format!("{others}\n[mcp_servers.agent-comms]\ncommand = \"npx\"\nargs = [\n  \"a\",\n]\n"),
     )
     .unwrap();
     let run = |command: &str| {
@@ -637,9 +644,6 @@ fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
         assert!(output.status.success(), "{command}: {output:?}");
         fs::read_to_string(&config).unwrap()
     };
-    assert!(run("setup").contains("env_vars = [\"CODEX_HOME\"]\ncommand"));
-    assert_eq!(
-        run("remove"),
-        "\n# about the next table\n[mcp_servers.\"agent-comms.beta\"]\nkey = 1\n[mcp_servers]\nagent-comms-dev = { command = \"x\" }\n"
-    );
+    assert!(run("setup").contains("env_vars = [\"CODEX_HOME\"]"));
+    assert_eq!(run("remove"), others);
 }

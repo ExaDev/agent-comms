@@ -31,6 +31,7 @@ serde_json.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "process"] }
 tokio-rustls.workspace = true
+toml_edit.workspace = true
 webpki-roots.workspace = true
 wire-mesh-core = { workspace = true, features = ["session", "net", "tls", "websocket"] }
 wire-mesh-wire.workspace = true
