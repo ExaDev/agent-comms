@@ -1,7 +1,7 @@
 {
   "name": "agent-comms",
   "description": "Web console SPA build workspace for agent-comms (runtime, CLI, MCP, and N-API/WASM packages are pure Rust in rust/)",
-  "version": "11.3.1",
+  "version": "11.4.0",
   "bugs": "https://github.com/ExaDev/agent-comms/issues",
   "dependencies": {
     "@mantine/core": "9.6.1",

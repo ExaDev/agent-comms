@@ -2,6 +2,27 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.0 - 2026-12-22
+#### Features
+- (**bridges**) deliver mesh events into Codex, and in every tool result - (b395866) - *Mearman*
+#### Bug Fixes
+- (**claude-code**) restore undelivered pending lines in order, with their wake marker - (8d9bf4a) - *Mearman*
+- (**codex**) queue when CODEX_HOME is too long for a socket path - (de77fe3) - *Mearman*
+- (**codex**) never write around a live daemon, or hold back unsent events - (8fd54ee) - *Mearman*
+- (**codex**) push over the app-server protocol, never on a command line - (55877aa) - *Mearman*
+- (**delivery**) offer a repeated request again, and drop stale copies first - (201024e) - *Mearman*
+- (**delivery**) remember what was handed over, and evict informational events first - (591d603) - *Mearman*
+- (**delivery**) indent a message's later lines so it cannot forge a sender - (c5cf79b) - *Mearman*
+- (**delivery**) do not offer a listener's event again from the queue - (f55fb83) - *Mearman*
+- (**delivery**) keep events unread until the agent's harness has them - (19d464d) - *Mearman*
+- (**setup**) add the server inside an inline mcp_servers value - (9e384fa) - *Mearman*
+- (**setup**) edit the Codex config with a TOML parser - (c7c6449) - *Mearman*
+- (**setup**) remove only the agent-comms server from the Codex config - (a648268) - *Mearman*
+- (**setup**) follow CODEX_HOME, update older entries and keep others' lines - (6ff46ac) - *Mearman*
+- (**setup**) forward CODEX_HOME and remove the whole Codex table - (c02c74b) - *Mearman*
+
+- - -
+
 ## v11.3.1 - 2026-12-21
 #### Bug Fixes
 - (**cc-peer**) the default front yields to a session's generic mcp bridge - (7ea2451) - *Mearman*
