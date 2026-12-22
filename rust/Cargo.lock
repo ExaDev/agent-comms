@@ -31,13 +31,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.2",
+ "cpubits",
+ "cpufeatures 0.3.1",
+ "zeroize",
+]
+
+[[package]]
 name = "aes-gcm"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
 dependencies = [
  "aead",
- "aes",
+ "aes 0.8.4",
  "cipher 0.4.4",
  "ctr",
  "ghash",
@@ -105,7 +117,7 @@ dependencies = [
 name = "agent-comms-core"
 version = "0.0.0"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "aes-gcm",
  "agent-comms-protocol",
  "agent-comms-types",
@@ -2362,7 +2374,7 @@ name = "wire-mesh-core"
 version = "0.1.0"
 source = "git+https://github.com/ExaDev/wire-mesh?rev=eb5356697c18c8286a17b2a4d20a6f7d5463fc89#eb5356697c18c8286a17b2a4d20a6f7d5463fc89"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "aes-gcm",
  "async-trait",
  "ed25519-dalek",
