@@ -177,7 +177,8 @@ impl CodexPusher {
                         }
                         Err(PushError::Unconfirmed(err)) => {
                             on_error(&format!("Codex did not confirm delivery: {err}"));
-                            held.extend(events.iter().map(key_of));
+                            // Only what was in the request; the rest was never sent.
+                            held.extend(batch.carried.iter().chain(&batch.announced).map(key_of));
                         }
                         Err(PushError::NotSent(err)) => {
                             inbox.release(&events);

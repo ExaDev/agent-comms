@@ -302,39 +302,42 @@ impl Client {
     }
 }
 
-/// A client on the daemon's control socket, or `None` when no daemon answers there.
+/// A client on the daemon's control socket, or `None` when nothing is listening there. A daemon
+/// that is there but not answering is an error: Codex refuses to write through a second server
+/// beside a running one.
 #[cfg(unix)]
-async fn daemon_client(
-    options: &CodexPushOptions,
-    on_error: &(dyn Fn(&str) + Send + Sync),
-) -> Option<Client> {
-    let socket = options
-        .home
-        .as_ref()?
+async fn daemon_client(options: &CodexPushOptions) -> Result<Option<Client>, String> {
+    use std::io::ErrorKind;
+
+    let Some(home) = &options.home else {
+        return Ok(None);
+    };
+    let socket = home
         .join("app-server-control")
         .join("app-server-control.sock");
-    if !socket.exists() {
-        return None;
-    }
     let connect = async {
+        let stream = match tokio::net::UnixStream::connect(&socket).await {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(format!("app-server socket: {err}")),
+        };
         let mut client = Client {
-            wire: Wire::Daemon(websocket::connect(&socket).await?),
+            wire: Wire::Daemon(websocket::upgrade(stream).await?),
             next_id: 1,
         };
         client.initialise().await?;
-        Ok::<_, String>(client)
+        Ok(Some(client))
     };
-    match tokio::time::timeout(REPLY_TIMEOUT, connect).await {
-        Ok(Ok(client)) => Some(client),
-        Ok(Err(err)) => {
-            on_error(&format!("Codex app-server daemon unusable: {err}"));
-            None
-        }
-        Err(_) => {
-            on_error("Codex app-server daemon did not answer in time");
-            None
-        }
-    }
+    tokio::time::timeout(REPLY_TIMEOUT, connect)
+        .await
+        .map_err(|_| "Codex app-server daemon did not answer in time".to_owned())?
 }
 
 /// Delivers `text` to `thread_id` by steering its running turn (when `steer`) or queueing it.
@@ -351,7 +354,7 @@ pub async fn push_to_codex(
     on_error: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<(), PushError> {
     #[cfg(unix)]
-    if let Some(mut client) = daemon_client(options, on_error).await {
+    if let Some(mut client) = daemon_client(options).await.map_err(PushError::NotSent)? {
         return client.deliver(thread_id, text, steer, on_error).await;
     }
 
@@ -386,8 +389,6 @@ pub async fn push_to_codex(
 mod websocket {
     //! The little of RFC 6455 that the daemon's control socket needs.
 
-    use std::path::Path;
-
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::UnixStream;
 
@@ -412,8 +413,7 @@ mod websocket {
         Ok(bytes)
     }
 
-    pub async fn connect(socket: &Path) -> Result<UnixStream, String> {
-        let mut stream = UnixStream::connect(socket).await.map_err(io)?;
+    pub async fn upgrade(mut stream: UnixStream) -> Result<UnixStream, String> {
         let request = format!(
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
             base64(&random::<16>()?)
