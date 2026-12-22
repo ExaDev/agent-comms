@@ -621,7 +621,7 @@ fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
     // An install from before `env_vars` was written.
     fs::write(
         &config,
-        "[mcp_servers.agent-comms]\ncommand = \"npx\"\n\n# about the next table\n[other]\nkey = 1\n",
+        "[mcp_servers.agent-comms]\ncommand = \"npx\"\n\n# about the next table\n[mcp_servers.\"agent-comms.beta\"]\nkey = 1\n[mcp_servers]\nagent-comms-dev = { command = \"x\" }\nagent-comms.args = [\n  \"a\",\n]\n",
     )
     .unwrap();
     let run = |command: &str| {
@@ -640,6 +640,6 @@ fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
     assert!(run("setup").contains("env_vars = [\"CODEX_HOME\"]\ncommand"));
     assert_eq!(
         run("remove"),
-        "\n# about the next table\n[other]\nkey = 1\n"
+        "\n# about the next table\n[mcp_servers.\"agent-comms.beta\"]\nkey = 1\n[mcp_servers]\nagent-comms-dev = { command = \"x\" }\n"
     );
 }
