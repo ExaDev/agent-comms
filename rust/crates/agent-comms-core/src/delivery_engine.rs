@@ -136,15 +136,13 @@ pub fn append_delivery_queue(queue: &mut Vec<DeliveryEvent>, event: DeliveryEven
 /// offered again: ten full queues' worth.
 const HANDED_OVER_MEMORY: usize = 10 * MAX_QUEUED_DELIVERIES_PER_AGENT;
 
-/// Whether two arrivals of an equal `event` are necessarily one occurrence. A join request or a
-/// status carries no id of its own, so an equal one can be a new one.
+/// Whether two arrivals of an equal `event` are necessarily one occurrence. Join and connection
+/// requests, invites and statuses carry no id of their own, so an equal one can be a new one.
 const fn has_own_id(event: &DeliveryEvent) -> bool {
     matches!(
         event,
         DeliveryEvent::RoomMessage { .. }
             | DeliveryEvent::Dm { .. }
-            | DeliveryEvent::DeliveryStatus { .. }
-            | DeliveryEvent::ConnectionRequest { .. }
             | DeliveryEvent::CapabilityRequest { .. }
     )
 }
@@ -935,6 +933,26 @@ impl DeliveryEngineCore {
     }
 
     pub fn queue_delivery(&mut self, agent_id: &str, event: DeliveryEvent) {
+        if agent_id == self.peer_id {
+            self.renew(&event);
+        }
+        self.append_to_queue(agent_id, event);
+    }
+
+    /// Queues `event` as it is, for a replicated copy of a delivery made elsewhere.
+    fn append_to_queue(&mut self, agent_id: &str, event: DeliveryEvent) {
+        // Copies already handed over give way before anything unread is evicted.
+        if agent_id == self.peer_id
+            && let Some(queue) = self.delivery_queues.get(agent_id)
+            && queue.len() >= MAX_QUEUED_DELIVERIES_PER_AGENT
+        {
+            let unread: Vec<DeliveryEvent> = queue
+                .iter()
+                .filter(|queued| !self.was_handed_over(queued))
+                .cloned()
+                .collect();
+            self.delivery_queues.set(agent_id.to_owned(), unread);
+        }
         let mut queue = self
             .delivery_queues
             .get(agent_id)
@@ -992,7 +1010,6 @@ impl DeliveryEngineCore {
         env: &DeliveryTokenEnv<'_>,
         now_ms: u64,
     ) -> Vec<DeliveryEffect> {
-        self.renew(&event);
         self.queue_delivery(agent_id, event.clone());
         let mut fx = Vec::new();
         match &event {
@@ -1090,13 +1107,14 @@ impl DeliveryEngineCore {
     }
 
     /// Called for a delivery made now, not a replicated copy: an equal event without an id of its
-    /// own is a new occurrence and must be offered again.
+    /// own is a new occurrence, to be offered and announced again.
     fn renew(&mut self, event: &DeliveryEvent) {
         if !has_own_id(event) {
             let key = handed_over_key(event);
             self.handed_over.retain(|seen| seen != &key);
-            let observed = canonical_event_key(event);
-            self.observed_delivery_keys.retain(|seen| seen != &observed);
+            let fired = canonical_event_key(event);
+            self.observed_delivery_keys.retain(|seen| seen != &fired);
+            self.local_delivery_keys.retain(|seen| seen != &fired);
         }
     }
 
@@ -1339,7 +1357,7 @@ impl DeliveryEngineCore {
                 }
             }
             MeshStatePatch::Delivery { agent_id, event } => {
-                self.queue_delivery(agent_id, event.clone());
+                self.append_to_queue(agent_id, event.clone());
                 fx.extend(self.observe_delivery(agent_id, event));
                 let current_keys: Vec<String> = self.local_delivery_keys.iter().cloned().collect();
                 let decision = plan_apply_patch_delivery(
@@ -1383,7 +1401,6 @@ impl DeliveryEngineCore {
         event: DeliveryEvent,
         env: &DeliveryTokenEnv<'_>,
     ) -> Vec<DeliveryEffect> {
-        self.renew(&event);
         self.queue_delivery(member_id, event.clone());
         match plan_deliver_to_member(&self.peer_id, member_id, room_path, event) {
             DeliverToMemberPlan::Local { agent_id, event } => {
@@ -1717,15 +1734,50 @@ mod tests {
             host: &host,
             slot: &slot,
         };
-        let event = join_request();
-        core.queue_delivery(&peer_a(), event.clone());
-        core.consume_delivery(&peer_a(), std::slice::from_ref(&event), &env, 0);
-        // Another peer's replica brings the copy back.
-        core.queue_delivery(&peer_a(), event.clone());
-        assert_eq!(core.peek_delivery(&peer_a()), Vec::new());
-        // The requester asking again is a new request.
-        core.deliver_locally_and_broadcast(&peer_a(), event.clone(), &env, 0);
-        assert_eq!(core.peek_delivery(&peer_a()), vec![event]);
+        let connection = DeliveryEvent::ConnectionRequest {
+            connection_id: peer_b(),
+            peer_id: peer_b(),
+            data_port: 1.0,
+            name: "b".to_owned(),
+            fingerprint: peer_b(),
+        };
+        for event in [join_request(), connection] {
+            core.queue_delivery(&peer_a(), event.clone());
+            core.consume_delivery(&peer_a(), std::slice::from_ref(&event), &env, 0);
+            // Another peer's replica brings the copy back.
+            core.apply_patch(MeshStatePatch::Delivery {
+                agent_id: peer_a(),
+                event: event.clone(),
+            });
+            assert_eq!(core.peek_delivery(&peer_a()), Vec::new());
+            // The requester asking again is a new request.
+            core.queue_delivery(&peer_a(), event.clone());
+            assert_eq!(core.peek_delivery(&peer_a()), vec![event.clone()]);
+            core.consume_delivery(&peer_a(), std::slice::from_ref(&event), &env, 0);
+        }
+    }
+
+    #[test]
+    fn copies_already_handed_over_make_room_before_anything_is_evicted() {
+        let mut core = DeliveryEngineCore::new(peer_a());
+        core.has_on_delivery = true;
+        for n in 0..MAX_QUEUED_DELIVERIES_PER_AGENT {
+            // A patch leaves what it fires in the queue.
+            core.apply_patch(MeshStatePatch::Delivery {
+                agent_id: peer_a(),
+                event: DeliveryEvent::RoomJoinRequest {
+                    room: n.to_string(),
+                    requester_id: peer_b(),
+                },
+            });
+        }
+        core.has_on_delivery = false;
+        let status = DeliveryEvent::MemberJoined {
+            room: "lounge".to_owned(),
+            agent: peer_b(),
+        };
+        core.queue_delivery(&peer_a(), status.clone());
+        assert_eq!(core.peek_delivery(&peer_a()), vec![status]);
     }
 
     #[test]
