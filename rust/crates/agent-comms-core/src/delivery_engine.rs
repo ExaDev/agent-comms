@@ -1072,8 +1072,8 @@ impl DeliveryEngineCore {
         })
     }
 
-    /// The unread events queued for `agent_id`, in arrival order and without repeats. Nothing is
-    /// removed or marked read: pass what was actually handed over to [`Self::consume_delivery`].
+    /// The unread events queued for `agent_id` that no listener has been handed, in arrival order
+    /// and without repeats. Nothing is removed or marked read: pass what was actually handed over to [`Self::consume_delivery`].
     #[must_use]
     pub fn peek_delivery(&self, agent_id: &str) -> Vec<DeliveryEvent> {
         let mut seen = HashSet::new();
@@ -1082,7 +1082,11 @@ impl DeliveryEngineCore {
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|event| !is_event_already_read(agent_id, event))
-            .filter(|event| seen.insert(canonical_event_key(event)))
+            .filter(|event| {
+                let key = canonical_event_key(event);
+                // A patch queues an event again, or leaves it queued, after a listener had it.
+                !self.local_delivery_keys.contains(&key) && seen.insert(key)
+            })
             .cloned()
             .collect()
     }
@@ -1613,6 +1617,26 @@ mod tests {
         incoming.member_joins.set(peer_c.clone(), 3.0);
         let merged = merge_room_records(Some(&r), incoming);
         assert_eq!(merged.members, vec![peer_a(), peer_c]);
+    }
+
+    #[test]
+    fn what_a_listener_was_handed_is_not_offered_again_from_the_queue() {
+        let mut core = DeliveryEngineCore::new(peer_a());
+        core.has_on_delivery = true;
+        let event = DeliveryEvent::RoomJoinRequest {
+            room: "lounge".to_owned(),
+            requester_id: peer_b(),
+        };
+        // A replicated patch queues the event and fires the listener.
+        let fx = core.apply_patch(MeshStatePatch::Delivery {
+            agent_id: peer_a(),
+            event,
+        });
+        assert!(
+            fx.iter()
+                .any(|f| matches!(f, DeliveryEffect::DeliverLocally { .. }))
+        );
+        assert_eq!(core.peek_delivery(&peer_a()), Vec::new());
     }
 
     #[test]

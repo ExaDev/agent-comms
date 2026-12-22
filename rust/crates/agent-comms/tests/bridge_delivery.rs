@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
+/// Long enough for replicated copies of an event to follow the first.
+const SETTLE: Duration = Duration::from_secs(1);
 const THREAD_ID: &str = "019a0000-0000-7000-8000-000000000001";
 
 struct TempDir(PathBuf);
@@ -297,6 +299,23 @@ async fn every_event_reaches(kind: McpBridgeKind, codex_status: u8) {
         .call(json!({ "action": "send", "target": "lounge", "content": "room-hello" }))
         .await;
     receiver.receive(via, "room-hello").await;
+
+    // Once each: replicated state must not bring back what the agent already has.
+    tokio::time::sleep(SETTLE).await;
+    receiver.call(json!({ "action": "whoami" })).await;
+    let received = match via {
+        McpBridgeKind::Codex => {
+            fs::read_to_string(receiver.codex_log.as_ref().unwrap()).unwrap() + &receiver.results
+        }
+        McpBridgeKind::Mcp | McpBridgeKind::ClaudeCode => receiver.results.clone(),
+    };
+    for needle in ["direct-hello", "room-hello"] {
+        assert_eq!(
+            received.matches(needle).count(),
+            1,
+            "{kind:?} got {needle:?} other than once: {received}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
