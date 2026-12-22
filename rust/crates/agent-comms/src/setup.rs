@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use toml_edit::{Array, DocumentMut, Item, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Value, value};
 
 use agent_comms_core::ordered_json::{
     OrderedJsonObject, OrderedJsonValue, parse_json_ordered, to_pretty_json_line,
@@ -483,6 +483,17 @@ fn parse_codex_config(path: &Path, content: &str) -> Result<DocumentMut, String>
     })
 }
 
+/// [`CODEX_BLOCK`]'s server as an inline value.
+fn inline_codex_server() -> InlineTable {
+    let mut server = InlineTable::new();
+    server.insert("command", "npx".into());
+    let args: Array = [CODEX_SERVER, "bridge", "codex"].into_iter().collect();
+    server.insert("args", Value::Array(args));
+    let vars: Array = [CODEX_ENV_VAR].into_iter().collect();
+    server.insert(CODEX_ENV_KEY, Value::Array(vars));
+    server
+}
+
 const CODEX_BLOCK: &str = concat!(
     "# Agent Comms MCP tool server\n",
     "[mcp_servers.agent-comms]\n",
@@ -524,10 +535,18 @@ fn configure_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
         // Another name for the same server.
         None if content.contains(CODEX_SERVER) => "Already in",
         None => {
-            let next = format!("{}\n{CODEX_BLOCK}\n", content.trim_end());
-            // Appending a table is invalid when the servers are written as an inline value.
-            parse_codex_config(&toml_path, &next)?;
-            write(&next)?;
+            // A table header cannot extend an inline `mcp_servers` value, so that is edited.
+            let inline = document
+                .get_mut(CODEX_SERVERS)
+                .and_then(Item::as_value_mut)
+                .and_then(Value::as_inline_table_mut);
+            match inline {
+                Some(servers) => {
+                    servers.insert(CODEX_SERVER, Value::InlineTable(inline_codex_server()));
+                    write(&document.to_string())?;
+                }
+                None => write(&format!("{}\n{CODEX_BLOCK}\n", content.trim_end()))?,
+            }
             "Appended MCP server to"
         }
     };

@@ -646,4 +646,9 @@ fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
     };
     assert!(run("setup").contains("env_vars = [\"CODEX_HOME\"]"));
     assert_eq!(run("remove"), others);
+
+    let inline = "mcp_servers = { other = { command = \"x\" } }\n";
+    fs::write(&config, inline).unwrap();
+    assert!(run("setup").contains("agent-comms = { command = \"npx\""));
+    assert_eq!(run("remove"), inline);
 }
