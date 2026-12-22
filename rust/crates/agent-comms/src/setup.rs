@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use toml_edit::{Array, DocumentMut, Item, value};
 
 use agent_comms_core::ordered_json::{
     OrderedJsonObject, OrderedJsonValue, parse_json_ordered, to_pretty_json_line,
@@ -467,90 +468,19 @@ fn codex_toml_path(env: &SetupEnv) -> PathBuf {
         .join("config.toml")
 }
 
+const CODEX_SERVERS: &str = "mcp_servers";
+const CODEX_SERVER: &str = "agent-comms";
 /// Codex passes an MCP server only a few variables; the bridge queues messages under this one.
-const CODEX_ENV_LINE: &str = "env_vars = [\"CODEX_HOME\"]";
+const CODEX_ENV_KEY: &str = "env_vars";
+const CODEX_ENV_VAR: &str = "CODEX_HOME";
 
-const CODEX_SERVER: [&str; 2] = ["mcp_servers", "agent-comms"];
-
-/// The parts of a dotted TOML key or table header, unquoted: `a."b.c"` is `a` then `b.c`.
-fn toml_key(text: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut quote = None;
-    for ch in text.chars() {
-        match quote {
-            Some(open) if ch == open => quote = None,
-            Some(_) => parts
-                .iter_mut()
-                .rev()
-                .take(1)
-                .for_each(|part| part.push(ch)),
-            None if matches!(ch, '"' | '\'') => quote = Some(ch),
-            None if ch == '.' => parts.push(String::new()),
-            None if matches!(ch, '=' | ']' | '#') => break,
-            None if ch == '[' || ch.is_whitespace() => {}
-            None => parts
-                .iter_mut()
-                .rev()
-                .take(1)
-                .for_each(|part| part.push(ch)),
-        }
-    }
-    parts
-}
-
-/// How many more `[` and `{` than `]` and `}` a line opens, outside strings and comments.
-fn bracket_balance(line: &str) -> i32 {
-    let mut balance = 0;
-    let mut quote = None;
-    for ch in line.chars() {
-        match quote {
-            Some(open) if ch == open => quote = None,
-            Some(_) => {}
-            None => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '#' => break,
-                '[' | '{' => balance += 1,
-                ']' | '}' => balance -= 1,
-                _ => {}
-            },
-        }
-    }
-    balance
-}
-
-/// `content` without the `agent-comms` server, in whichever form it was written, and nothing else.
-fn without_codex_server(content: &str) -> String {
-    let is_server = |parts: &[String]| parts.iter().take(2).eq(CODEX_SERVER.iter());
-    let mut table: Vec<String> = Vec::new();
-    // Brackets left open by a value that runs over several lines, and whether it is dropped.
-    let (mut open, mut dropping) = (0, false);
-    let kept: Vec<&str> = content
-        .split('\n')
-        .filter(|line| {
-            let trimmed = line.trim();
-            if open > 0 {
-                open += bracket_balance(trimmed);
-                return !dropping;
-            }
-            if trimmed == "# Agent Comms MCP tool server" {
-                return false;
-            }
-            // Comments and blank lines may belong to the table that follows.
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return true;
-            }
-            if trimmed.starts_with('[') {
-                table = toml_key(trimmed);
-                return !is_server(&table);
-            }
-            open = bracket_balance(trimmed);
-            let mut key = table.clone();
-            key.extend(toml_key(trimmed));
-            dropping = is_server(&key);
-            !dropping
-        })
-        .collect();
-    format!("{}\n", kept.join("\n").trim_end())
+fn parse_codex_config(path: &Path, content: &str) -> Result<DocumentMut, String> {
+    content.parse().map_err(|e| {
+        format!(
+            "{} is not valid TOML, so it was left alone: {e}",
+            path.display()
+        )
+    })
 }
 
 const CODEX_BLOCK: &str = concat!(
@@ -563,44 +493,45 @@ const CODEX_BLOCK: &str = concat!(
 
 fn configure_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     let toml_path = codex_toml_path(env);
-    if toml_path.exists() {
-        let content = fs::read_to_string(&toml_path)
-            .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
-        let lines: Vec<&str> = content.split('\n').collect();
-        let table = lines
-            .iter()
-            .position(|line| line.trim().starts_with('[') && toml_key(line.trim()) == CODEX_SERVER);
-        let lacks_env = table.filter(|at| {
-            !lines[at + 1..]
-                .iter()
-                .take_while(|line| !line.trim_start().starts_with('['))
-                .any(|line| line.trim_start().starts_with("env_vars"))
-        });
-        if let Some(at) = lacks_env {
-            let mut next = lines.clone();
-            next.insert(at + 1, CODEX_ENV_LINE);
-            fs::write(&toml_path, next.join("\n"))
-                .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
-            writeln!(out, "  → Updated {}", toml_path.display()).map_err(|e| e.to_string())?;
-        } else if content.contains("agent-comms") {
-            writeln!(out, "  → Already in {}", toml_path.display()).map_err(|e| e.to_string())?;
-        } else {
-            let next = format!("{}\n{CODEX_BLOCK}\n", content.trim_end());
-            fs::write(&toml_path, next)
-                .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
-            writeln!(out, "  → Appended MCP server to {}", toml_path.display())
-                .map_err(|e| e.to_string())?;
-        }
-    } else {
+    let write = |content: &str| {
+        fs::write(&toml_path, content)
+            .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))
+    };
+    if !toml_path.exists() {
         if let Some(parent) = toml_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&toml_path, format!("{CODEX_BLOCK}\n"))
-            .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
-        writeln!(out, "  → Created {}", toml_path.display()).map_err(|e| e.to_string())?;
+        write(&format!("{CODEX_BLOCK}\n"))?;
+        return writeln!(out, "  → Created {}", toml_path.display()).map_err(|e| e.to_string());
     }
-    Ok(())
+    let content = fs::read_to_string(&toml_path)
+        .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
+    let mut document = parse_codex_config(&toml_path, &content)?;
+    let server = document
+        .get_mut(CODEX_SERVERS)
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut(CODEX_SERVER))
+        .and_then(Item::as_table_like_mut);
+    let done = match server {
+        Some(server) if !server.contains_key(CODEX_ENV_KEY) => {
+            let vars: Array = [CODEX_ENV_VAR].into_iter().collect();
+            server.insert(CODEX_ENV_KEY, value(vars));
+            write(&document.to_string())?;
+            "Updated"
+        }
+        Some(_) => "Already in",
+        // Another name for the same server.
+        None if content.contains(CODEX_SERVER) => "Already in",
+        None => {
+            let next = format!("{}\n{CODEX_BLOCK}\n", content.trim_end());
+            // Appending a table is invalid when the servers are written as an inline value.
+            parse_codex_config(&toml_path, &next)?;
+            write(&next)?;
+            "Appended MCP server to"
+        }
+    };
+    writeln!(out, "  → {done} {}", toml_path.display()).map_err(|e| e.to_string())
 }
 
 fn remove_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
@@ -610,7 +541,15 @@ fn remove_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     }
     let content = fs::read_to_string(&toml_path)
         .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
-    let next = without_codex_server(&content);
+    let mut document = parse_codex_config(&toml_path, &content)?;
+    let removed = document
+        .get_mut(CODEX_SERVERS)
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.remove(CODEX_SERVER));
+    if removed.is_none() {
+        return Ok(());
+    }
+    let next = format!("{}\n", document.to_string().trim_end());
     fs::write(&toml_path, next)
         .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
     writeln!(out, "  Removed agent-comms from {}", toml_path.display())
