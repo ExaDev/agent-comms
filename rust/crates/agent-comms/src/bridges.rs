@@ -46,7 +46,7 @@ use crate::chat_controller::ChatController;
 use crate::codex_delivery::CodexPushOptions;
 use crate::drain::{
     cleanup_stale_pending_files, drain_pending_events, find_claude_pid, pending_file_path,
-    record_pending_event, restore_pending_lines,
+    record_pending_event, restore_pending_lines, wake_marker_path,
 };
 use crate::mesh::{FIRST_CONTACT_PORT, NativeMeshCallbacks};
 use crate::shutdown_signals::{
@@ -267,6 +267,7 @@ async fn finish_tool_call<W: AsyncWrite + Unpin>(
         }
     };
     let events = inbox.claim(|_| true);
+    let woke = pending_path.is_some_and(|path| wake_marker_path(path).exists());
     let spooled = match pending_path.map(drain_pending_events) {
         Some(Ok(lines)) => lines,
         Some(Err(err)) => {
@@ -276,7 +277,8 @@ async fn finish_tool_call<W: AsyncWrite + Unpin>(
         None => Vec::new(),
     };
     let restore = || {
-        if let Some(Err(err)) = pending_path.map(|path| restore_pending_lines(path, &spooled)) {
+        if let Some(Err(err)) = pending_path.map(|path| restore_pending_lines(path, &spooled, woke))
+        {
             emit_bridge_error(&err);
         }
     };

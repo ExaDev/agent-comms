@@ -366,24 +366,46 @@ pub fn marked(line: &str) -> String {
     }
 }
 
-/// Puts drained lines back when they did not reach the agent after all.
+/// Puts drained lines back, ahead of anything recorded since, when they did not reach the agent
+/// after all. `wake` restores the marker that woke an idle session for them.
 ///
 /// # Errors
 ///
 /// Propagates directory or file creation/write failures.
-pub fn restore_pending_lines(pending_file: &Path, lines: &[String]) -> Result<(), String> {
+pub fn restore_pending_lines(
+    pending_file: &Path,
+    lines: &[String],
+    wake: bool,
+) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
+    let failed =
+        |err: std::io::Error| format!("failed to restore {}: {err}", pending_file.display());
+    let since = PathBuf::from(format!(
+        "{}.restoring-{}",
+        pending_file.display(),
+        std::process::id()
+    ));
+    let newer = match fs::rename(pending_file, &since) {
+        Ok(()) => fs::read_to_string(&since).map_err(failed)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(failed(err)),
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(pending_file)
-        .map_err(|err| format!("failed to reopen {}: {err}", pending_file.display()))?;
-    lines.iter().try_for_each(|line| {
-        writeln!(file, "{line}")
-            .map_err(|err| format!("failed to restore {}: {err}", pending_file.display()))
-    })
+        .map_err(failed)?;
+    for line in lines {
+        writeln!(file, "{line}").map_err(failed)?;
+    }
+    file.write_all(newer.as_bytes()).map_err(failed)?;
+    let _ = fs::remove_file(&since);
+    if wake {
+        fs::write(wake_marker_path(pending_file), b"").map_err(failed)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -416,6 +438,22 @@ mod tests {
                 streaming_behavior: behavior,
             },
         }
+    }
+
+    #[test]
+    fn restored_lines_come_back_first_and_wake_again() {
+        let home = make_dir("restore");
+        let pending = pending_file_path("/tmp/repo", Some(7), &home);
+        record_pending_event(&pending, &dm_event(None)).expect("record");
+        let lines = drain_pending_events(&pending).expect("drain");
+        record_pending_event(&pending, &dm_event(Some(StreamingBehavior::Info))).expect("record");
+
+        restore_pending_lines(&pending, &lines, true).expect("restore");
+        assert!(wake_marker_path(&pending).exists());
+        let back = drain_pending_events(&pending).expect("drain again");
+        assert_eq!(back.len(), 2);
+        assert_eq!(back.first(), lines.first());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
