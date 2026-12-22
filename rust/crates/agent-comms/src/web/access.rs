@@ -1,8 +1,11 @@
 //! Host network interface inspection and runtime enforcement wrapper around `agent_comms_core::web_access`.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::fs;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::Ipv6Addr;
 
 use agent_comms_core::web_access::{
     AuthoriseConfig, AuthoriseDecision, AuthoriseRequest, EVENTS_PATH, HOSTED_DASHBOARD_ORIGIN,
