@@ -330,6 +330,10 @@ pub enum MeshEffect {
         agent_id: String,
         event: DeliveryEvent,
     },
+    ObserveDelivery {
+        agent_id: String,
+        event: DeliveryEvent,
+    },
     NotifyPatch(MeshStatePatch),
     ScheduleMarkReadTimer {
         timer_id: u64,

@@ -157,7 +157,9 @@ impl ChatController {
         let error_listeners: Arc<StdMutex<Vec<(u64, ChatErrorCallback)>>> =
             Arc::new(StdMutex::new(Vec::new()));
         let listeners_for_cb = Arc::clone(&message_listeners);
-        let token = node.add_delivery_listener(Arc::new(move |_agent_id, event| {
+        // An observer, not a delivery listener: the dashboard showing a message is not the agent
+        // receiving it, so the peer's bridge must still find it unread in the queue.
+        let token = node.add_delivery_observer(Arc::new(move |_agent_id, event| {
             let snapshot: Vec<ChatMessageCallback> = listeners_for_cb
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -859,7 +861,7 @@ impl ChatController {
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
                 if let Some(tok) = token {
-                    let _ = inner.node.remove_delivery_listener(tok);
+                    let _ = inner.node.remove_delivery_observer(tok);
                 }
                 let front = inner
                     .front_handle

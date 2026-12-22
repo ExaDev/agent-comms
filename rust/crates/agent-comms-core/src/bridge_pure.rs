@@ -417,5 +417,7 @@ pub fn is_actionable_event(event: &DeliveryEvent) -> bool {
             | DeliveryEvent::RoomMessage { .. }
             | DeliveryEvent::RoomInvite { .. }
             | DeliveryEvent::RoomJoinRequest { .. }
+            | DeliveryEvent::ConnectionRequest { .. }
+            | DeliveryEvent::CapabilityRequest { .. }
     )
 }
