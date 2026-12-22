@@ -470,16 +470,87 @@ fn codex_toml_path(env: &SetupEnv) -> PathBuf {
 /// Codex passes an MCP server only a few variables; the bridge queues messages under this one.
 const CODEX_ENV_LINE: &str = "env_vars = [\"CODEX_HOME\"]";
 
-const CODEX_TABLE: &str = "[mcp_servers.agent-comms]";
+const CODEX_SERVER: [&str; 2] = ["mcp_servers", "agent-comms"];
 
-/// A TOML table header without the spacing and quoting that do not change its meaning.
-fn toml_header(line: &str) -> String {
-    line.split('#')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '\''))
-        .collect()
+/// The parts of a dotted TOML key or table header, unquoted: `a."b.c"` is `a` then `b.c`.
+fn toml_key(text: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quote = None;
+    for ch in text.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => parts
+                .iter_mut()
+                .rev()
+                .take(1)
+                .for_each(|part| part.push(ch)),
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch == '.' => parts.push(String::new()),
+            None if matches!(ch, '=' | ']' | '#') => break,
+            None if ch == '[' || ch.is_whitespace() => {}
+            None => parts
+                .iter_mut()
+                .rev()
+                .take(1)
+                .for_each(|part| part.push(ch)),
+        }
+    }
+    parts
+}
+
+/// How many more `[` and `{` than `]` and `}` a line opens, outside strings and comments.
+fn bracket_balance(line: &str) -> i32 {
+    let mut balance = 0;
+    let mut quote = None;
+    for ch in line.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' => break,
+                '[' | '{' => balance += 1,
+                ']' | '}' => balance -= 1,
+                _ => {}
+            },
+        }
+    }
+    balance
+}
+
+/// `content` without the `agent-comms` server, in whichever form it was written, and nothing else.
+fn without_codex_server(content: &str) -> String {
+    let is_server = |parts: &[String]| parts.iter().take(2).eq(CODEX_SERVER.iter());
+    let mut table: Vec<String> = Vec::new();
+    // Brackets left open by a value that runs over several lines, and whether it is dropped.
+    let (mut open, mut dropping) = (0, false);
+    let kept: Vec<&str> = content
+        .split('\n')
+        .filter(|line| {
+            let trimmed = line.trim();
+            if open > 0 {
+                open += bracket_balance(trimmed);
+                return !dropping;
+            }
+            if trimmed == "# Agent Comms MCP tool server" {
+                return false;
+            }
+            // Comments and blank lines may belong to the table that follows.
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            if trimmed.starts_with('[') {
+                table = toml_key(trimmed);
+                return !is_server(&table);
+            }
+            open = bracket_balance(trimmed);
+            let mut key = table.clone();
+            key.extend(toml_key(trimmed));
+            dropping = is_server(&key);
+            !dropping
+        })
+        .collect();
+    format!("{}\n", kept.join("\n").trim_end())
 }
 
 const CODEX_BLOCK: &str = concat!(
@@ -498,7 +569,7 @@ fn configure_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
         let lines: Vec<&str> = content.split('\n').collect();
         let table = lines
             .iter()
-            .position(|line| toml_header(line.trim()) == CODEX_TABLE);
+            .position(|line| line.trim().starts_with('[') && toml_key(line.trim()) == CODEX_SERVER);
         let lacks_env = table.filter(|at| {
             !lines[at + 1..]
                 .iter()
@@ -539,31 +610,7 @@ fn remove_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     }
     let content = fs::read_to_string(&toml_path)
         .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
-    let mut table = String::new();
-    let kept: Vec<&str> = content
-        .split('\n')
-        .filter(|line| {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                table = toml_header(trimmed);
-            }
-            if trimmed == "# Agent Comms MCP tool server" {
-                return false;
-            }
-            // Comments and blank lines may belong to the table that follows.
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return true;
-            }
-            let own_table = table == CODEX_TABLE || table.starts_with("[mcp_servers.agent-comms.");
-            let own_key = table == "[mcp_servers]"
-                && trimmed
-                    .trim_start_matches(['"', '\''])
-                    .starts_with("agent-comms");
-            !own_table && !own_key
-        })
-        .collect();
-    let joined = kept.join("\n");
-    let next = format!("{}\n", joined.trim_end());
+    let next = without_codex_server(&content);
     fs::write(&toml_path, next)
         .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
     writeln!(out, "  Removed agent-comms from {}", toml_path.display())
