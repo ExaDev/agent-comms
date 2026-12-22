@@ -88,6 +88,9 @@ pub fn run_cli(
                 cwd,
                 pkg_dir: resolve_pkg_dir(),
                 path_env: std::env::var_os("PATH"),
+                codex_home: std::env::var_os("CODEX_HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(Into::into),
             };
             match command {
                 CliCommand::Setup => match run_setup(&env, stdout) {

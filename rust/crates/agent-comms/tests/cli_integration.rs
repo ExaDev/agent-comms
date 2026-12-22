@@ -104,6 +104,7 @@ fn unknown_command_prints_usage_and_piped_default_serves_mcp_stdio() {
 
     let mut child = Command::new(bin_path())
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("AGENT_COMMS_DATA_DIR", &data)
@@ -148,6 +149,7 @@ fn setup_exits_one_when_no_harnesses_detected() {
     let out = Command::new(bin_path())
         .arg("setup")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &empty_bin)
@@ -201,6 +203,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let pre_status = Command::new(bin_path())
         .arg("status")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &stub_bin)
@@ -218,6 +221,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let setup = Command::new(bin_path())
         .arg("setup")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &stub_bin)
@@ -288,6 +292,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let setup_again = Command::new(bin_path())
         .arg("setup")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &stub_bin)
@@ -302,6 +307,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let post_status = Command::new(bin_path())
         .arg("status")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &stub_bin)
@@ -319,6 +325,7 @@ fn setup_status_and_remove_roundtrip_all_harnesses() {
     let remove = Command::new(bin_path())
         .arg("remove")
         .current_dir(&cwd)
+        .env_remove("CODEX_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("PATH", &stub_bin)
@@ -600,4 +607,39 @@ fn pairing_rotate_and_usage_errors_via_subprocess() {
     assert!(second.status.success());
     let secret_2 = fs::read_to_string(&secret_path).unwrap();
     assert_ne!(secret_1, secret_2);
+}
+
+#[test]
+fn codex_setup_follows_codex_home_and_remove_keeps_what_is_not_ours() {
+    let root = TempDir::new("codex-home");
+    let codex_home = root.path.join("codex");
+    let stub_bin = root.path.join("bin");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+    make_executable(&stub_bin, "codex");
+    let config = codex_home.join("config.toml");
+    // An install from before `env_vars` was written.
+    fs::write(
+        &config,
+        "[mcp_servers.agent-comms]\ncommand = \"npx\"\n\n# about the next table\n[other]\nkey = 1\n",
+    )
+    .unwrap();
+    let run = |command: &str| {
+        let output = Command::new(bin_path())
+            .arg(command)
+            .current_dir(&root.path)
+            .env("HOME", &root.path)
+            .env("USERPROFILE", &root.path)
+            .env("CODEX_HOME", &codex_home)
+            .env("PATH", &stub_bin)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        fs::read_to_string(&config).unwrap()
+    };
+    assert!(run("setup").contains("env_vars = [\"CODEX_HOME\"]\ncommand"));
+    assert_eq!(
+        run("remove"),
+        "\n# about the next table\n[other]\nkey = 1\n"
+    );
 }
