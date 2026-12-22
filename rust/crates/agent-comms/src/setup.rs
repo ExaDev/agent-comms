@@ -20,6 +20,8 @@ pub struct SetupEnv {
     pub cwd: PathBuf,
     pub pkg_dir: PathBuf,
     pub path_env: Option<OsString>,
+    /// `CODEX_HOME`, where Codex reads its configuration instead of `~/.codex`.
+    pub codex_home: Option<PathBuf>,
 }
 
 /// Resolves the package root containing `src/bridges/{pi,opencode}`:
@@ -459,7 +461,25 @@ fn check_claude_code(env: &SetupEnv) -> CheckResult {
 // ─── Codex ────────────────────────────────────────────────────────────────────
 
 fn codex_toml_path(env: &SetupEnv) -> PathBuf {
-    env.home.join(".codex").join("config.toml")
+    env.codex_home
+        .clone()
+        .unwrap_or_else(|| env.home.join(".codex"))
+        .join("config.toml")
+}
+
+/// Codex passes an MCP server only a few variables; the bridge queues messages under this one.
+const CODEX_ENV_LINE: &str = "env_vars = [\"CODEX_HOME\"]";
+
+const CODEX_TABLE: &str = "[mcp_servers.agent-comms]";
+
+/// A TOML table header without the spacing and quoting that do not change its meaning.
+fn toml_header(line: &str) -> String {
+    line.split('#')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '\''))
+        .collect()
 }
 
 const CODEX_BLOCK: &str = concat!(
@@ -467,7 +487,6 @@ const CODEX_BLOCK: &str = concat!(
     "[mcp_servers.agent-comms]\n",
     "command = \"npx\"\n",
     "args = [\"agent-comms\", \"bridge\", \"codex\"]\n",
-    // Codex passes an MCP server only a few variables; the bridge queues messages under this one.
     "env_vars = [\"CODEX_HOME\"]",
 );
 
@@ -476,7 +495,23 @@ fn configure_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     if toml_path.exists() {
         let content = fs::read_to_string(&toml_path)
             .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
-        if content.contains("agent-comms") {
+        let lines: Vec<&str> = content.split('\n').collect();
+        let table = lines
+            .iter()
+            .position(|line| toml_header(line.trim()) == CODEX_TABLE);
+        let lacks_env = table.filter(|at| {
+            !lines[at + 1..]
+                .iter()
+                .take_while(|line| !line.trim_start().starts_with('['))
+                .any(|line| line.trim_start().starts_with("env_vars"))
+        });
+        if let Some(at) = lacks_env {
+            let mut next = lines.clone();
+            next.insert(at + 1, CODEX_ENV_LINE);
+            fs::write(&toml_path, next.join("\n"))
+                .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
+            writeln!(out, "  → Updated {}", toml_path.display()).map_err(|e| e.to_string())?;
+        } else if content.contains("agent-comms") {
             writeln!(out, "  → Already in {}", toml_path.display()).map_err(|e| e.to_string())?;
         } else {
             let next = format!("{}\n{CODEX_BLOCK}\n", content.trim_end());
@@ -504,16 +539,27 @@ fn remove_codex(env: &SetupEnv, out: &mut dyn Write) -> Result<(), String> {
     }
     let content = fs::read_to_string(&toml_path)
         .map_err(|e| format!("failed to read {}: {e}", toml_path.display()))?;
-    let mut in_own_table = false;
+    let mut table = String::new();
     let kept: Vec<&str> = content
         .split('\n')
         .filter(|line| {
             let trimmed = line.trim();
             if trimmed.starts_with('[') {
-                in_own_table = trimmed.starts_with("[mcp_servers.agent-comms]")
-                    || trimmed.starts_with("[mcp_servers.agent-comms.");
+                table = toml_header(trimmed);
             }
-            !in_own_table && trimmed != "# Agent Comms MCP tool server"
+            if trimmed == "# Agent Comms MCP tool server" {
+                return false;
+            }
+            // Comments and blank lines may belong to the table that follows.
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            let own_table = table == CODEX_TABLE || table.starts_with("[mcp_servers.agent-comms.");
+            let own_key = table == "[mcp_servers]"
+                && trimmed
+                    .trim_start_matches(['"', '\''])
+                    .starts_with("agent-comms");
+            !own_table && !own_key
         })
         .collect();
     let joined = kept.join("\n");
