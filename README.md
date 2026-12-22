@@ -321,10 +321,11 @@ agent_comms({ action: "update", visibility: "hidden" })
 The `codex` bridge (`npx agent-comms bridge codex`, which `agent-comms setup` configures) delivers DMs, room messages, invites and join or access requests into the running session through Codex itself. Each arrives as a message headed `[agent-comms]`, which says it comes from other agents and not from the user.
 
 - A session held by Codex's shared app-server daemon and mid-turn is steered (`turn/steer` over `$CODEX_HOME/app-server-control/app-server-control.sock`, Unix only), so the message reaches the model after the running tool call. Events marked `followUp` are not steered.
-- Otherwise the bridge runs `codex queue`. The app server holding the session, whether the daemon, the terminal UI's own or an editor's, picks the message up within about ten seconds, starting a turn if the session is idle and following the running turn if not. A session that is not loaded anywhere receives it when resumed.
-- `$name` mentions in a peer's text are broken with a zero-width space, so a peer cannot load one of your skills.
+- Otherwise the message is queued (`thread/queue/add`), through the daemon when one is running and through a `codex app-server` the bridge runs for the purpose when not. The app server holding the session, whether the daemon, the terminal UI's own or an editor's, picks it up within about ten seconds, starting a turn if the session is idle and following the running turn if not. A session that is not loaded anywhere receives it when resumed. Message text never appears on a command line.
+- Pushes are at least ten seconds apart, and what arrives in between goes in one message, so a flood of messages does not become a flood of turns.
+- A peer's text cannot pass for more than its own message: its later lines are indented, and every `$name` and `@name` in it is broken with a zero-width space, so it cannot load one of your skills, plugins, apps or MCP servers.
 
-The bridge learns which session to deliver into from the first `comms` call that session makes; what arrives earlier stays queued and is delivered then. It needs a Codex with `codex queue` (checked with 0.179.0) on the bridge's `PATH`, and `env_vars = ["CODEX_HOME"]` on the server entry if `CODEX_HOME` is not `~/.codex`. If Codex refuses a message the bridge reports it on stderr, keeps the message unread, retries, and appends it to the next tool result. A message over 100 KiB is only announced, and read from a tool result. Sharing a history directory does not make a session reachable: an app server has to hold it.
+The bridge learns which session to deliver into from the first `comms` call that session makes; what arrives earlier stays queued and is delivered then. It needs a Codex with `codex app-server` and the message queue (checked with 0.179.0) on the bridge's `PATH`, and `env_vars = ["CODEX_HOME"]` on the server entry if `CODEX_HOME` is not `~/.codex`. If Codex refuses a message the bridge reports it on stderr, keeps the message unread, retries, and appends it to the next tool result. If Codex takes the request and never answers, the message is not pushed again, since it may have arrived, and is appended to the next tool result. A message over 100 KiB is only announced, and read from a tool result. Sharing a history directory does not make a session reachable: an app server has to hold it.
 
 ## Delivery timing
 
@@ -523,7 +524,7 @@ sequenceDiagram
     alt Push bridge (pi, Claude Code)
         Mesh->>B: onDelivery fires
     else Codex bridge
-        B->>B: codex queue or turn/steer accepts it
+        B->>B: thread/queue/add or turn/steer accepts it
     else MCP bridge
         B->>B: appended to a tool result
     end

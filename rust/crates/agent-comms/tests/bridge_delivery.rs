@@ -40,14 +40,19 @@ impl Drop for TempDir {
     }
 }
 
-/// A `codex` that appends the arguments of each call to `log` and exits with `status`.
-fn fake_codex(dir: &Path, log: &Path, status: u8) -> PathBuf {
+/// A `codex app-server` that logs what it is sent, and refuses to queue when `refuses`.
+fn fake_codex(dir: &Path, log: &Path, refuses: bool) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let program = dir.join("codex");
+    let queued = if refuses {
+        r#"{"id":2,"error":{"code":-32600,"message":"refused"}}"#
+    } else {
+        r#"{"id":2,"result":{}}"#
+    };
     fs::write(
         &program,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexit {status}\n",
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  case \"$line\" in\n    *'\"id\":1'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *thread/queue/add*) echo '{queued}' ;;\n  esac\ndone\n",
             log.display()
         ),
     )
@@ -55,6 +60,18 @@ fn fake_codex(dir: &Path, log: &Path, status: u8) -> PathBuf {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     program
 }
+
+/// How the fake Codex behind a `codex` bridge behaves.
+#[derive(Clone, Copy)]
+struct Codex {
+    refuses: bool,
+    pause: Duration,
+}
+
+const CODEX: Codex = Codex {
+    refuses: false,
+    pause: POLL,
+};
 
 struct Client {
     writer: DuplexStream,
@@ -73,7 +90,7 @@ impl Client {
         root: &Path,
         name: &str,
         coordinator_port: u16,
-        codex_status: u8,
+        codex: Codex,
     ) -> Self {
         let dir = root.join(name);
         let work = dir.join("repo");
@@ -85,8 +102,9 @@ impl Client {
             cwd: Some(work.to_string_lossy().into_owned()),
             start_web_server: true,
             codex: codex_log.as_deref().map(|log| CodexPushOptions {
-                program: fake_codex(&dir, log, codex_status),
+                program: fake_codex(&dir, log, codex.refuses),
                 home: Some(dir.join("codex-home")),
+                pause: codex.pause,
             }),
             pending_home: Some(dir.join("home")),
             ..NativeBridgeOptions::default()
@@ -242,18 +260,49 @@ fn requested_room(received: &str) -> String {
         .to_owned()
 }
 
-/// Sends one of each kind of event to a `kind` bridge. `codex_status` is what its `codex queue`
-/// exits with; when that fails, delivery must fall back to tool results.
-async fn every_event_reaches(kind: McpBridgeKind, codex_status: u8) {
-    let via = if codex_status == 0 {
-        kind
-    } else {
+/// Has `receiver` join a new room of `sender`'s, and waits until the owner knows.
+async fn share_room(
+    sender: &mut Client,
+    receiver: &mut Client,
+    sender_id: &str,
+    receiver_id: &str,
+    room: &str,
+) {
+    sender
+        .call(json!({ "action": "create_room", "room": room, "type": "public", "description": "shared" }))
+        .await;
+    sender
+        .call(json!({ "action": "invite", "room": room, "agent": receiver_id }))
+        .await;
+    receiver
+        .call(json!({ "action": "join_room", "room": format!("{sender_id}/{room}") }))
+        .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !sender
+        .call(json!({ "action": "list_rooms" }))
+        .await
+        .contains(&format!("{room} (2 members)"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "join never reached the owner"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Sends one of each kind of event to a `kind` bridge. When its Codex refuses messages, delivery
+/// must fall back to tool results.
+async fn every_event_reaches(kind: McpBridgeKind, codex: Codex) {
+    let via = if codex.refuses {
         McpBridgeKind::Mcp
+    } else {
+        kind
     };
     let root = TempDir::new("delivery");
     let port = free_port().await;
-    let mut sender = Client::start(McpBridgeKind::Mcp, &root.0, "sender", port, 0).await;
-    let mut receiver = Client::start(kind, &root.0, "receiver", port, codex_status).await;
+    let mut sender = Client::start(McpBridgeKind::Mcp, &root.0, "sender", port, CODEX).await;
+    let mut receiver = Client::start(kind, &root.0, "receiver", port, codex).await;
     let receiver_id =
         line_value(&receiver.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
     let sender_id = line_value(&sender.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
@@ -321,13 +370,55 @@ async fn every_event_reaches(kind: McpBridgeKind, codex_status: u8) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_bridge_kind_receives_requests_invites_room_messages_and_dms() {
     for kind in McpBridgeKind::ALL {
-        every_event_reaches(kind, 0).await;
+        every_event_reaches(kind, CODEX).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_that_refuses_messages_still_gets_them_in_tool_results() {
-    every_event_reaches(McpBridgeKind::Codex, 1).await;
+    every_event_reaches(
+        McpBridgeKind::Codex,
+        Codex {
+            refuses: true,
+            ..CODEX
+        },
+    )
+    .await;
+}
+
+/// A peer that sends many messages at once must not start a turn for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_reaches_codex_in_far_fewer_pushes_than_messages() {
+    const BURST: usize = 12;
+    let root = TempDir::new("burst");
+    let port = free_port().await;
+    let mut sender = Client::start(McpBridgeKind::Mcp, &root.0, "sender", port, CODEX).await;
+    let slow = Codex {
+        pause: Duration::from_secs(3),
+        ..CODEX
+    };
+    let mut receiver = Client::start(McpBridgeKind::Codex, &root.0, "receiver", port, slow).await;
+    let receiver_id =
+        line_value(&receiver.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
+    let sender_id = line_value(&sender.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
+    meet(&mut sender, &receiver_id).await;
+    share_room(&mut sender, &mut receiver, &sender_id, &receiver_id, "busy").await;
+
+    for n in 0..BURST {
+        sender
+            .call(
+                json!({ "action": "send", "target": "busy", "content": format!("burst-{n}-end") }),
+            )
+            .await;
+    }
+    for n in 0..BURST {
+        receiver
+            .receive(McpBridgeKind::Codex, &format!("burst-{n}-end"))
+            .await;
+    }
+    let log = fs::read_to_string(receiver.codex_log.as_ref().unwrap()).unwrap();
+    let pushes = log.matches("thread/queue/add").count();
+    assert!(pushes <= BURST / 2, "{pushes} pushes for {BURST} messages");
 }
 
 /// The sender is told a message was read only once the recipient's harness has it.
@@ -335,33 +426,20 @@ async fn a_codex_that_refuses_messages_still_gets_them_in_tool_results() {
 async fn no_read_receipt_before_the_agent_has_the_message() {
     let root = TempDir::new("receipt");
     let port = free_port().await;
-    let mut sender = Client::start(McpBridgeKind::Mcp, &root.0, "sender", port, 0).await;
-    let mut receiver = Client::start(McpBridgeKind::Mcp, &root.0, "receiver", port, 0).await;
+    let mut sender = Client::start(McpBridgeKind::Mcp, &root.0, "sender", port, CODEX).await;
+    let mut receiver = Client::start(McpBridgeKind::Mcp, &root.0, "receiver", port, CODEX).await;
     let receiver_id =
         line_value(&receiver.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
     let sender_id = line_value(&sender.call(json!({ "action": "whoami" })).await, "ID:").to_owned();
     meet(&mut sender, &receiver_id).await;
-    sender
-        .call(json!({ "action": "create_room", "room": "receipts", "type": "public", "description": "r" }))
-        .await;
-    sender
-        .call(json!({ "action": "invite", "room": "receipts", "agent": receiver_id }))
-        .await;
-    receiver
-        .call(json!({ "action": "join_room", "room": format!("{sender_id}/receipts") }))
-        .await;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !sender
-        .call(json!({ "action": "list_rooms" }))
-        .await
-        .contains("receipts (2 members)")
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "join never reached the owner"
-        );
-        tokio::time::sleep(POLL).await;
-    }
+    share_room(
+        &mut sender,
+        &mut receiver,
+        &sender_id,
+        &receiver_id,
+        "receipts",
+    )
+    .await;
     sender
         .call(json!({ "action": "send", "target": "receipts", "content": "unread" }))
         .await;

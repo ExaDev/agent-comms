@@ -11,14 +11,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use agent_comms_core::bridge_pure::format_delivery_event;
+use agent_comms_core::bridge_pure::quote_delivery_event;
 use agent_comms_types::DeliveryEvent;
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
-use crate::codex_delivery::{CodexPushOptions, plan_push, push_to_codex};
-use crate::drain::wakes_session;
+use crate::codex_delivery::{CodexPushOptions, PushError, plan_push, push_to_codex};
+use crate::drain::{marked, wakes_session};
 use crate::mesh::NativeMeshNode;
 
 /// Wait before a failed push is tried again without a new event to prompt it.
@@ -50,11 +50,21 @@ impl Inbox {
     /// Takes the queued events `wanted` accepts that no other delivery path holds. Each must be
     /// passed to [`Self::consume`] or [`Self::release`].
     pub fn claim(&self, wanted: impl Fn(&DeliveryEvent) -> bool) -> Vec<DeliveryEvent> {
-        let queued = self.node.peek_delivery(&self.agent_id);
+        // Held across the peek, or another path could consume and release an event in between
+        // and this one would claim its stale copy.
         let mut claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
+        let queued = self.node.peek_delivery(&self.agent_id);
         queued
             .into_iter()
             .filter(|event| wanted(event) && claimed.insert(key_of(event)))
+            .collect()
+    }
+
+    fn queued_keys(&self) -> HashSet<String> {
+        self.node
+            .peek_delivery(&self.agent_id)
+            .iter()
+            .map(key_of)
             .collect()
     }
 
@@ -79,7 +89,7 @@ pub fn pending_block(lines: &[String]) -> Option<String> {
     (!lines.is_empty()).then(|| {
         lines.iter().fold(
             "\n\nPending agent-comms messages:".to_owned(),
-            |block, line| block + "\n  📬 " + line,
+            |block, line| block + "\n  " + &marked(line),
         )
     })
 }
@@ -87,7 +97,7 @@ pub fn pending_block(lines: &[String]) -> Option<String> {
 /// Formats claimed events for [`pending_block`].
 #[must_use]
 pub fn formatted(events: &[DeliveryEvent]) -> Vec<String> {
-    events.iter().map(format_delivery_event).collect()
+    events.iter().map(quote_delivery_event).collect()
 }
 
 /// The Codex thread a tool call came from, and whether it is a subagent's.
@@ -129,8 +139,9 @@ impl CodexPusher {
         let (thread, mut thread_rx) = watch::channel(None::<String>);
         let signal = Arc::clone(&wake);
         let task = tokio::spawn(async move {
-            // Oversized events already announced, which stay queued for a tool result.
-            let mut announced = HashSet::new();
+            // Events not to push again, which stay queued for a tool result: announced ones,
+            // and ones Codex may already have.
+            let mut held = HashSet::new();
             let mut retry = false;
             loop {
                 tokio::select! {
@@ -143,8 +154,10 @@ impl CodexPusher {
                     continue;
                 };
                 loop {
-                    let events = inbox
-                        .claim(|event| wakes_session(event) && !announced.contains(&key_of(event)));
+                    let queued = inbox.queued_keys();
+                    held.retain(|key| queued.contains(key));
+                    let events =
+                        inbox.claim(|event| wakes_session(event) && !held.contains(&key_of(event)));
                     let Some(batch) = plan_push(&events) else {
                         inbox.release(&events);
                         break;
@@ -157,18 +170,27 @@ impl CodexPusher {
                         on_error.as_ref(),
                     )
                     .await;
-                    if let Err(err) = pushed {
-                        inbox.release(&events);
-                        on_error(&format!(
-                            "Codex delivery failed, messages stay queued: {err}"
-                        ));
-                        retry = true;
-                        break;
+                    match pushed {
+                        Ok(()) => {
+                            inbox.consume(&batch.carried).await;
+                            held.extend(batch.announced.iter().map(key_of));
+                        }
+                        Err(PushError::Unconfirmed(err)) => {
+                            on_error(&format!("Codex did not confirm delivery: {err}"));
+                            held.extend(events.iter().map(key_of));
+                        }
+                        Err(PushError::NotSent(err)) => {
+                            inbox.release(&events);
+                            on_error(&format!(
+                                "Codex delivery failed, messages stay queued: {err}"
+                            ));
+                            retry = true;
+                            break;
+                        }
                     }
-                    inbox.consume(&batch.carried).await;
-                    announced.extend(batch.announced.iter().map(key_of));
-                    // Whatever did not fit this batch is claimed again on the next pass.
+                    // Whatever did not fit this batch is claimed again after the pause.
                     inbox.release(&events);
+                    tokio::time::sleep(options.pause).await;
                 }
             }
         });

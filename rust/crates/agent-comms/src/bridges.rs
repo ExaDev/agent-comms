@@ -16,8 +16,8 @@ use agent_comms_cc_peer::PathConfig;
 use agent_comms_core::agent_registry::{AgentUpdatePatch, RegisterAgentInput};
 use agent_comms_core::bridge::plan_project_room;
 use agent_comms_core::bridge_pure::{
-    build_action_from_serde_value, extract_streaming_behavior, format_delivery_event,
-    is_actionable_event, mcp_tool_input_schema_json,
+    build_action_from_serde_value, extract_streaming_behavior, is_actionable_event,
+    mcp_tool_input_schema_json, quote_delivery_event,
 };
 use agent_comms_core::cc_peer_bridge::CcPeerTargetRef;
 use agent_comms_core::host::{Host as _, PathStyle};
@@ -46,7 +46,7 @@ use crate::chat_controller::ChatController;
 use crate::codex_delivery::CodexPushOptions;
 use crate::drain::{
     cleanup_stale_pending_files, drain_pending_events, find_claude_pid, pending_file_path,
-    record_pending_event,
+    record_pending_event, restore_pending_lines,
 };
 use crate::mesh::{FIRST_CONTACT_PORT, NativeMeshCallbacks};
 use crate::shutdown_signals::{
@@ -267,7 +267,7 @@ async fn finish_tool_call<W: AsyncWrite + Unpin>(
         }
     };
     let events = inbox.claim(|_| true);
-    let mut lines = match pending_path.map(drain_pending_events) {
+    let spooled = match pending_path.map(drain_pending_events) {
         Some(Ok(lines)) => lines,
         Some(Err(err)) => {
             emit_bridge_error(&err);
@@ -275,6 +275,12 @@ async fn finish_tool_call<W: AsyncWrite + Unpin>(
         }
         None => Vec::new(),
     };
+    let restore = || {
+        if let Some(Err(err)) = pending_path.map(|path| restore_pending_lines(path, &spooled)) {
+            emit_bridge_error(&err);
+        }
+    };
+    let mut lines = spooled.clone();
     lines.extend(formatted(&events));
     if let Some(block) = pending_block(&lines) {
         result.content.push_str(&block);
@@ -289,10 +295,12 @@ async fn finish_tool_call<W: AsyncWrite + Unpin>(
         },
     );
     let Some(line) = reply else {
+        restore();
         inbox.release(&events);
         return Ok(());
     };
     if let Err(err) = write_framed_line(writer, &line).await {
+        restore();
         inbox.release(&events);
         return Err(err);
     }
@@ -561,7 +569,7 @@ where
                 {
                     meta.insert("streamingBehavior".to_owned(), val);
                 }
-                let content = format_delivery_event(event);
+                let content = quote_delivery_event(event);
                 let note_line = agent_comms_mcp::encode_claude_channel_notification(&content, meta);
                 let _ = tx.send(OutboundFrame::Line(note_line));
             }
