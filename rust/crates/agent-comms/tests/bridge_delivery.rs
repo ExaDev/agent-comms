@@ -41,24 +41,36 @@ impl Drop for TempDir {
     }
 }
 
+/// Writes an executable script through `cp`, so this process never holds it open for writing: a
+/// test spawning alongside would inherit that and Linux would refuse to run the script.
+fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let source = path.with_extension("source");
+    fs::write(&source, script).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A `codex app-server` that logs what it is sent, and refuses to queue when `refuses`.
 fn fake_codex(dir: &Path, log: &Path, refuses: bool) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let program = dir.join("codex");
     let queued = if refuses {
         r#"{"id":2,"error":{"code":-32600,"message":"refused"}}"#
     } else {
         r#"{"id":2,"result":{}}"#
     };
-    fs::write(
+    write_script(
         &program,
-        format!(
+        &format!(
             "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  case \"$line\" in\n    *'\"id\":1'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *thread/queue/add*) echo '{queued}' ;;\n  esac\ndone\n",
             log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     program
 }
 

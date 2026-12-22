@@ -15,6 +15,21 @@ use tokio::net::{UnixListener, UnixStream};
 
 const THREAD_ID: &str = "019a0000-0000-7000-8000-000000000001";
 
+/// Writes an executable script through `cp`, so this process never holds it open for writing: a
+/// test spawning alongside would inherit that and Linux would refuse to run the script.
+fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let source = path.with_extension("source");
+    fs::write(&source, script).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// How the bridge's own `codex app-server` answers a request to queue.
 #[derive(Clone, Copy)]
 enum Server {
@@ -31,7 +46,6 @@ struct Home {
 
 impl Home {
     fn new(label: &str, server: Server) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
         // Under /tmp: a Unix socket path is limited to about a hundred bytes.
         let dir = PathBuf::from(format!("/tmp/ac-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -42,16 +56,14 @@ impl Home {
             Server::Refuses => r#"echo '{"id":2,"error":{"message":"refused"}}'"#,
             Server::Vanishes => "exit 1",
         };
-        fs::write(
+        write_script(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$@\" >> '{args}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{log}'\n  case \"$line\" in\n    *'\"id\":1'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *thread/queue/add*) {queued} ;;\n  esac\ndone\n",
                 args = dir.join("args.log").display(),
                 log = dir.join("queue.log").display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let options = CodexPushOptions {
             program,
             home: Some(dir.clone()),
