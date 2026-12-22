@@ -327,6 +327,8 @@ The `codex` bridge (`npx agent-comms bridge codex`, which `agent-comms setup` co
 
 The bridge learns which session to deliver into from the first `comms` call that session makes; what arrives earlier stays queued and is delivered then. It needs a Codex with `codex app-server` and the message queue (checked with 0.179.0) on the bridge's `PATH`, and `env_vars = ["CODEX_HOME"]` on the server entry if `CODEX_HOME` is not `~/.codex`. If Codex refuses a message the bridge reports it on stderr, keeps the message unread, retries, and appends it to the next tool result. If Codex takes the request and never answers, the message is not pushed again, since it may have arrived, and is appended to the next tool result. A message over 100 KiB is only announced, and read from a tool result. Sharing a history directory does not make a session reachable: an app server has to hold it.
 
+Invites and status events carry no id, so one that its sender resends after a timeout can be shown twice: offering it again is preferred to dropping a genuine repeat.
+
 ## Delivery timing
 
 `send` and `dm` accept an optional `streamingBehavior` field that tells the receiving bridge how urgently to surface the message:
