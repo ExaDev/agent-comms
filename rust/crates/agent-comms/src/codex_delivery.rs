@@ -315,6 +315,10 @@ async fn daemon_client(options: &CodexPushOptions) -> Result<Option<Client>, Str
     let socket = home
         .join("app-server-control")
         .join("app-server-control.sock");
+    // Asked first: connecting to a path too long for a socket fails before it is looked up.
+    if matches!(socket.try_exists(), Ok(false)) {
+        return Ok(None);
+    }
     let connect = async {
         let stream = match tokio::net::UnixStream::connect(&socket).await {
             Ok(stream) => stream,

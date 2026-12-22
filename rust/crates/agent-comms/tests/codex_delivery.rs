@@ -290,3 +290,11 @@ async fn a_daemon_that_is_there_but_broken_is_not_written_around() {
     }
     assert!(home.queued().contains("now"));
 }
+
+#[tokio::test]
+async fn a_codex_home_too_long_for_a_socket_still_queues() {
+    // Past the limit of every supported platform's socket paths.
+    let home = Home::new(&"long".repeat(40), Server::Queues);
+    assert_eq!(home.push("far", true).await, (Ok(()), Vec::new()));
+    assert!(home.queued().contains("far"));
+}
