@@ -1,6 +1,8 @@
 //! Sans-IO delivery engine: queued/local delivery, room membership CRDT merge, state sync,
 //! patch application, FIFO local delivery dedup, and directed `room.notify` / `room.read` plans (`#501`).
 
+use crate::bridge_pure::is_actionable_event;
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use agent_comms_types::{
@@ -117,13 +119,38 @@ pub const fn delivery_queue_evict_count(queue_len: usize) -> usize {
     queue_len.saturating_sub(MAX_QUEUED_DELIVERIES_PER_AGENT)
 }
 
-/// Appends `event` to `queue`, evicting oldest entries past [`MAX_QUEUED_DELIVERIES_PER_AGENT`].
+/// Appends `event` to `queue`, holding it to [`MAX_QUEUED_DELIVERIES_PER_AGENT`] by evicting the
+/// oldest informational entry, or the oldest of all when every one asks to be acted on.
 pub fn append_delivery_queue(queue: &mut Vec<DeliveryEvent>, event: DeliveryEvent) {
     queue.push(event);
-    let trim = delivery_queue_evict_count(queue.len());
-    if trim > 0 {
-        queue.drain(0..trim);
+    for _ in 0..delivery_queue_evict_count(queue.len()) {
+        let oldest = queue
+            .iter()
+            .position(|queued| !is_actionable_event(queued))
+            .unwrap_or(0);
+        queue.remove(oldest);
     }
+}
+
+/// How many handed-over events are remembered, so that copies other peers still queue are not
+/// offered again: ten full queues' worth.
+const HANDED_OVER_MEMORY: usize = 10 * MAX_QUEUED_DELIVERIES_PER_AGENT;
+
+/// Whether two arrivals of an equal `event` are necessarily one occurrence. A join request or a
+/// status carries no id of its own, so an equal one can be a new one.
+const fn has_own_id(event: &DeliveryEvent) -> bool {
+    matches!(
+        event,
+        DeliveryEvent::RoomMessage { .. }
+            | DeliveryEvent::Dm { .. }
+            | DeliveryEvent::DeliveryStatus { .. }
+            | DeliveryEvent::ConnectionRequest { .. }
+            | DeliveryEvent::CapabilityRequest { .. }
+    )
+}
+
+fn handed_over_key(event: &DeliveryEvent) -> [u8; 32] {
+    Sha256::digest(canonical_event_key(event).as_bytes()).into()
 }
 
 /// Merges two per-agent operation stamp maps by keeping the strictly highest revision per agent.
@@ -875,6 +902,8 @@ pub struct DeliveryEngineCore {
     /// Whether anything watches arrivals without consuming them (see [`DeliveryEffect::ObserveDelivery`]).
     pub has_delivery_observer: bool,
     observed_delivery_keys: VecDeque<String>,
+    /// Digests of events a listener or consumer has had, oldest first.
+    handed_over: VecDeque<[u8; 32]>,
 }
 
 /// Slot/host context required when loading persisted room capability tokens for directed requests.
@@ -963,6 +992,7 @@ impl DeliveryEngineCore {
         env: &DeliveryTokenEnv<'_>,
         now_ms: u64,
     ) -> Vec<DeliveryEffect> {
+        self.renew(&event);
         self.queue_delivery(agent_id, event.clone());
         let mut fx = Vec::new();
         match &event {
@@ -1032,6 +1062,7 @@ impl DeliveryEngineCore {
             q.remove(idx);
         }
 
+        self.remember_handed_over(event);
         fx.push(DeliveryEffect::DeliverLocally {
             agent_id: agent_id.to_owned(),
             event: event.clone(),
@@ -1044,6 +1075,31 @@ impl DeliveryEngineCore {
         fx
     }
 
+    fn was_handed_over(&self, event: &DeliveryEvent) -> bool {
+        self.handed_over.contains(&handed_over_key(event))
+    }
+
+    fn remember_handed_over(&mut self, event: &DeliveryEvent) {
+        if self.was_handed_over(event) {
+            return;
+        }
+        if self.handed_over.len() >= HANDED_OVER_MEMORY {
+            let _ = self.handed_over.pop_front();
+        }
+        self.handed_over.push_back(handed_over_key(event));
+    }
+
+    /// Called for a delivery made now, not a replicated copy: an equal event without an id of its
+    /// own is a new occurrence and must be offered again.
+    fn renew(&mut self, event: &DeliveryEvent) {
+        if !has_own_id(event) {
+            let key = handed_over_key(event);
+            self.handed_over.retain(|seen| seen != &key);
+            let observed = canonical_event_key(event);
+            self.observed_delivery_keys.retain(|seen| seen != &observed);
+        }
+    }
+
     /// Reports a new arrival for this peer to watchers, once per distinct event.
     fn observe_delivery(
         &mut self,
@@ -1054,6 +1110,7 @@ impl DeliveryEngineCore {
             || self.shut_down
             || agent_id != self.peer_id
             || is_event_already_read(agent_id, event)
+            || self.was_handed_over(event)
         {
             return None;
         }
@@ -1082,11 +1139,9 @@ impl DeliveryEngineCore {
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|event| !is_event_already_read(agent_id, event))
-            .filter(|event| {
-                let key = canonical_event_key(event);
-                // A patch queues an event again, or leaves it queued, after a listener had it.
-                !self.local_delivery_keys.contains(&key) && seen.insert(key)
-            })
+            // A patch or a state sync can queue an event again after it was handed over.
+            .filter(|event| !self.was_handed_over(event))
+            .filter(|event| seen.insert(canonical_event_key(event)))
             .cloned()
             .collect()
     }
@@ -1100,6 +1155,9 @@ impl DeliveryEngineCore {
         env: &DeliveryTokenEnv<'_>,
         now_ms: u64,
     ) -> Vec<DeliveryEffect> {
+        for event in consumed {
+            self.remember_handed_over(event);
+        }
         let keys: HashSet<String> = consumed.iter().map(canonical_event_key).collect();
         if let Some(queue) = self.delivery_queues.get_mut(agent_id) {
             queue.retain(|event| !keys.contains(&canonical_event_key(event)));
@@ -1299,6 +1357,7 @@ impl DeliveryEngineCore {
                     if let Some(k) = decision.event_key {
                         self.local_delivery_keys.push_back(k);
                     }
+                    self.remember_handed_over(event);
                     fx.push(DeliveryEffect::DeliverLocally {
                         agent_id: agent_id.clone(),
                         event: event.clone(),
@@ -1324,6 +1383,7 @@ impl DeliveryEngineCore {
         event: DeliveryEvent,
         env: &DeliveryTokenEnv<'_>,
     ) -> Vec<DeliveryEffect> {
+        self.renew(&event);
         self.queue_delivery(member_id, event.clone());
         match plan_deliver_to_member(&self.peer_id, member_id, room_path, event) {
             DeliverToMemberPlan::Local { agent_id, event } => {
@@ -1637,6 +1697,51 @@ mod tests {
                 .any(|f| matches!(f, DeliveryEffect::DeliverLocally { .. }))
         );
         assert_eq!(core.peek_delivery(&peer_a()), Vec::new());
+    }
+
+    fn join_request() -> DeliveryEvent {
+        DeliveryEvent::RoomJoinRequest {
+            room: "lounge".to_owned(),
+            requester_id: peer_b(),
+        }
+    }
+
+    #[test]
+    fn a_consumed_event_stays_consumed_until_it_is_delivered_anew() {
+        let mut core = DeliveryEngineCore::new(peer_a());
+        let host = crate::host::MemoryHost::new("/home/test", "box", 1);
+        let slot_store = SlotStore::default();
+        let slot = IdentitySlot::from_env(&host, "codex", "/work");
+        let env = DeliveryTokenEnv {
+            slot_store: &slot_store,
+            host: &host,
+            slot: &slot,
+        };
+        let event = join_request();
+        core.queue_delivery(&peer_a(), event.clone());
+        core.consume_delivery(&peer_a(), std::slice::from_ref(&event), &env, 0);
+        // Another peer's replica brings the copy back.
+        core.queue_delivery(&peer_a(), event.clone());
+        assert_eq!(core.peek_delivery(&peer_a()), Vec::new());
+        // The requester asking again is a new request.
+        core.deliver_locally_and_broadcast(&peer_a(), event.clone(), &env, 0);
+        assert_eq!(core.peek_delivery(&peer_a()), vec![event]);
+    }
+
+    #[test]
+    fn a_full_queue_drops_informational_events_before_requests() {
+        let mut queue = vec![join_request()];
+        for n in 0..MAX_QUEUED_DELIVERIES_PER_AGENT {
+            append_delivery_queue(
+                &mut queue,
+                DeliveryEvent::MemberJoined {
+                    room: "lounge".to_owned(),
+                    agent: n.to_string(),
+                },
+            );
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_DELIVERIES_PER_AGENT);
+        assert_eq!(queue[0], join_request());
     }
 
     #[test]
