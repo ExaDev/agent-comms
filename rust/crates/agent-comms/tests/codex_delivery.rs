@@ -265,3 +265,28 @@ async fn a_queue_that_fails_says_whether_the_message_may_have_arrived() {
         "{result:?}"
     );
 }
+
+#[tokio::test]
+async fn a_daemon_that_is_there_but_broken_is_not_written_around() {
+    let home = Home::new("broken-daemon", Server::Queues);
+    let listener = UnixListener::bind(home.socket()).unwrap();
+    let daemon = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let (result, _) = home.push("later", true).await;
+    assert!(matches!(result, Err(PushError::NotSent(_))), "{result:?}");
+    assert_eq!(home.arguments(), "");
+
+    // A socket nothing listens on is a daemon that has gone.
+    daemon.abort();
+    let _ = daemon.await;
+    // A process another test is spawning can hold the listener open a moment longer.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while home.push("now", true).await.0 != Ok(()) {
+        assert!(tokio::time::Instant::now() < deadline, "still not queued");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(home.queued().contains("now"));
+}
