@@ -21,6 +21,8 @@ pub enum ServerEffect {
         request_id: RequestId,
         name: String,
         arguments: Map<String, Value>,
+        /// The request's `params._meta`, where a client names the session calling.
+        meta: Option<Map<String, Value>>,
     },
     /// Abort an in-flight tool invocation requested by `notifications/cancelled`.
     CancelRequest {
@@ -301,6 +303,7 @@ impl McpServer {
             request_id: id,
             name: name.to_owned(),
             arguments,
+            meta: params_obj.get("_meta").and_then(Value::as_object).cloned(),
         }]
     }
 
@@ -369,6 +372,7 @@ impl McpServer {
                     request_id,
                     name,
                     arguments,
+                    meta: _,
                 } => {
                     let reply = match call_tool(&name, &arguments) {
                         Ok(result) => self.complete_tool_call(&request_id, result),
@@ -528,6 +532,7 @@ mod tests {
                 request_id: RequestId::String("c1".to_owned()),
                 name: "echo".to_owned(),
                 arguments: Map::new(),
+                meta: None,
             }]
         );
         assert_eq!(server.in_flight_count(), 1);

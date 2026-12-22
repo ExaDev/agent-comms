@@ -94,6 +94,7 @@ fn convert_effects(effects: Vec<ServerEffect>) -> Vec<WasmServerEffect> {
                 request_id,
                 name,
                 arguments,
+                meta: _,
             } => WasmServerEffect::CallTool {
                 request_id,
                 name,

@@ -5,10 +5,12 @@
 pub mod account;
 pub mod account_join_cli;
 pub mod args;
+pub mod bridge_inbox;
 pub mod bridge_mesh;
 pub mod bridges;
 pub mod cc_peer;
 pub mod chat_controller;
+pub mod codex_delivery;
 pub mod drain;
 pub mod gateway_cli;
 pub mod https_client;

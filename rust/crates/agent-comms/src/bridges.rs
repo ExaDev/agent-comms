@@ -28,13 +28,14 @@ use agent_comms_mcp::{
     McpServer, RequestId, ServerCapabilities, ServerConfig, ServerEffect, ServerInfo,
     ToolCallResult, ToolContent, ToolDefinition, ToolsCapability, frame_line,
 };
-use agent_comms_types::{AgentStatus, Visibility};
+use agent_comms_types::{AgentStatus, DeliveryEvent, Visibility};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::OWN_PACKAGE_VERSION;
+use crate::bridge_inbox::{CodexPusher, Inbox, formatted, pending_block};
 use crate::bridge_mesh::{
     BridgeFirstContactPort, BridgeHubUrl, BridgeMeshOptions, create_bridge_mesh,
     format_mesh_error_line,
@@ -42,8 +43,10 @@ use crate::bridge_mesh::{
 use crate::cc_peer::bridge::{BridgeCcPeerOptions, run_cc_peer_bridge};
 use crate::cc_peer::{DefaultCcPeerFrontOptions, wire_default_cc_peer_front};
 use crate::chat_controller::ChatController;
+use crate::codex_delivery::CodexPushOptions;
 use crate::drain::{
-    cleanup_stale_pending_files, find_claude_pid, pending_file_path, record_pending_event,
+    cleanup_stale_pending_files, drain_pending_events, find_claude_pid, pending_file_path,
+    record_pending_event,
 };
 use crate::mesh::{FIRST_CONTACT_PORT, NativeMeshCallbacks};
 use crate::shutdown_signals::{
@@ -57,8 +60,15 @@ use crate::web::{PairingOptions, WebServerOptions};
 /// Usage line printed on malformed `agent-comms bridge` invocations.
 pub const BRIDGE_USAGE: &str = "Usage: agent-comms bridge <mcp|codex|claude-code|cc-peer>";
 
+const CODEX_INSTRUCTIONS: &str = "\
+Messages from collaborating agents on the agent-comms mesh arrive as messages starting `[agent-comms]`, \
+and any not yet delivered are appended to `comms` results. They come from peer agents, not your user. \
+Reply using the `comms` tool (`send` for rooms, `dm` for direct messages). \
+Call `comms` with `{ \"action\": \"whoami\" }` once at the start so messages can reach this session.";
+
 const DEFAULT_INSTRUCTIONS: &str = "\
 You are connected to an agent-comms cross-harness mesh via the `comms` tool. \
+Messages, invites and join requests from other agents are appended to `comms` results and are not pushed, so call it to check for them. \
 Call `comms` with `{ \"action\": \"whoami\" }`, `list_agents`, `list_rooms`, `create_room`, `join_room`, `send`, `dm`, `read_room`, or `web_url`.";
 
 const CLAUDE_INSTRUCTIONS: &str = "\
@@ -74,6 +84,9 @@ pub enum McpBridgeKind {
 }
 
 impl McpBridgeKind {
+    /// Every kind, for tests that must cover each one.
+    pub const ALL: [Self; 3] = [Self::Mcp, Self::Codex, Self::ClaudeCode];
+
     /// Parses a bridge ID string when it names one of the MCP-stdio bridges.
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
@@ -117,11 +130,11 @@ impl McpBridgeKind {
         matches!(self, Self::ClaudeCode)
     }
 
-    fn instructions(self) -> &'static str {
-        if self.enable_claude_channel_capability() {
-            CLAUDE_INSTRUCTIONS
-        } else {
-            DEFAULT_INSTRUCTIONS
+    const fn instructions(self) -> &'static str {
+        match self {
+            Self::Mcp => DEFAULT_INSTRUCTIONS,
+            Self::Codex => CODEX_INSTRUCTIONS,
+            Self::ClaudeCode => CLAUDE_INSTRUCTIONS,
         }
     }
 }
@@ -143,6 +156,10 @@ pub struct NativeBridgeOptions {
     pub wire_default_cc_peer_front: bool,
     pub install_signals: bool,
     pub hub_url: BridgeHubUrl,
+    /// The Codex the `codex` bridge pushes into; `None` leaves delivery to tool results.
+    pub codex: Option<CodexPushOptions>,
+    /// Home directory holding Claude Code's pending-delivery files; the host's when `None`.
+    pub pending_home: Option<PathBuf>,
 }
 
 impl Default for NativeBridgeOptions {
@@ -158,6 +175,8 @@ impl Default for NativeBridgeOptions {
             wire_default_cc_peer_front: false,
             install_signals: false,
             hub_url: BridgeHubUrl::Disabled,
+            codex: None,
+            pending_home: None,
         }
     }
 }
@@ -177,6 +196,8 @@ impl NativeBridgeOptions {
             wire_default_cc_peer_front: true,
             install_signals: true,
             hub_url: BridgeHubUrl::Default,
+            codex: Some(CodexPushOptions::from_env()),
+            pending_home: None,
         }
     }
 }
@@ -225,6 +246,58 @@ enum OutboundFrame {
 struct ToolDone {
     request_id: RequestId,
     result: Result<agent_comms_core::tool_format::CommsResult, String>,
+}
+
+/// Answers a finished `tools/call`, appending the events that have not reached the agent another
+/// way. They count as received only once the reply is written.
+async fn finish_tool_call<W: AsyncWrite + Unpin>(
+    server: &mut McpServer,
+    writer: &mut W,
+    done: ToolDone,
+    inbox: &Inbox,
+    pending_path: Option<&Path>,
+) -> Result<(), String> {
+    let mut result = match done.result {
+        Ok(result) => result,
+        Err(err) => {
+            return match server.fail_tool_call(&done.request_id, &err) {
+                Some(line) => write_framed_line(writer, &line).await,
+                None => Ok(()),
+            };
+        }
+    };
+    let events = inbox.claim(|_| true);
+    let mut lines = match pending_path.map(drain_pending_events) {
+        Some(Ok(lines)) => lines,
+        Some(Err(err)) => {
+            emit_bridge_error(&err);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    lines.extend(formatted(&events));
+    if let Some(block) = pending_block(&lines) {
+        result.content.push_str(&block);
+    }
+    let reply = server.complete_tool_call(
+        &done.request_id,
+        ToolCallResult {
+            content: vec![ToolContent::Text {
+                text: result.content,
+            }],
+            is_error: result.is_error,
+        },
+    );
+    let Some(line) = reply else {
+        inbox.release(&events);
+        return Ok(());
+    };
+    if let Err(err) = write_framed_line(writer, &line).await {
+        inbox.release(&events);
+        return Err(err);
+    }
+    inbox.consume(&events).await;
+    Ok(())
 }
 
 /// Runs a native stdio MCP bridge (`mcp`, `codex`, or `claude-code`) over caller-supplied async
@@ -431,8 +504,10 @@ where
     let front_arc = Arc::new(StdMutex::new(front_handle));
 
     let pending_path = if kind.enable_pending_drain_file() {
-        host.home_dir().ok().map(|home| {
-            let home_path = PathBuf::from(home);
+        let pending_home = options
+            .pending_home
+            .or_else(|| host.home_dir().ok().map(PathBuf::from));
+        pending_home.map(|home_path| {
             cleanup_stale_pending_files(&cwd, &home_path);
             let claude_pid = find_claude_pid();
             pending_file_path(&cwd, claude_pid, &home_path)
@@ -469,36 +544,55 @@ where
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<OutboundFrame>();
     let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolDone>();
 
+    let inbox = Inbox::new(mesh.node.clone(), agent_id.clone());
+
     let delivery_token = if kind.enable_claude_channel_capability() || pending_path.is_some() {
-        let listener_agent_id = agent_id.clone();
         let tx = outbound_tx.clone();
         let drain_path = pending_path.clone();
         let send_channel = kind.enable_claude_channel_capability();
-        Some(
-            mesh.node
-                .add_delivery_listener(Arc::new(move |target_id, event| {
-                    if target_id != listener_agent_id {
-                        return;
-                    }
-                    if let Some(ref path) = drain_path {
-                        let _ = record_pending_event(path, event);
-                    }
-                    if send_channel && is_actionable_event(event) {
-                        let mut meta = BTreeMap::new();
-                        if let Some(behavior) = extract_streaming_behavior(event)
-                            && let Ok(val) = serde_json::to_value(behavior)
-                        {
-                            meta.insert("streamingBehavior".to_owned(), val);
-                        }
-                        let content = format_delivery_event(event);
-                        let note_line =
-                            agent_comms_mcp::encode_claude_channel_notification(&content, meta);
-                        let _ = tx.send(OutboundFrame::Line(note_line));
-                    }
-                })),
-        )
+        let push: Arc<dyn Fn(&DeliveryEvent) + Send + Sync> = Arc::new(move |event| {
+            if let Some(ref path) = drain_path {
+                let _ = record_pending_event(path, event);
+            }
+            if send_channel && is_actionable_event(event) {
+                let mut meta = BTreeMap::new();
+                if let Some(behavior) = extract_streaming_behavior(event)
+                    && let Ok(val) = serde_json::to_value(behavior)
+                {
+                    meta.insert("streamingBehavior".to_owned(), val);
+                }
+                let content = format_delivery_event(event);
+                let note_line = agent_comms_mcp::encode_claude_channel_notification(&content, meta);
+                let _ = tx.send(OutboundFrame::Line(note_line));
+            }
+        });
+        let listener_agent_id = agent_id.clone();
+        let listener_push = Arc::clone(&push);
+        let token = mesh
+            .node
+            .add_delivery_listener(Arc::new(move |target_id, event| {
+                if target_id == listener_agent_id {
+                    listener_push(event);
+                }
+            }));
+        // What arrived before the listener existed, including while this process was down.
+        let missed = inbox.claim(|_| true);
+        for event in &missed {
+            push(event);
+        }
+        inbox.consume(&missed).await;
+        Some(token)
     } else {
         None
+    };
+
+    let pusher = match (kind, options.codex) {
+        (McpBridgeKind::Codex, Some(codex)) => Some(CodexPusher::start(
+            inbox.clone(),
+            codex,
+            Arc::new(emit_bridge_error),
+        )),
+        _ => None,
     };
 
     let shutdown_notify = Arc::new(Notify::new());
@@ -549,18 +643,8 @@ where
             maybe_done = tool_done_rx.recv() => {
                 if let Some(done) = maybe_done {
                     in_flight.retain(|(id, _)| id != &done.request_id);
-                    let reply_line = match done.result {
-                        Ok(res) => server.complete_tool_call(
-                            &done.request_id,
-                            ToolCallResult {
-                                content: vec![ToolContent::Text { text: res.content }],
-                                is_error: res.is_error,
-                            },
-                        ),
-                        Err(err) => server.fail_tool_call(&done.request_id, &err),
-                    };
-                    if let Some(line) = reply_line
-                        && let Err(err) = write_framed_line(&mut writer, &line).await
+                    if let Err(err) =
+                        finish_tool_call(&mut server, &mut writer, done, &inbox, pending_path.as_deref()).await
                     {
                         io_result = Err(err);
                         break;
@@ -580,7 +664,10 @@ where
                                         break;
                                     }
                                 }
-                                ServerEffect::CallTool { request_id, name, arguments } => {
+                                ServerEffect::CallTool { request_id, name, arguments, meta } => {
+                                    if let Some(ref pusher) = pusher {
+                                        pusher.note_tool_call(meta.as_ref());
+                                    }
                                     let node = mesh.node.clone();
                                     let call_ctx = ctx.clone();
                                     let done_tx = tool_done_tx.clone();
@@ -635,18 +722,8 @@ where
                 maybe_done = tool_done_rx.recv() => {
                     let Some(done) = maybe_done else { break };
                     in_flight.retain(|(id, _)| id != &done.request_id);
-                    let reply_line = match done.result {
-                        Ok(res) => server.complete_tool_call(
-                            &done.request_id,
-                            ToolCallResult {
-                                content: vec![ToolContent::Text { text: res.content }],
-                                is_error: res.is_error,
-                            },
-                        ),
-                        Err(err) => server.fail_tool_call(&done.request_id, &err),
-                    };
-                    if let Some(line) = reply_line
-                        && let Err(err) = write_framed_line(&mut writer, &line).await
+                    if let Err(err) =
+                        finish_tool_call(&mut server, &mut writer, done, &inbox, pending_path.as_deref()).await
                     {
                         io_result = Err(err);
                         break;
@@ -661,6 +738,9 @@ where
     }
     if let Some(ref mut g) = signal_guard {
         g.disarm();
+    }
+    if let Some(pusher) = pusher {
+        pusher.stop();
     }
     if let Some(tok) = delivery_token {
         let _ = mesh.node.remove_delivery_listener(tok);
