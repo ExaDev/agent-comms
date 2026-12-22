@@ -408,6 +408,19 @@ pub fn format_delivery_event(event: &DeliveryEvent) -> String {
     }
 }
 
+/// [`format_delivery_event`] with every line after the first indented, so that text a peer wrote
+/// cannot pass for a line of its own, such as one naming another sender.
+#[must_use]
+pub fn quote_delivery_event(event: &DeliveryEvent) -> String {
+    format_delivery_event(event)
+        .replace("\r\n", "\n")
+        .replace(
+            ['\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'],
+            "\n",
+        )
+        .replace('\n', "\n    ")
+}
+
 /// Returns whether an inbound delivery event warrants waking or notifying an idle LLM session.
 #[must_use]
 pub fn is_actionable_event(event: &DeliveryEvent) -> bool {

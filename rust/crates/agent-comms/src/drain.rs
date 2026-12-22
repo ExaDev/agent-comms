@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_comms_core::bridge_pure::{
-    extract_streaming_behavior, format_delivery_event, is_actionable_event,
+    extract_streaming_behavior, is_actionable_event, quote_delivery_event,
 };
 use agent_comms_core::host::Host as _;
 use agent_comms_types::{DeliveryEvent, StreamingBehavior};
@@ -77,7 +77,7 @@ pub fn record_pending_event(pending_file: &Path, event: &DeliveryEvent) -> Resul
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create pending dir {}: {err}", parent.display()))?;
     }
-    let line = format_delivery_event(event);
+    let line = quote_delivery_event(event);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -139,7 +139,8 @@ pub fn drain_pending_events(pending_file: &Path) -> Result<Vec<String>, String> 
     let _ = fs::remove_file(&draining);
     Ok(content
         .lines()
-        .map(str::trim)
+        // Indentation marks the continuation of a message, so only the end is trimmed.
+        .map(str::trim_end)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect())
@@ -350,9 +351,39 @@ pub fn run_drain(
 fn emit_drained(lines: &[String], stderr: &mut dyn Write) -> u8 {
     let _ = writeln!(stderr, "Pending agent-comms messages:");
     for line in lines {
-        let _ = writeln!(stderr, "  📬 {line}");
+        let _ = writeln!(stderr, "  {}", marked(line));
     }
     2
+}
+
+/// `line` with the message marker, unless it continues the message above.
+#[must_use]
+pub fn marked(line: &str) -> String {
+    if line.starts_with(' ') {
+        line.to_owned()
+    } else {
+        format!("📬 {line}")
+    }
+}
+
+/// Puts drained lines back when they did not reach the agent after all.
+///
+/// # Errors
+///
+/// Propagates directory or file creation/write failures.
+pub fn restore_pending_lines(pending_file: &Path, lines: &[String]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pending_file)
+        .map_err(|err| format!("failed to reopen {}: {err}", pending_file.display()))?;
+    lines.iter().try_for_each(|line| {
+        writeln!(file, "{line}")
+            .map_err(|err| format!("failed to restore {}: {err}", pending_file.display()))
+    })
 }
 
 #[cfg(test)]
