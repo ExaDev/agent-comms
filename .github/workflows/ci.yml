@@ -120,11 +120,11 @@ jobs:
             native_test: true
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            runs_on: macos-15
+            runs_on: macos-26
             native_test: true
           - platform: darwin-x64
             target: x86_64-apple-darwin
-            runs_on: macos-15
+            runs_on: macos-26
             native_test: false
           - platform: win32-x64
             target: x86_64-pc-windows-msvc
