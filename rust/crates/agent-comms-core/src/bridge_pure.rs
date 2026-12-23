@@ -5,7 +5,7 @@ use std::fmt;
 use agent_comms_types::{
     AgentStatus, CommsAction, DeliveryEvent, InvalidToolParamsError, MessageDelivery, RoomType,
     StreamingBehavior, ToolAction, ToolParams, ToolStatus, TransientSendFailure, Visibility,
-    parse_typed,
+    definitions_schema, parse_typed,
 };
 use trilean_json_shape::Value;
 
@@ -287,15 +287,27 @@ pub fn build_action_from_serde_value(
 }
 
 /// Returns the JSON Schema for `MCP_TOOL_PARAMS` as a [`serde_json::Value`].
+///
+/// The returned schema is self-contained: the `$defs` block that its
+/// `#/$defs/...` references point at is embedded, as JSON Schema requires for
+/// consumers that validate or expose the schema standalone (MCP hosts, pi
+/// extension parameters).
 #[must_use]
 pub fn mcp_tool_input_schema_json() -> serde_json::Value {
     let Some(doc) = agent_comms_types::json_schema_of("MCP_TOOL_PARAMS") else {
         return serde_json::json!({ "type": "object" });
     };
-    serde_json::to_string(&doc)
+    let mut value = serde_json::to_string(&doc)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({ "type": "object" }))
+        .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+    let definitions = serde_json::to_string(&definitions_schema())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    if let (Some(obj), Some(definitions)) = (value.as_object_mut(), definitions) {
+        obj.insert("$defs".to_owned(), definitions);
+    }
+    value
 }
 
 /// Extracts optional streaming behaviour from an inbound room/DM delivery event.
@@ -433,4 +445,47 @@ pub fn is_actionable_event(event: &DeliveryEvent) -> bool {
             | DeliveryEvent::ConnectionRequest { .. }
             | DeliveryEvent::CapabilityRequest { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mcp_tool_input_schema_json;
+    use serde_json::Value;
+
+    fn collect_refs<'a>(value: &'a Value, refs: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(target)) = map.get("$ref") {
+                    refs.push(target);
+                }
+                for child in map.values() {
+                    collect_refs(child, refs);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, refs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn mcp_tool_input_schema_embeds_resolvable_definitions() {
+        let schema = mcp_tool_input_schema_json();
+        let defs = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("$defs");
+        let mut refs = Vec::new();
+        collect_refs(&schema, &mut refs);
+        assert!(!refs.is_empty(), "schema should reference $defs");
+        for target in refs {
+            let name = target
+                .strip_prefix("#/$defs/")
+                .unwrap_or_else(|| panic!("unexpected reference {target}"));
+            assert!(defs.contains_key(name), "unresolved reference {target}");
+        }
+    }
 }
