@@ -331,6 +331,13 @@ pub async fn run_cc_peer_bridge(
     let mut cfg = NativeMeshConfig::new(identity);
     cfg.node_options = node_options;
     cfg.cc_peer_version = Some(CC_PEER_VERSION.to_owned());
+    if let Err(err) = cfg.attach_groups(options.data_dir.as_deref()) {
+        peer.stop().await;
+        if owns_lock {
+            let _ = release_identity_lock(&host, &slot);
+        }
+        return Err(err);
+    }
 
     let callbacks = NativeMeshCallbacks {
         on_error: options.on_error.clone(),
