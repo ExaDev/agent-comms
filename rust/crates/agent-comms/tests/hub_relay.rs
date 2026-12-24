@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_comms::bridge_mesh::{
+    BridgeFirstContactPort, BridgeHubUrl, BridgeMeshOptions, create_bridge_mesh,
+};
 use agent_comms::mesh::hub_link::{HubLink, HubLinkOptions, HubLinkSession};
 use agent_comms::mesh::ws_dial::{
     WS_CONNECT_TIMEOUT_MS, assert_ws_url, connect_ws_url, connect_ws_url_with_timeout,
@@ -20,6 +23,7 @@ use agent_comms::mesh::{
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::generate_identity;
+use agent_comms_core::identity_store::IdentitySlot;
 use agent_comms_core::membership_proof::mint_membership_proof;
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
@@ -1349,4 +1353,74 @@ async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     public_hub.stop().await;
+}
+
+/// Two bridges with a data directory each stand for two machines that trust only each other's
+/// machine id, so each has to carry a machine proof it minted by itself.
+#[tokio::test]
+async fn bridges_on_two_machines_admit_each_other_by_machine_trust_alone() {
+    let (hub_id, _, _) = wire_id(&StdHost::new());
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let root = std::env::temp_dir().join(format!("ac-machine-trust-{}", std::process::id()));
+    let mut bridges = Vec::new();
+    for name in ["machine-a", "machine-b"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let slot = IdentitySlot {
+            harness: "mcp".to_owned(),
+            cwd: dir.display().to_string(),
+            data_dir: Some(dir.display().to_string()),
+            dir: None,
+            agent_session_id: None,
+            stream_id: None,
+        };
+        let bridge = create_bridge_mesh(
+            &slot,
+            BridgeMeshOptions {
+                coordinator_port: Some(free_port().await),
+                hub_url: BridgeHubUrl::Custom(hub.addresses()[0].clone()),
+                first_contact_port: BridgeFirstContactPort::Disabled,
+                presence_readvertise_interval_ms: Some(FAST_GOSSIP_INTERVAL_MS),
+                enable_version_check: false,
+                ..BridgeMeshOptions::default()
+            },
+        )
+        .expect("bridge");
+        bridge.node.init().await.expect("init");
+        register_visible(&bridge.node, name, 4501.0).await;
+        bridges.push(bridge);
+    }
+    let (a, b) = (&bridges[0], &bridges[1]);
+    assert_ne!(a.machine_id, b.machine_id);
+    a.node
+        .add_trusted_gateway_machine(&b.machine_id)
+        .await
+        .expect("a trusts b's machine");
+    b.node
+        .add_trusted_gateway_machine(&a.machine_id)
+        .await
+        .expect("b trusts a's machine");
+
+    let sees = |x: &NativeMeshNode, y: &NativeMeshNode| {
+        x.list_agents(x.peer_id())
+            .iter()
+            .any(|agent| agent.id == y.peer_id())
+    };
+    wait_until(
+        || async { sees(&a.node, &b.node) && sees(&b.node, &a.node) },
+        "bridges admit each other by machine trust",
+    )
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+    hub.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
 }

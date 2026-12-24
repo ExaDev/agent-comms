@@ -57,30 +57,34 @@ pub fn decode_membership_proof(proof: &str) -> Result<CoseSign1, &'static str> {
 /// # Errors
 ///
 /// Returns `CommsError` (`MINT_FAILED`) if random bytes cannot be read or token minting refuses/fails.
-pub async fn mint_membership_proof(
-    issuer: &dyn Identity,
-    clock: &dyn Clock,
+pub fn mint_membership_proof<'a>(
+    issuer: &'a dyn Identity,
+    clock: &'a dyn Clock,
     host: &dyn Host,
     device_id: DeviceId,
-) -> Result<String, CommsError> {
+) -> impl Future<Output = Result<String, CommsError>> + use<'a> {
+    // Drawn before the future starts: `Host` is not `Sync`, and a held one would keep it off `tokio::spawn`.
     let mut token_id = vec![0u8; 16];
-    host.fill_random(&mut token_id).map_err(|e| {
-        CommsError::new(
-            format!("Failed to mint a membership proof: {e}"),
-            CODE_MINT_FAILED,
-        )
-    })?;
-    let expires = clock.now_unix_ms() + MEMBERSHIP_PROOF_LIFETIME_MS;
-    match mint_group_membership(issuer, clock, token_id, device_id, expires).await {
-        Ok(token) => Ok(encode_cose_token_text(&token)),
-        Err(MintError::Refused(reason)) => Err(CommsError::new(
-            format!("Failed to mint a membership proof: {}", reason.as_str()),
-            CODE_MINT_FAILED,
-        )),
-        Err(MintError::Port(err)) => Err(CommsError::new(
-            format!("Failed to mint a membership proof: {err}"),
-            CODE_MINT_FAILED,
-        )),
+    let filled = host.fill_random(&mut token_id);
+    async move {
+        filled.map_err(|e| {
+            CommsError::new(
+                format!("Failed to mint a membership proof: {e}"),
+                CODE_MINT_FAILED,
+            )
+        })?;
+        let expires = clock.now_unix_ms() + MEMBERSHIP_PROOF_LIFETIME_MS;
+        match mint_group_membership(issuer, clock, token_id, device_id, expires).await {
+            Ok(token) => Ok(encode_cose_token_text(&token)),
+            Err(MintError::Refused(reason)) => Err(CommsError::new(
+                format!("Failed to mint a membership proof: {}", reason.as_str()),
+                CODE_MINT_FAILED,
+            )),
+            Err(MintError::Port(err)) => Err(CommsError::new(
+                format!("Failed to mint a membership proof: {err}"),
+                CODE_MINT_FAILED,
+            )),
+        }
     }
 }
 
