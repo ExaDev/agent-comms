@@ -15,6 +15,7 @@ use agent_comms_core::comms_store::{
 };
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
 use agent_comms_core::delivery_engine::DeliveryEffect;
+use agent_comms_core::directory_admission::{MAX_VERIFICATIONS_PER_BATCH, PROOF_SOURCES};
 use agent_comms_core::election_sessions::ElectionSessionsState;
 use agent_comms_core::gateway_trust::{
     FileGatewayTrustBackend, GroupKind, VerifiedMember, Voucher,
@@ -3101,27 +3102,33 @@ impl NativeMeshNode {
 
     async fn admit_hub_directory_entries(&self, entries: Vec<DirectoryEntry>) -> Vec<String> {
         let gossip_entries: Vec<_> = entries.iter().map(peer_advert_to_gossip_entry).collect();
-        let (pending_verifications, principals, machines) = {
-            let mut state = self.lock_state();
-            if state.node.is_shut_down() {
-                return Vec::new();
-            }
-            let host = state.host.clone();
-            let admission = state
-                .node
-                .admit_gossip_entries(&host, gossip_entries.clone(), false);
-            let principals = state
-                .node
-                .list_trusted_gateway_principals(&host)
-                .unwrap_or_default();
-            let machines = state
-                .node
-                .list_trusted_gateway_machines(&host)
-                .unwrap_or_default();
-            (admission.pending_verifications, principals, machines)
-        };
+        // One pass verifies a bounded number of proofs, so a frame that carries more takes several.
+        let proofs = gossip_entries.len() * PROOF_SOURCES.len();
+        for _ in 0..=proofs.div_ceil(MAX_VERIFICATIONS_PER_BATCH) {
+            let (pending_verifications, principals, machines) = {
+                let mut state = self.lock_state();
+                if state.node.is_shut_down() {
+                    return Vec::new();
+                }
+                let host = state.host.clone();
+                let admission =
+                    state
+                        .node
+                        .admit_gossip_entries(&host, gossip_entries.clone(), false);
+                let principals = state
+                    .node
+                    .list_trusted_gateway_principals(&host)
+                    .unwrap_or_default();
+                let machines = state
+                    .node
+                    .list_trusted_gateway_machines(&host)
+                    .unwrap_or_default();
+                (admission.pending_verifications, principals, machines)
+            };
 
-        if !pending_verifications.is_empty() {
+            if pending_verifications.is_empty() {
+                break;
+            }
             let mut verdicts = Vec::with_capacity(pending_verifications.len());
             for pending in pending_verifications {
                 let issuers = match pending.kind {
@@ -3170,9 +3177,6 @@ impl NativeMeshNode {
                         .record_gossip_proof_verdict(&host, cache_key, &device_id, None);
                 }
             }
-            let _ = state
-                .node
-                .admit_gossip_entries(&host, gossip_entries.clone(), false);
         }
 
         let (admitted_devices, reach_fx) = {
@@ -5849,5 +5853,65 @@ impl ToolHost for NativeToolHost {
             Ok(res) => res,
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod hub_admission_tests {
+    use agent_comms_core::identity::generate_identity;
+    use agent_comms_core::identity_store::IdentitySlot;
+    use agent_comms_core::membership_proof::mint_membership_proof;
+    use wire_mesh_wire::transport::PeerAdvert;
+    use wire_mesh_wire::value::CanonicalMap;
+
+    use super::*;
+    use crate::mesh::cbor_json::json_to_cbor;
+
+    #[tokio::test]
+    async fn one_frame_admits_every_vouched_device_however_many_proofs_it_carries() {
+        let host = StdHost::new();
+        let dir = std::env::temp_dir().join(format!("ac-hub-admission-{}", std::process::id()));
+        let mut config = NativeMeshConfig::new(generate_identity(&host).expect("identity"));
+        config.node_options.slot = Some(IdentitySlot {
+            harness: "test".to_owned(),
+            cwd: "/tmp".to_owned(),
+            dir: None,
+            data_dir: Some(dir.display().to_string()),
+            agent_session_id: None,
+            stream_id: None,
+        });
+        let node = NativeMeshNode::new(config, NativeMeshCallbacks::default()).expect("node");
+        let machine = generate_identity(&host).expect("machine");
+        node.add_trusted_gateway_machine(&hex_encode_lower(&machine.device_id))
+            .await
+            .expect("trust the machine");
+        let machine = machine.to_wire_mesh_identity().expect("machine key");
+
+        let mut entries = Vec::new();
+        for _ in 0..2 * MAX_VERIFICATIONS_PER_BATCH + 1 {
+            let device = generate_identity(&host).expect("device");
+            let device = device.to_wire_mesh_identity().expect("device key");
+            let id = *device.device_id();
+            let proof = mint_membership_proof(&machine, &SystemClock, &host, id)
+                .await
+                .expect("proof");
+            let agent = serde_json::json!({ "membership": "not a proof", "machine": proof });
+            let mut extra = CanonicalMap::new();
+            let _ = extra.insert("agent/self".to_owned(), json_to_cbor(&agent).expect("cbor"));
+            entries.push(DirectoryEntry {
+                device: id,
+                advert: PeerAdvert {
+                    device: id,
+                    addresses: Vec::new(),
+                    snapshot_seconds: 1,
+                    identity_key: device.identity_key().clone(),
+                    signature: Vec::new(),
+                    extra,
+                },
+            });
+        }
+        let admitted = node.admit_hub_directory_entries(entries.clone()).await;
+        assert_eq!(admitted.len(), entries.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

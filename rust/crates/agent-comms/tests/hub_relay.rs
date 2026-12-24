@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_comms::mesh::hub_link::{HubLink, HubLinkOptions, HubLinkSession};
+use agent_comms::mesh::hub_session::{HubSession, HubSessionDeps};
 use agent_comms::mesh::ws_dial::{
     WS_CONNECT_TIMEOUT_MS, assert_ws_url, connect_ws_url, connect_ws_url_with_timeout,
 };
@@ -35,7 +36,9 @@ use wire_mesh_core::ports::Identity;
 use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
+use wire_mesh_wire::transport::{
+    GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
+};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{Frame, decode_frame, encode_frame};
 
@@ -1349,4 +1352,66 @@ async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     public_hub.stop().await;
+}
+
+#[tokio::test]
+async fn hub_session_answers_a_frame_of_many_adverts_with_one_directory_pass() {
+    const PEERS: usize = 24;
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let hub_url = hub.addresses()[0].clone();
+
+    // The hub hands a newcomer everything it knows in one catch-up frame.
+    let mut peers = Vec::with_capacity(PEERS);
+    for _ in 0..PEERS {
+        peers.push(signed_advert(wire_id(&host).0.as_ref()).await);
+    }
+    let mut neighbour = RawWsClient::connect(&hub_url).await;
+    neighbour
+        .send_frame_cbor(&Frame::Gossip(GossipFrame { peers }))
+        .await;
+    neighbour.send_frame_cbor(&Frame::Ping(PingFrame)).await;
+    let ServerWsMsg::Binary(pong) = neighbour.next_message().await else {
+        panic!("expected the hub to answer the ping");
+    };
+    assert!(matches!(decode_frame(&pong), Ok(Frame::Pong(_))));
+
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&passes);
+    let (wire_identity, own_device, _) = wire_id(&host);
+    let session = HubSession::new(HubSessionDeps {
+        own_device,
+        room_join_approval_timeout_ms: SHORT_REQUEST_TIMEOUT_MS,
+        wire_identity,
+        clock: Arc::new(SystemClock),
+        callbacks: Arc::new(Mutex::new(NativeMeshCallbacks::default())),
+        is_shutting_down: Arc::new(|| false),
+        advertised_addresses: Arc::new(Vec::new),
+        is_trusted: Arc::new(|_| false),
+        admit_directory: Arc::new(move |entries| {
+            seen.lock().unwrap().push(entries.len());
+            Box::pin(async { Vec::new() })
+        }),
+        on_revocations: Arc::new(|_| {}),
+        on_error: Arc::new(|_| {}),
+    });
+    session.connect(&hub_url).await.expect("connect");
+    wait_until(
+        || async { !passes.lock().unwrap().is_empty() },
+        "the hub session reads its directory",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(FAST_GOSSIP_INTERVAL_MS)).await;
+    assert_eq!(*passes.lock().unwrap(), vec![PEERS]);
+
+    session.disconnect().await;
+    hub.stop().await;
 }
