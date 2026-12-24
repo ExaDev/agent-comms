@@ -823,14 +823,19 @@ impl MeshNode {
             let admitted = if is_local {
                 true
             } else {
-                let reachable = self
+                let trusted = self
                     .gateway_trust
-                    .is_reachable(now_ms, backend_ref, &entry.device_id)
+                    .is_trusted(now_ms, backend_ref, &entry.device_id)
                     .unwrap_or(false);
-                if reachable {
+                if trusted {
                     true
                 } else {
-                    let mut source_admitted = false;
+                    // A device an earlier proof admits still has its current one checked: that renews
+                    // the admission before the earlier proof lapses.
+                    let mut source_admitted = self
+                        .gateway_trust
+                        .is_reachable(now_ms, backend_ref, &entry.device_id)
+                        .unwrap_or(false);
                     for (field, kind) in crate::directory_admission::PROOF_SOURCES {
                         if let Some(proof) =
                             crate::gossip_directory::read_membership_proof(&entry.advert, field)
