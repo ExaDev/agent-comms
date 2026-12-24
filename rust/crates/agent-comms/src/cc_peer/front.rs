@@ -608,6 +608,7 @@ async fn attach_session(
     let mut cfg = NativeMeshConfig::new(identity);
     cfg.node_options = node_options;
     cfg.cc_peer_version = Some(CC_PEER_VERSION.to_owned());
+    cfg.attach_groups(inner.options.data_dir.as_deref())?;
 
     let err_cb = inner.options.on_error.clone();
     let weak_inner = Arc::downgrade(inner);

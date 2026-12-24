@@ -9,12 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_comms::bridge_mesh::{
+    BridgeFirstContactPort, BridgeHubUrl, BridgeMeshOptions, create_bridge_mesh,
+};
 use agent_comms::cc_peer::{
     AliasPoolPort, BridgeCcPeerOptions, DefaultCcPeerFront, DefaultCcPeerFrontOptions,
     NativeCcPeer, NativeCcPeerOptions, ReExecAliasPool, ReExecAliasPoolOptions,
     default_send_options, run_cc_peer_bridge, wire_default_cc_peer_front,
 };
 use agent_comms::mesh::{NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode};
+use agent_comms::mesh::{RelayServer, RelayServerOptions};
 use agent_comms::std_host::StdHost;
 use agent_comms_cc_peer::{
     AliasMessage, CcPeerError, CcPeerState, InboundConnectionState, InboundEvent, InboundMessage,
@@ -33,7 +37,9 @@ use agent_comms_core::identity::generate_identity;
 use agent_comms_core::identity_store::{
     IdentitySlot, SlotStore, load_or_create_identity, release_identity_lock,
 };
+use agent_comms_core::machine_identity::{MachineIdentityOptions, load_or_create_machine_identity};
 use agent_comms_core::mesh_node::MeshNodeOptions;
+use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_types::{CommsAction, DeliveryEvent, Visibility};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -1226,4 +1232,127 @@ async fn default_cc_peer_front_alias_start_failure_fallback_and_stale_alias_noti
 
     front.stop().await;
     remote.shutdown().await;
+}
+
+/// A session served by the default front is reached from another machine the way a bridge is: by a
+/// peer that trusts nothing but this machine.
+#[tokio::test]
+async fn a_fronted_session_is_admitted_by_a_machine_that_trusts_only_this_one() {
+    let tmp = TempDirGuard::new("vouch");
+    let dir = |name: &str| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let (home, sock, data, far_data) = (dir("h"), dir("s"), dir("d"), dir("far"));
+    let (coord_cwd, sim_cwd, far_cwd) = (dir("coord-cwd"), dir("sim-cwd"), dir("far-cwd"));
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+
+    let hub_identity = generate_identity(&StdHost::new()).expect("hub identity");
+    let hub = RelayServer::start(RelayServerOptions::new(
+        "127.0.0.1",
+        Arc::new(hub_identity.to_wire_mesh_identity().expect("hub key")),
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let hub_url = hub.addresses()[0].clone();
+
+    let far_slot = IdentitySlot {
+        harness: "mcp".to_owned(),
+        cwd: text(&far_cwd),
+        dir: None,
+        data_dir: Some(text(&far_data)),
+        agent_session_id: None,
+        stream_id: None,
+    };
+    let far = create_bridge_mesh(
+        &far_slot,
+        BridgeMeshOptions {
+            coordinator_port: Some(free_tcp_port()),
+            hub_url: BridgeHubUrl::Custom(hub_url.clone()),
+            first_contact_port: BridgeFirstContactPort::Disabled,
+            presence_readvertise_interval_ms: Some(300),
+            enable_version_check: false,
+            ..BridgeMeshOptions::default()
+        },
+    )
+    .expect("far bridge");
+    far.node.init().await.expect("init far bridge");
+    far.node
+        .register_agent(&RegisterAgentInput {
+            name: "far".to_owned(),
+            harness: "mcp".to_owned(),
+            cwd: text(&far_cwd),
+            pid: f64::from(std::process::id()),
+            visibility: Visibility::Visible,
+            tags: Vec::new(),
+        })
+        .await
+        .expect("register far agent");
+    let here = load_or_create_machine_identity(
+        &StdHost::new(),
+        Some(&MachineIdentityOptions {
+            dir: Some(text(&data)),
+        }),
+    )
+    .expect("this machine");
+    far.node
+        .add_trusted_gateway_machine(&hex_encode_lower(&here.device_id))
+        .await
+        .expect("far trusts this machine");
+
+    let port = free_tcp_port();
+    let (coord, _) = start_mesh_node(port, &data, "coord-host", &text(&coord_cwd)).await;
+    coord
+        .add_trusted_gateway_machine(&far.machine_id)
+        .await
+        .expect("this machine trusts far");
+    wait_until(
+        || async { coord.holds_coordinator_role() },
+        "coord wins role",
+    )
+    .await;
+    let front_handle = wire_default_cc_peer_front(
+        &coord,
+        DefaultCcPeerFrontOptions {
+            coordinator_port: port,
+            hub_url: Some(hub_url),
+            poll_interval_ms: 80,
+            cc_peer_path_config: PathConfig {
+                home_dir: Some(text(&home)),
+                socket_dir: Some(text(&sock)),
+            },
+            data_dir: Some(text(&data)),
+            worker_exe: Some(worker_bin()),
+            peer: None,
+            peer_name: CC_PEER_FRONT_PEER_NAME.to_owned(),
+            alias_pool: None,
+            exclude_session: None,
+            on_error: None,
+        },
+    );
+    let _sim = SimulatedClaudeSession::start(
+        &text(&home),
+        &text(&sock),
+        &text(&sim_cwd),
+        Some("claude-fronted"),
+    );
+
+    wait_until(
+        || async {
+            far.node
+                .list_agents(far.node.peer_id())
+                .iter()
+                .any(|agent| agent.name == "claude-fronted")
+        },
+        "the far machine admits the fronted session",
+    )
+    .await;
+
+    front_handle.stop().await;
+    coord.shutdown().await;
+    far.shutdown().await;
+    hub.stop().await;
 }

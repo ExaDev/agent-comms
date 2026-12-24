@@ -4,18 +4,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-use agent_comms_core::data_directory::resolve_data_dir;
 use agent_comms_core::error_reporting::format_mesh_error;
 use agent_comms_core::host::Host as _;
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::{
     IdentitySlot, SlotStore, load_or_create_identity, release_identity_lock,
 };
-use agent_comms_core::machine_identity::{MachineIdentityOptions, load_or_create_machine_identity};
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::mesh_store_shared::{HUB_URL_ENV_VAR, resolve_hub_url};
-use agent_comms_core::ordered_json::hex_encode_lower;
-use agent_comms_core::user_identity::{UserIdentityOptions, load_or_create_user_identity};
 
 use crate::OWN_PACKAGE_VERSION;
 use crate::mesh::{FIRST_CONTACT_PORT, NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode};
@@ -197,24 +193,10 @@ fn build_bridge_mesh(
     options: BridgeMeshOptions,
 ) -> Result<BridgeMesh, String> {
     let host = StdHost::new();
-    let account_data_dir = resolve_data_dir(&host, slot.data_dir.as_deref(), None)?;
-    let user_identity = load_or_create_user_identity(
-        &host,
-        Some(&UserIdentityOptions {
-            dir: Some(account_data_dir.clone()),
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-    let machine_identity = load_or_create_machine_identity(
-        &host,
-        Some(&MachineIdentityOptions {
-            dir: Some(account_data_dir),
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-
-    let user_principal_id = hex_encode_lower(&user_identity.device_id);
-    let machine_id = hex_encode_lower(&machine_identity.device_id);
+    let mut cfg = NativeMeshConfig::new(identity);
+    cfg.attach_groups(slot.data_dir.as_deref())?;
+    let user_principal_id = cfg.user_principal_id.clone().unwrap_or_default();
+    let machine_id = cfg.machine_id.clone().unwrap_or_default();
 
     let hub_url = match options.hub_url {
         BridgeHubUrl::Default => {
@@ -261,14 +243,11 @@ fn build_bridge_mesh(
         None
     };
 
-    let mut cfg = NativeMeshConfig::new(identity);
     cfg.node_options = node_options;
     cfg.enable_gossip_interval = options.enable_gossip_interval;
     if let Some(interval_ms) = options.presence_readvertise_interval_ms {
         cfg.presence_readvertise_interval_ms = interval_ms;
     }
-    cfg.user_principal_id = Some(user_principal_id.clone());
-    cfg.machine_id = Some(machine_id.clone());
     cfg.version_checker = version_checker.clone();
 
     let node = match NativeMeshNode::new(cfg, options.callbacks) {
