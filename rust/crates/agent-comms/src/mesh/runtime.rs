@@ -2,6 +2,7 @@
 //! management, coordinator election, and gossip integration around `MeshNode`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +15,7 @@ use agent_comms_core::comms_store::{
     SentDm, SentRoomMessage, StoreError, StoredIdentityRef,
 };
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
+use agent_comms_core::data_directory::resolve_data_dir;
 use agent_comms_core::delivery_engine::DeliveryEffect;
 use agent_comms_core::election_sessions::ElectionSessionsState;
 use agent_comms_core::gateway_trust::{
@@ -26,7 +28,11 @@ use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
 use agent_comms_core::lan_web_uis::LanWebUiEntry;
-use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
+use agent_comms_core::machine_identity::{MachineIdentityOptions, load_or_create_machine_identity};
+use agent_comms_core::membership_proof::{
+    MembershipProofVerdict, mint_membership_proof, verify_membership_proof,
+};
+use agent_comms_core::membership_proofs::PROOF_REFRESH_INTERVAL_MS;
 use agent_comms_core::mesh_graph::{
     MeshGraph, TracePathRoute, compute_mesh_graph_from_adverts, format_mesh_trace_result_json,
     not_connected_trace_result, plan_trace_mesh_path,
@@ -55,6 +61,7 @@ use agent_comms_core::tool_format::{
     CommsResult, ListenerInfoInput, MeshTraceResultInput, PendingConnectionInput,
     PendingRoomJoinInput, format_internal_error,
 };
+use agent_comms_core::user_identity::{UserIdentityOptions, load_or_create_user_identity};
 use agent_comms_core::wire_mesh_bridge::{cose_sign1_from_token_data, token_data_from_cose_sign1};
 use agent_comms_types::errors::CODE_INVALID_NAME;
 use agent_comms_types::{
@@ -65,6 +72,7 @@ use agent_comms_types::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
+use wire_mesh_core::adapters::node_identity::NodeIdentity;
 use wire_mesh_core::adapters::{SystemClock, TlsIdentity, TlsTransport};
 use wire_mesh_core::domain::path_trace::{
     PathTraceLocal, PathTraceResult, TracePath, build_path_trace_command, path_trace_scope,
@@ -163,6 +171,15 @@ pub struct NativeMeshCallbacks {
     pub room_verb_handlers: HashMap<String, Arc<dyn NativeRoomVerbHandler>>,
 }
 
+/// The account key and the machine key, in that order.
+pub(crate) struct GroupKeys([NodeIdentity; 2]);
+
+impl fmt::Debug for GroupKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GroupKeys(..)")
+    }
+}
+
 /// Construction settings for [`NativeMeshNode`].
 #[derive(Clone, Debug)]
 pub struct NativeMeshConfig {
@@ -183,6 +200,8 @@ pub struct NativeMeshConfig {
     pub pgp_keyserver_base_url: Option<String>,
     pub user_principal_id: Option<String>,
     pub machine_id: Option<String>,
+    /// The account and machine keys that vouch for this device, set by [`Self::attach_groups`].
+    pub(crate) group_keys: Option<Arc<GroupKeys>>,
     pub version_checker: Option<Arc<VersionDriftChecker>>,
 }
 
@@ -209,8 +228,33 @@ impl NativeMeshConfig {
             pgp_keyserver_base_url: None,
             user_principal_id: None,
             machine_id: None,
+            group_keys: None,
             version_checker: None,
         }
+    }
+
+    /// Puts the node in this host's account and machine groups, creating either identity in
+    /// `data_dir` if it is missing. The keys are read once: a bridge picks up another account when
+    /// it restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data directory or an identity file in it cannot be used.
+    pub fn attach_groups(&mut self, data_dir: Option<&str>) -> Result<(), String> {
+        let host = StdHost::new();
+        let dir = Some(resolve_data_dir(&host, data_dir, None)?);
+        let user =
+            load_or_create_user_identity(&host, Some(&UserIdentityOptions { dir: dir.clone() }))
+                .map_err(|e| e.to_string())?;
+        let machine = load_or_create_machine_identity(&host, Some(&MachineIdentityOptions { dir }))
+            .map_err(|e| e.to_string())?;
+        self.user_principal_id = Some(hex_encode_lower(&user.device_id));
+        self.machine_id = Some(hex_encode_lower(&machine.device_id));
+        self.group_keys = Some(Arc::new(GroupKeys([
+            user.to_wire_mesh_identity().map_err(|e| e.to_string())?,
+            machine.to_wire_mesh_identity().map_err(|e| e.to_string())?,
+        ])));
+        Ok(())
     }
 }
 
@@ -226,6 +270,12 @@ struct AcceptOptions {
     fire_on_peer_connected: bool,
     requires_approval: bool,
     machine_local: bool,
+}
+
+/// Whether the group proofs are due again. Wall-clock time, because the proofs expire by it: a
+/// monotonic clock stops while the machine sleeps, and would leave expired proofs in place after.
+fn group_proofs_due(minted_at_ms: Option<u64>, now_ms: u64) -> bool {
+    minted_at_ms.is_none_or(|at| now_ms.abs_diff(at) >= PROOF_REFRESH_INTERVAL_MS)
 }
 
 const DATA_SERVER_ACCEPT: AcceptOptions = AcceptOptions {
@@ -4093,6 +4143,38 @@ impl NativeMeshNode {
         }
     }
 
+    /// Mints this device's account and machine proofs, which peers that trust the account or the
+    /// machine need before they admit it. Returns when, in Unix milliseconds, or `None` if it failed
+    /// and is to be retried.
+    async fn mint_group_proofs(&self) -> Option<u64> {
+        let now = SystemClock.now_unix_ms();
+        let Some(keys) = &self.inner.config.group_keys else {
+            return Some(now); // a node that was given no account or machine
+        };
+        let host = self.lock_state().host.clone();
+        let minted = async {
+            let device = device_id_from_hex(self.peer_id()).ok_or("peer id is not a device id")?;
+            let GroupKeys([user, machine]) = keys.as_ref();
+            let principal = mint_membership_proof(user, &SystemClock, &host, device).await;
+            let machine = mint_membership_proof(machine, &SystemClock, &host, device).await;
+            Ok::<_, String>((
+                principal.map_err(|e| e.to_string())?,
+                machine.map_err(|e| e.to_string())?,
+            ))
+        }
+        .await;
+        match minted {
+            Ok((principal, machine)) => {
+                self.set_membership_proofs(Some(principal), Some(machine));
+                Some(now)
+            }
+            Err(err) => {
+                self.emit_error(&err);
+                None
+            }
+        }
+    }
+
     fn start_gossip_timer_if_enabled(&self) {
         if !self.inner.config.enable_gossip_interval {
             return;
@@ -4103,10 +4185,14 @@ impl NativeMeshNode {
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut proofs_minted_at = me.mint_group_proofs().await;
             loop {
                 ticker.tick().await;
                 if me.lock_state().node.is_shut_down() {
                     break;
+                }
+                if group_proofs_due(proofs_minted_at, SystemClock.now_unix_ms()) {
+                    proofs_minted_at = me.mint_group_proofs().await;
                 }
                 me.trigger_gossip_readvertise().await;
             }
@@ -5860,5 +5946,22 @@ impl ToolHost for NativeToolHost {
             Ok(res) => res,
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod group_proof_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn proofs_are_due_after_a_failure_an_interval_or_a_clock_step() {
+        let at = 10 * PROOF_REFRESH_INTERVAL_MS;
+        assert!(group_proofs_due(None, at));
+        assert!(!group_proofs_due(
+            Some(at),
+            at + PROOF_REFRESH_INTERVAL_MS - 1
+        ));
+        assert!(group_proofs_due(Some(at), at + PROOF_REFRESH_INTERVAL_MS));
+        assert!(group_proofs_due(Some(at), at - PROOF_REFRESH_INTERVAL_MS));
     }
 }
