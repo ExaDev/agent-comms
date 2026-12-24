@@ -303,12 +303,24 @@ impl HubSession {
     ) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(ev) = events_rx.recv().await {
+            let mut next = None;
+            while let Some(ev) = match next.take() {
+                Some(ev) => Some(ev),
+                None => events_rx.recv().await,
+            } {
                 if (me.deps.is_shutting_down)() {
                     break;
                 }
                 match ev {
                     SessionEvent::DirectoryChanged { .. } => {
+                        // A gossip frame queues one event per advert, and one pass over the directory answers them all.
+                        while next.is_none()
+                            && let Ok(queued) = events_rx.try_recv()
+                        {
+                            if !matches!(queued, SessionEvent::DirectoryChanged { .. }) {
+                                next = Some(queued);
+                            }
+                        }
                         let dir = session.directory().await;
                         let remote: Vec<DirectoryEntry> = dir
                             .into_iter()
