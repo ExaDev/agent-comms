@@ -4697,7 +4697,10 @@ impl ManageRequestHandler for SessionRequestHandler {
             .on_session(machine_local);
         match decision {
             QuarantineDecision::Stop => {
-                session.close_after_response(request.request_id);
+                // An approved session stays open: this node still has its farewell and coordinator handover to send over it, and `CloseAllSessions` closes it after those.
+                if !approved {
+                    session.close_after_response(request.request_id);
+                }
                 ManageOutcome::Error(ManageError {
                     code: "shutting_down".to_owned(),
                     message: None,

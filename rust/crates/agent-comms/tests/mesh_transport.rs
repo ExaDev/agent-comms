@@ -2,7 +2,8 @@
 //! establishment, state sync convergence, quarantine gate, listener policies,
 //! coordinator election & crash handover, dial dedup, and presence gossip dedup.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_comms::mesh::cbor_json::{
@@ -26,9 +27,11 @@ use agent_comms_types::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
-use wire_mesh_core::domain::{HandlerRegistry, Session, SessionEvent};
+use wire_mesh_core::domain::{
+    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
+};
 use wire_mesh_core::ports::Transport;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::CanonicalMap;
@@ -1094,4 +1097,102 @@ async fn room_protocol_wire_join_send_read_members_invite_leave_kick_revocation_
     c.shutdown().await;
     b.shutdown().await;
     a.shutdown().await;
+}
+
+/// A peer of the port holder that sends the holder a frame of its own while the holder is mid-shutdown, then records whether the handover still reaches it.
+struct LateFramePeer {
+    session: Arc<OnceLock<Arc<Session>>>,
+    handed_over: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for LateFramePeer {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        let command = manage_command_to_json(&request.command);
+        match command
+            .pointer("/params/message/method")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("state_update") if command.to_string().contains("ffline") => {
+                // The holder is waiting for this reply, so it is certainly shutting down.
+                let _ = self
+                    .session
+                    .get()
+                    .expect("session is set before the holder shuts down")
+                    .send_manage_request(
+                        build_frame_command(&MeshMessage::PeerList { peers: Vec::new() })
+                            .expect("frame"),
+                        frame_scope(),
+                        None,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await;
+            }
+            Some("become_coordinator") => self.handed_over.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        ManageOutcome::Ok(ManageOk {
+            extra: CanonicalMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_frame_arriving_during_shutdown_does_not_cost_the_handover() {
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, _) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
+    holder
+        .register_agent(&RegisterAgentInput {
+            name: "holder".to_owned(),
+            harness: "rust".to_owned(),
+            cwd: "/tmp/holder".to_owned(),
+            pid: f64::from(std::process::id()),
+            visibility: Visibility::Visible,
+            tags: Vec::new(),
+        })
+        .await
+        .expect("register holder");
+
+    let identity = generate_identity(&StdHost::new()).expect("identity");
+    let peer_id = hex_encode_lower(&identity.device_id);
+    let tls = TlsTransport::new(
+        TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
+    );
+    let connection = tls
+        .connect(&format!("127.0.0.1:{coord_port}"))
+        .await
+        .expect("raw connect");
+    let session_slot = Arc::new(OnceLock::new());
+    let handed_over = Arc::new(AtomicBool::new(false));
+    let registry = HandlerRegistry::new().fallback(Arc::new(LateFramePeer {
+        session: Arc::clone(&session_slot),
+        handed_over: Arc::clone(&handed_over),
+    }));
+    let (session, _raw_events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
+        .await
+        .expect("raw session");
+    let session = session_slot.get_or_init(|| Arc::new(session));
+    let introduced = session
+        .send_manage_request(
+            build_frame_command(&MeshMessage::Introduce {
+                peer_id,
+                data_port: 1.0,
+            })
+            .expect("introduce frame"),
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("introduce outcome");
+    assert!(matches!(introduced, ManageOutcome::Ok(_)));
+
+    holder.shutdown().await;
+    wait_until(
+        || handed_over.load(Ordering::SeqCst),
+        "the successor receives the handover",
+    )
+    .await;
 }
