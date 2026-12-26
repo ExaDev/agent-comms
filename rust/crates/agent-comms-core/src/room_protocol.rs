@@ -348,40 +348,71 @@ pub fn plan_handle_room_send(
     }
 }
 
-/// Validates `room.notify`'s `event` field against [`DeliveryEvent`] schema and ensures any
-/// top-level `"room"` field equals the verified `room_path`.
+/// Whether `peer_id` takes part in the room at `room_path`, so that a message for it is one to deliver.
+///
+/// A room's owner signs its tokens, so a valid token shows that its bearer may speak in the room and
+/// not that this device ever joined it. `record` is what this device holds of the room, and decides
+/// when there is one. Rooms are not kept across a restart while room tokens are, so without a record
+/// `holds_token` stands in for it.
+#[must_use]
+pub fn takes_part_in_room(
+    peer_id: &str,
+    room_path: &str,
+    record: Option<&Room>,
+    holds_token: bool,
+) -> bool {
+    match parse_room_path(room_path) {
+        Ok(ParsedRoomPath::Dm { participants }) => participants.iter().any(|p| p == peer_id),
+        Ok(ParsedRoomPath::OwnerNamed { owner, .. }) => {
+            owner == peer_id
+                || record.map_or(holds_token, |room| {
+                    room.members.iter().any(|member| member == peer_id)
+                })
+        }
+        Err(_) => false,
+    }
+}
+
+/// Validates `room.notify`'s `event` field against [`DeliveryEvent`] schema, ensures any top-level
+/// `"room"` field equals the verified `room_path`, and that `sender_id`, the authenticated sender,
+/// may say it. A caller that does not know the sender gives `None`, and then nothing that only one
+/// agent may say is accepted.
+///
+/// A notification reports what happened in a room. Messages, invites and requests have verbs of
+/// their own, whose handlers take the author from the connection, so none is accepted here, where
+/// the event names its author itself. A read receipt or a change of name is only its own agent's to
+/// report.
 ///
 /// # Errors
 ///
-/// Returns `"malformed_params"` when the event fails validation or targets another room.
+/// Returns `"malformed_params"` when the event fails validation, targets another room or is not
+/// `sender_id`'s to send.
 pub fn plan_handle_room_notify(
+    sender_id: Option<&str>,
     room_path: &str,
     event_val: &Value,
 ) -> Result<DeliveryEvent, &'static str> {
     let shape: ShapeValue =
         serde_json::from_value(event_val.clone()).map_err(|_| "malformed_params")?;
     let event = DeliveryEvent::from_json(&shape).map_err(|_| "malformed_params")?;
-    // Match JS `"room" in event && event.room !== roomPath`: only check variants carrying a top-level
-    // `room` property (when `Some` for `DeliveryStatus`).
-    let room_mismatch = match &event {
-        DeliveryEvent::RoomInvite { room, .. }
-        | DeliveryEvent::MemberJoined { room, .. }
+    let accepted = match &event {
+        DeliveryEvent::MemberJoined { room, .. }
         | DeliveryEvent::MemberLeft { room, .. }
         | DeliveryEvent::RoomMembers { room, .. }
-        | DeliveryEvent::MemberStatus { room, .. }
-        | DeliveryEvent::InviteDeclined { room, .. }
-        | DeliveryEvent::RoomJoinRequest { room, .. } => room != room_path,
-        DeliveryEvent::DeliveryStatus {
-            room: Some(room), ..
-        } => room != room_path,
+        | DeliveryEvent::MemberStatus { room, .. } => room == room_path,
+        DeliveryEvent::DeliveryStatus { room, agent, .. } => {
+            sender_id == Some(agent.as_str()) && room.as_ref().is_none_or(|room| room == room_path)
+        }
+        DeliveryEvent::NameChanged { agent, .. } => sender_id == Some(agent.as_str()),
         DeliveryEvent::RoomMessage { .. }
         | DeliveryEvent::Dm { .. }
-        | DeliveryEvent::DeliveryStatus { room: None, .. }
-        | DeliveryEvent::NameChanged { .. }
+        | DeliveryEvent::RoomInvite { .. }
+        | DeliveryEvent::InviteDeclined { .. }
+        | DeliveryEvent::RoomJoinRequest { .. }
         | DeliveryEvent::ConnectionRequest { .. }
         | DeliveryEvent::CapabilityRequest { .. } => false,
     };
-    if room_mismatch {
+    if !accepted {
         return Err("malformed_params");
     }
     Ok(event)
@@ -755,6 +786,7 @@ impl<T: RoomRequestTransport> RoomRequestSender for RoomProtocolCore<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::room_lifecycle::build_remote_joined_room;
     use serde_json::json;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -804,19 +836,111 @@ mod tests {
     fn room_notify_checks_top_level_room_and_validates_event_schema() {
         let room_path = format!("{A}/general");
         let ok = plan_handle_room_notify(
+            Some(B),
             &room_path,
             &json!({ "type": "member_status", "room": room_path, "agent": B, "status": "busy" }),
         );
         assert!(ok.is_ok());
 
         let wrong_room = plan_handle_room_notify(
+            Some(B),
             &room_path,
             &json!({ "type": "member_status", "room": "other", "agent": B, "status": "idle" }),
         );
         assert_eq!(wrong_room.unwrap_err(), "malformed_params");
 
-        let bad_type = plan_handle_room_notify(&room_path, &json!({ "type": "not-a-real-type" }));
+        let bad_type =
+            plan_handle_room_notify(Some(B), &room_path, &json!({ "type": "not-a-real-type" }));
         assert_eq!(bad_type.unwrap_err(), "malformed_params");
+    }
+
+    #[test]
+    fn room_notify_reports_only_what_its_sender_may_say() {
+        let room = format!("{A}/general");
+        let message = json!({
+            "id": "01", "from": B, "to": A, "room": room, "content": "hi",
+            "timestamp": "2030-01-01T00:00:00.000Z", "readBy": [],
+        });
+        let receipt = |agent: &str| {
+            serde_json::to_value(DeliveryEvent::DeliveryStatus {
+                message_id: "01".to_owned(),
+                agent: agent.to_owned(),
+                delivery: MessageDelivery::Read,
+                room: None,
+            })
+            .expect("json")
+        };
+        let renamed = |agent: &str| json!({ "type": "name_changed", "agent": agent, "oldName": "a", "newName": "b" });
+        for (event, accepted) in [
+            (
+                json!({ "type": "member_joined", "room": room, "agent": A }),
+                true,
+            ),
+            (
+                json!({ "type": "member_left", "room": room, "agent": A }),
+                true,
+            ),
+            (
+                json!({ "type": "room_members", "room": room, "members": [] }),
+                true,
+            ),
+            (renamed(B), true),
+            (renamed(A), false),
+            (receipt(B), true),
+            (receipt(A), false),
+            (json!({ "type": "dm", "message": message }), false),
+            (json!({ "type": "room_message", "message": message }), false),
+            (
+                json!({ "type": "room_invite", "room": room, "roomDescription": "", "from": B, "fromName": "b", "fromCwd": "" }),
+                false,
+            ),
+            (
+                json!({ "type": "room_join_request", "room": room, "requesterId": B }),
+                false,
+            ),
+        ] {
+            let shape: ShapeValue = serde_json::from_value(event.clone()).expect("shape");
+            DeliveryEvent::from_json(&shape)
+                .unwrap_or_else(|error| panic!("{event} is an event: {error:?}"));
+            assert_eq!(
+                plan_handle_room_notify(Some(B), &room, &event).is_ok(),
+                accepted,
+                "{event}"
+            );
+        }
+        for event in [renamed(B), receipt(B)] {
+            assert!(
+                plan_handle_room_notify(None, &room, &event).is_err(),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_takes_part_in_its_own_rooms_its_dms_and_the_rooms_it_joined() {
+        let theirs = format!("{B}/general");
+        let with_members = |members: &[&str]| {
+            let members: Vec<String> = members.iter().map(|&m| m.to_owned()).collect();
+            build_remote_joined_room(&theirs, B, "general", &members, None, "")
+        };
+        let joined = with_members(&[B, A]);
+        let known = with_members(&[B]);
+        for (path, record, holds_token, expected) in [
+            (format!("{A}/general"), None, false, true),
+            (format!("{A}+{B}"), None, false, true),
+            (format!("{B}+{}", "c".repeat(64)), None, true, false),
+            (theirs.clone(), None, false, false),
+            (theirs.clone(), None, true, true),
+            (theirs.clone(), Some(&joined), false, true),
+            (theirs.clone(), Some(&known), true, false),
+            ("general".to_owned(), None, true, false),
+        ] {
+            assert_eq!(
+                takes_part_in_room(A, &path, record, holds_token),
+                expected,
+                "{path} {record:?} {holds_token}"
+            );
+        }
     }
 
     #[test]

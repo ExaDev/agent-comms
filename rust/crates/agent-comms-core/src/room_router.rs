@@ -5,6 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::account_join::ACCOUNT_JOIN_VERB;
+use crate::room_path::{ParsedRoomPath, parse_room_path};
 use crate::wire_protocol::is_mesh_message;
 
 /// Command verb carrying legacy `MeshMessage` payloads over wire-mesh management commands.
@@ -99,6 +101,43 @@ pub fn route_legacy_message(handle_id: &str, message: &Value) -> LegacyRouteActi
         _ => LegacyRouteAction::OnMessage {
             message: message.clone(),
         },
+    }
+}
+
+/// Whether a request that came through a relay is handled at all.
+///
+/// Anyone can connect to a relay, and what authenticates there is only which device is asking. So
+/// the right to ask has to come from this device: it trusts the sender (`sender_is_trusted`), or it
+/// issued the token the request carries, which is so for a room it owns and for a DM. The handler
+/// still verifies that token. An account invite is redeemed by a device nobody trusts yet, and its
+/// single-use code is checked by its own handler.
+#[must_use]
+pub fn admits_relayed_request(
+    peer_id: &str,
+    verb: &str,
+    room_path: Option<&str>,
+    has_token: bool,
+    sender_is_trusted: bool,
+) -> bool {
+    if sender_is_trusted || verb == ACCOUNT_JOIN_VERB {
+        return true;
+    }
+    if !has_token {
+        return false;
+    }
+    match (verb, room_path.map(parse_room_path)) {
+        (
+            "room.join" | "room.send" | "room.read" | "room.leave" | "room.notify",
+            Some(Ok(ParsedRoomPath::Dm { participants })),
+        ) => participants
+            .iter()
+            .any(|participant| participant == peer_id),
+        // Joining a room takes no token, so one says nothing about the sender.
+        (
+            "room.send" | "room.read" | "room.members" | "room.leave" | "room.notify",
+            Some(Ok(ParsedRoomPath::OwnerNamed { owner, .. })),
+        ) => owner == peer_id,
+        _ => false,
     }
 }
 

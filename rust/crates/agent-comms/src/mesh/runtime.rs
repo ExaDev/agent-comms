@@ -278,6 +278,11 @@ pub(super) struct CoreState {
     pending_connections: PendingConnections,
     pub(super) next_pending_join_seq: u64,
     pub(super) pending_join_resolvers: HashMap<String, (u64, oneshot::Sender<RoomJoinDecision>)>,
+    /// The rooms this device has asked to join and has no answer for yet. The owner counts it as a
+    /// member before the answer arrives, so a message can come first.
+    pub(super) joining_rooms: HashSet<String>,
+    /// The rooms this device was invited to and has not joined. It holds a token for them.
+    pub(super) unanswered_invites: HashSet<String>,
     pub(super) pending_room_requests: PendingRoomRequestQueue<ManageParams>,
     draining_sessions: HashMap<u64, Arc<Notify>>,
     claim_wait_timer: Option<(u64, AbortHandle)>,
@@ -459,6 +464,8 @@ impl NativeMeshNode {
             first_contact: None,
             next_pending_join_seq: 1,
             pending_join_resolvers: HashMap::new(),
+            joining_rooms: HashSet::new(),
+            unanswered_invites: HashSet::new(),
             pending_room_requests: PendingRoomRequestQueue::new(),
         };
 
@@ -489,6 +496,13 @@ impl NativeMeshNode {
                         let mut state = lock_state_inner(&i);
                         check_is_trusted(&mut state, hex)
                     })
+                })
+            };
+            let hub_is_reachable = {
+                let w = weak.clone();
+                Arc::new(move |hex: &str| {
+                    w.upgrade()
+                        .is_some_and(|i| check_is_reachable(&mut lock_state_inner(&i), hex))
                 })
             };
             let hub_admit = {
@@ -542,6 +556,7 @@ impl NativeMeshNode {
                 is_shutting_down: hub_shutdown,
                 advertised_addresses: hub_addrs,
                 is_trusted: hub_is_trusted,
+                is_reachable: hub_is_reachable,
                 admit_directory: hub_admit,
                 on_error: hub_error,
                 on_revocations: hub_revocations,

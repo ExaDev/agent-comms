@@ -1334,6 +1334,7 @@ pub fn wasm_plan_handle_room_send(
 pub fn wasm_plan_handle_room_notify(
     room_path: &str,
     raw_params: &JsValue,
+    sender_id: Option<String>,
 ) -> Result<JsValue, JsValue> {
     if !is_plain_object(raw_params)
         || !Reflect::has(raw_params, &JsValue::from_str("event")).unwrap_or(false)
@@ -1344,7 +1345,7 @@ pub fn wasm_plan_handle_room_notify(
     let Ok(json_event) = js_to_serde::<Value>(&event_val) else {
         return Ok(error_code_js("malformed_params"));
     };
-    match plan_handle_room_notify(room_path, &json_event) {
+    match plan_handle_room_notify(sender_id.as_deref(), room_path, &json_event) {
         Ok(event) => {
             let out = Object::new();
             prop_set(&out, "ok", &JsValue::TRUE);
