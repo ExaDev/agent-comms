@@ -20,6 +20,7 @@ use agent_comms_core::room_lifecycle::{
     plan_refresh_room_members_start,
 };
 use agent_comms_core::room_messaging::member_delivery_from_outcome;
+use agent_comms_core::room_path::{ParsedRoomPath, parse_room_path};
 use agent_comms_core::room_protocol::{
     CODE_NOT_PENDING, FlushRetryDecision, MAX_ECMA_DATE_MS, PendingRoomJoinEntry,
     PendingRoomRequestEntry, RoomJoinGate, RoomLeavePlan, RoomSendReceivePlan,
@@ -394,6 +395,10 @@ impl NativeMeshNode {
         }
     }
 
+    /// Whether `token` is one `expected_bearer_hex` may use in the room at `room_path`.
+    ///
+    /// One this device signed has to be the grant it still has on record for the bearer. Removing a
+    /// member removes that record, which outlasts a restart, as what is known of revocations does not.
     async fn verify_incoming_room_token(
         &self,
         room_path: &str,
@@ -416,8 +421,36 @@ impl NativeMeshNode {
         )
         .await
         {
-            Ok(RoomTokenVerdict::Valid { .. }) => Ok(()),
+            Ok(RoomTokenVerdict::Valid { claims }) => {
+                let own_room = !matches!(
+                    parse_room_path(room_path),
+                    Ok(ParsedRoomPath::OwnerNamed { owner, .. }) if owner != self.peer_id()
+                );
+                if own_room
+                    && self.issued_room_grant(room_path, expected_bearer_hex)
+                        != Some(claims.token_id)
+                {
+                    return Err(manage_error("unauthorized", None));
+                }
+                Ok(())
+            }
             Ok(RoomTokenVerdict::Invalid(_)) | Err(_) => Err(manage_error("unauthorized", None)),
+        }
+    }
+
+    /// The id of the grant this device has on record for `member_hex` in the room at `room_path`.
+    fn issued_room_grant(&self, room_path: &str, member_hex: &str) -> Option<Vec<u8>> {
+        let state = self.lock_state();
+        match state
+            .node
+            .load_issued_room_grant(&state.host, room_path, member_hex)
+        {
+            Ok(token_id) => token_id,
+            Err(err) => {
+                drop(state);
+                self.emit_error(&err);
+                None
+            }
         }
     }
 
@@ -435,7 +468,10 @@ impl NativeMeshNode {
             )
     }
 
-    async fn mint_room_member_token_with_id(
+    /// Mints a `room:member` token for `bearer_hex`, under the id of the grant it already has when it
+    /// has one: a member is invited and then joins, and may join again, and ending its one grant has
+    /// to end every token it was given.
+    pub(super) async fn mint_room_member_token_with_id(
         &self,
         room_path: &str,
         bearer_hex: &str,
@@ -446,14 +482,16 @@ impl NativeMeshNode {
                 CODE_MINT_FAILED,
             )
         })?;
-        let mut token_id = vec![0u8; 16];
-        {
-            let state = self.lock_state();
-            state
+        let token_id = if let Some(token_id) = self.issued_room_grant(room_path, bearer_hex) {
+            token_id
+        } else {
+            let mut token_id = vec![0u8; 16];
+            self.lock_state()
                 .host
                 .fill_random(&mut token_id)
                 .map_err(|e| CommsError::new(e.message, CODE_MINT_FAILED))?;
-        }
+            token_id
+        };
         let now_ms = self.inner.clock.now_unix_ms();
         let expires = now_ms.saturating_add(ROOM_TOKEN_LIFETIME_MS);
         let cose = mint_room_member_grant(

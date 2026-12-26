@@ -1584,7 +1584,11 @@ async fn relayed_requests_of_an_untrusted_device_need_a_grant_of_this_device() {
 
     // A grant this device issued admits its bearer, trusted or not.
     let dm = agent_comms_core::room_path::dm_room_path(&receiver_id, &sender_id).expect("dm path");
-    let granted = room_token(receiver_wire.as_ref(), sender_device, &dm).await;
+    let granted = receiver
+        .mint_room_member_token(&dm, &sender_id)
+        .await
+        .expect("grant");
+    let granted = agent_comms_core::wire_mesh_bridge::cose_sign1_from_token_data(&granted);
     let outcome = sender
         .send_room_request(
             &receiver_id,

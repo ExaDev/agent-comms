@@ -132,7 +132,8 @@ impl MeshNode {
             approved,
             command,
             self.options.pending_connection_timeout_ms,
-        );
+        )
+        .on_session(machine_local);
         let mut effects = Vec::new();
         match &decision {
             QuarantineDecision::Stop | QuarantineDecision::RouteLocalRequest => {}
