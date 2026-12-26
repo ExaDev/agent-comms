@@ -124,7 +124,8 @@ impl HubLink {
     }
 
     /// Wakes the background loop immediately to re-evaluate `should_connect` and `select_url`,
-    /// cutting short any idle poll or reconnect backoff wait.
+    /// cutting short any idle poll. A reconnect backoff is cut short only when there is a hub to
+    /// dial that has not just failed.
     pub fn reconsider(&self) {
         self.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -161,10 +162,14 @@ impl HubLink {
             let session_ended = match self.hub.connect(&url).await {
                 Ok(()) => {
                     if self.hub.is_connected() {
-                        delay_ms = self.initial_delay_ms;
                         failed_at.remove(&url);
                         (self.on_connected)(&url);
+                        let connected_at = Instant::now();
                         let ended = self.hold_while_wanted(&url, &mut failed_at, wake_rx).await;
+                        // A hub that accepts a session only to drop it is as unwell as one that refuses it.
+                        if connected_at.elapsed() >= Duration::from_millis(self.max_delay_ms) {
+                            delay_ms = self.initial_delay_ms;
+                        }
                         (self.on_disconnected)();
                         ended
                     } else {
@@ -186,11 +191,34 @@ impl HubLink {
             if !session_ended {
                 continue;
             }
-            let _ = wake_rx.borrow_and_update();
-            sleep_or_wake(Duration::from_millis(delay_ms), wake_rx).await;
+            self.back_off(Duration::from_millis(delay_ms), &mut failed_at, wake_rx)
+                .await;
             delay_ms = delay_ms
                 .saturating_mul(RECONNECT_DELAY_GROWTH_FACTOR)
                 .min(self.max_delay_ms);
+        }
+    }
+
+    /// Waits for `delay` before the next dial, or until a wake finds a hub that has not just failed.
+    async fn back_off(
+        &self,
+        delay: Duration,
+        failed_at: &mut HashMap<String, Instant>,
+        wake_rx: &mut watch::Receiver<u64>,
+    ) {
+        let started = Instant::now();
+        while !self.stopped.load(Ordering::SeqCst) {
+            let left = delay.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            // Marked as seen before looking, so a wake while looking is not lost.
+            let _ = wake_rx.borrow_and_update();
+            let excluded = excluded_urls(failed_at, self.max_delay_ms);
+            if (self.should_connect)() && !excluded.contains(&(self.select_url)(&excluded)) {
+                return;
+            }
+            sleep_or_wake(left, wake_rx).await;
         }
     }
 
