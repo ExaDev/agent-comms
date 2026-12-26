@@ -445,6 +445,37 @@ async fn quarantine_gate_enforces_not_approved_unknown_accept_reject_timeout_dis
     )
     .await;
 
+    // On a listener the operator opened, a peer that introduces itself is not approved by it.
+    let dialler_id = generate_identity(&host).expect("dialler id");
+    let dialler_tls = TlsTransport::new(
+        TlsIdentity::from_pem(&dialler_id.certificate, &dialler_id.private_key).expect("tls id"),
+    );
+    let conn = dialler_tls
+        .connect(&format!("127.0.0.1:{}", obs_listener.port))
+        .await
+        .expect("dial operator listener");
+    let (dialler_session, _dialler_events) =
+        Session::accept(conn, [DOMAIN.to_owned()], HandlerRegistry::new())
+            .await
+            .expect("dialler session");
+    let introduced = dialler_session
+        .send_manage_request(
+            build_frame_command(&MeshMessage::Introduce {
+                peer_id: hex_encode_lower(&dialler_id.device_id),
+                data_port: 4567.0,
+            })
+            .unwrap(),
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("introduce must receive a response before close");
+    match introduced {
+        ManageOutcome::Error(err) => assert_eq!(err.code, "not_approved"),
+        ManageOutcome::Ok(_) => panic!("introduce must not approve a peer on this listener"),
+    }
+
     // 3. Held connect_request accepted with observe listener + double-accept error + bidirectional send.
     let (b, id_b) = make_node(free_port().await, &ev_b);
     b.init().await.expect("init b");

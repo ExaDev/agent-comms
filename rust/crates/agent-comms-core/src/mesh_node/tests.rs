@@ -559,6 +559,25 @@ fn quarantine_gate_promotes_holds_accepts_rejects_expires_and_closes_violations(
         machine_local: true,
     }));
 
+    // On a session that is not machine-local the same introduce promotes nothing.
+    node.note_unapproved_session(hex_id('4'));
+    let (remote_dec, remote_fx) = node.handle_quarantined_frame(
+        &host,
+        &hex_id('4'),
+        14,
+        &json!({
+            "verb": FRAME_VERB,
+            "params": { "message": { "method": "introduce", "peerId": hex_id('4'), "dataPort": 4567 } }
+        }),
+        false,
+    );
+    assert_eq!(remote_dec, QuarantineDecision::RefuseNotApprovedAndClose);
+    assert!(
+        !remote_fx
+            .iter()
+            .any(|e| matches!(e, MeshEffect::PromoteSession { .. }))
+    );
+
     // connect_request holds open -> expire -> no longer pending.
     node.note_unapproved_session(hex_id('3'));
     let (hold_dec, _) = node.handle_quarantined_frame(
