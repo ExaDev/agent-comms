@@ -2,7 +2,7 @@
 
 ## How it works
 
-Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every pair of instances holds one direct connection: the one with the lower device id dials the other, and neither dials a peer it already has a session to (such as the one opened to the port holder). One instance, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
+Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every pair of instances holds one direct connection: the one with the lower device id dials the other, and neither dials a peer it already has a session to (such as the one opened to the port holder). A peer running a release that sends its state only to whoever dials it (11.4.0 and earlier) is dialled even so. One instance, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
 
 ```mermaid
 graph LR
