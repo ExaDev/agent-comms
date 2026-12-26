@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.1 - 2026-12-26
+#### Bug Fixes
+- (**mesh**) dial listed peers on this machine only - (6ec3484) - *Mearman*
+- (**mesh**) discover peers by first contact on this machine only - (54e676e) - *Mearman*
+- (**mesh**) end every token of a removed member and hold strangers on open listeners - (747400c) - *Mearman*
+- (**mesh**) require trust or a grant for relayed requests and membership for room messages - (07a6f7d) - *Mearman*
+
+- - -
+
 ## v11.4.0 - 2026-12-22
 #### Features
 - (**bridges**) deliver mesh events into Codex, and in every tool result - (b395866) - *Mearman*
