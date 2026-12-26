@@ -1865,6 +1865,13 @@ async fn an_unchanged_advert_waits_for_the_heartbeat_and_a_changed_one_does_not(
     .expect("start hub");
     let hub_url = hub.addresses()[0].clone();
     let mut observer = RawWsClient::connect(&hub_url).await;
+    // The hub sends nothing on to a client that has not said who it is.
+    let observer_advert = signed_advert(wire_id(&StdHost::new()).0.as_ref()).await;
+    observer
+        .send_frame_cbor(&Frame::Gossip(GossipFrame {
+            peers: vec![observer_advert],
+        }))
+        .await;
 
     let errors = Arc::new(Mutex::new(Vec::new()));
     // Neither node reaches its next heartbeat by itself unless it is given a short one.
@@ -1890,7 +1897,9 @@ async fn an_unchanged_advert_waits_for_the_heartbeat_and_a_changed_one_does_not(
     let settle = Duration::from_millis(20 * TICK_MS);
     let (quiet, quiet_id, quiet_device) = &nodes[0];
     let (_, _, beating_device) = &nodes[1];
-    let first = announced_presences(&mut observer, *quiet_device, settle).await;
+    // Long enough for the repeat that follows the first advert once its second is over.
+    let opening = Duration::from_millis(2_500);
+    let first = announced_presences(&mut observer, *quiet_device, opening).await;
     assert!(!first.is_empty(), "the first advert is announced");
 
     let unchanged = announced_presences(&mut observer, *quiet_device, settle).await;

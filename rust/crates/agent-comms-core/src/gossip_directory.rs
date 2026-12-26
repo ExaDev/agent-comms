@@ -1,7 +1,7 @@
 //! Gossip directory aggregation, snapshot merge/prune index, extension readers,
 //! and privacy-filtered gossip re-advertisement payloads (`#48`, `#156`, `#198`, `#322`, `#342`, `#343`, `#508`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use agent_comms_types::{AgentStatus, OrderedMap};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::gossip_extensions::{
     AGENT_SELF_GOSSIP_KEY, HOSTED_ROOMS_GOSSIP_KEY, PRESENCE_GOSSIP_KEY,
-    summarise_agent_self_advert, summarise_hosted_rooms,
+    PRESENCE_READVERTISE_INTERVAL_MS, summarise_agent_self_advert, summarise_hosted_rooms,
 };
 use crate::peer_versions::{AGENT_COMMS_VERSION_GOSSIP_KEY, AgentCommsVersionsAdvert};
 use crate::room_discovery::HostedRoomAdvert;
@@ -68,11 +68,15 @@ pub fn build_relay_offer_extension(addresses: &[String]) -> Result<Map<String, V
     Ok(map)
 }
 
+/// How long after a device was last heard over a direct connection a hub's copy of its advert is still passed over: two of the ticks at which it speaks there.
+const HEARD_LOCALLY_SECONDS: i64 = (2 * PRESENCE_READVERTISE_INTERVAL_MS / 1_000) as i64;
+
 /// Tracks latest `snapshot-seconds` and local-mesh hearing status per device hex for `KnownDevices`.
 #[derive(Clone, Debug, Default)]
 pub struct KnownDevicesIndex {
     snapshots: OrderedMap<i64>,
-    heard_locally: HashSet<String>,
+    /// The `snapshot-seconds` each device last gave over a direct connection.
+    heard_locally: HashMap<String, i64>,
 }
 
 impl KnownDevicesIndex {
@@ -83,16 +87,26 @@ impl KnownDevicesIndex {
 
     /// Evaluates incoming `(device_hex, snapshot_seconds)` entries and returns indices that win
     /// (`snapshot_seconds >= existing` or unseen), recording local origin when `is_local` is true.
+    ///
+    /// The advert a device sends to a hub says less than the one it gives its direct peers, so while it is heard directly the hub's copy does not take its place.
     pub fn merge_decisions(&mut self, incoming: &[(String, i64)], is_local: bool) -> Vec<usize> {
         let mut accepted_indices = Vec::new();
         for (idx, (device_hex, snapshot_seconds)) in incoming.iter().enumerate() {
             let existing = self.snapshots.get(device_hex).copied();
-            if existing.is_none_or(|prev| *snapshot_seconds >= prev) {
+            let heard_directly = !is_local
+                && self.heard_locally.get(device_hex).is_some_and(|heard| {
+                    *snapshot_seconds <= heard.saturating_add(HEARD_LOCALLY_SECONDS)
+                });
+            if !heard_directly && existing.is_none_or(|prev| *snapshot_seconds >= prev) {
                 self.snapshots.set(device_hex.clone(), *snapshot_seconds);
                 accepted_indices.push(idx);
             }
             if is_local {
-                self.heard_locally.insert(device_hex.clone());
+                let heard = self
+                    .heard_locally
+                    .entry(device_hex.clone())
+                    .or_insert(*snapshot_seconds);
+                *heard = (*heard).max(*snapshot_seconds);
             }
         }
         accepted_indices
@@ -108,7 +122,8 @@ impl KnownDevicesIndex {
             .snapshots
             .iter()
             .filter_map(|(device_hex, _)| {
-                if !self.heard_locally.contains(device_hex.as_str()) && !is_admitted(device_hex) {
+                if !self.heard_locally.contains_key(device_hex.as_str()) && !is_admitted(device_hex)
+                {
                     Some(device_hex.clone())
                 } else {
                     None
@@ -257,9 +272,12 @@ pub fn build_readvertise_gossip_payloads(
 }
 
 /// What was last announced over one hub session, so that a tick with nothing new to say is not sent.
+///
+/// The first advert of a session is repeated once its second is over. A hub that knows the device by another connection, as a relay does when the device has just moved to it, keeps that one until it hears an advert with later `snapshot-seconds`.
 #[derive(Clone, Debug, Default)]
 pub struct HubAnnouncement {
     last: Option<(Map<String, Value>, u64)>,
+    repeated: bool,
 }
 
 impl HubAnnouncement {
@@ -267,12 +285,18 @@ impl HubAnnouncement {
     #[must_use]
     pub fn is_due(&self, extensions: &Map<String, Value>, now_ms: u64, heartbeat_ms: u64) -> bool {
         self.last.as_ref().is_none_or(|(announced, at_ms)| {
-            announced != extensions || now_ms.saturating_sub(*at_ms) >= heartbeat_ms
+            announced != extensions
+                || now_ms.saturating_sub(*at_ms) >= heartbeat_ms
+                || (!self.repeated && now_ms / 1_000 > *at_ms / 1_000)
         })
     }
 
     /// Notes that `extensions` was announced at `now_ms`.
     pub fn announced(&mut self, extensions: Map<String, Value>, now_ms: u64) {
+        self.repeated |= self
+            .last
+            .as_ref()
+            .is_some_and(|(_, at_ms)| now_ms / 1_000 > *at_ms / 1_000);
         self.last = Some((extensions, now_ms));
     }
 }
@@ -305,6 +329,16 @@ mod tests {
         assert_eq!(idx.merge_decisions(&[("a".into(), 1)], false), vec![0]);
         assert!(idx.merge_decisions(&[("a".into(), 0)], false).is_empty());
 
+        // The hub's copy of a device heard directly waits until it has gone quiet there.
+        assert!(
+            idx.merge_decisions(&[("b".into(), 1 + HEARD_LOCALLY_SECONDS)], false)
+                .is_empty()
+        );
+        assert_eq!(
+            idx.merge_decisions(&[("b".into(), 2 + HEARD_LOCALLY_SECONDS)], false),
+            vec![0]
+        );
+
         let pruned = idx.prune_unadmitted(|_| false);
         assert_eq!(pruned, vec!["a".to_owned()]);
         assert!(!idx.contains("a"));
@@ -319,11 +353,17 @@ mod tests {
             map
         };
         let mut announcement = HubAnnouncement::default();
-        assert!(announcement.is_due(&advert("active"), 0, 100));
+        assert!(announcement.is_due(&advert("active"), 0, 100_000));
         announcement.announced(advert("active"), 0);
-        assert!(!announcement.is_due(&advert("active"), 99, 100));
-        assert!(announcement.is_due(&advert("busy"), 1, 100));
-        assert!(announcement.is_due(&advert("active"), 100, 100));
+        assert!(!announcement.is_due(&advert("active"), 999, 100_000));
+        assert!(
+            announcement.is_due(&advert("active"), 1_000, 100_000),
+            "repeated with a later second"
+        );
+        announcement.announced(advert("active"), 1_000);
+        assert!(!announcement.is_due(&advert("active"), 100_999, 100_000));
+        assert!(announcement.is_due(&advert("busy"), 1_001, 100_000));
+        assert!(announcement.is_due(&advert("active"), 101_000, 100_000));
     }
 
     #[test]
