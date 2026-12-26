@@ -26,7 +26,7 @@ use agent_comms_core::room_protocol::{
     build_delivery_status_event, finish_flushed_request, plan_handle_room_invite_event,
     plan_handle_room_join_decision, plan_handle_room_join_gate, plan_handle_room_leave,
     plan_handle_room_members, plan_handle_room_notify, plan_handle_room_read,
-    plan_handle_room_send, room_state_map_from_room,
+    plan_handle_room_send, room_state_map_from_room, takes_part_in_room,
 };
 use agent_comms_core::room_token_verification::{
     ROOM_MEMBER_CAPABILITY, RoomTokenVerdict, verify_room_token,
@@ -151,6 +151,28 @@ impl Drop for PendingJoinGuard {
             state.pending_join_resolvers.remove(&self.key);
             state.node.pending_room_joins.remove(&self.key);
         }
+    }
+}
+
+/// Counts a room as being joined for as long as it lives, so that a join given up on ends too.
+struct JoiningRoom {
+    node: NativeMeshNode,
+    room_path: String,
+}
+
+impl JoiningRoom {
+    fn new(node: &NativeMeshNode, room_path: &str) -> Self {
+        node.lock_state().joining_rooms.insert(room_path.to_owned());
+        Self {
+            node: node.clone(),
+            room_path: room_path.to_owned(),
+        }
+    }
+}
+
+impl Drop for JoiningRoom {
+    fn drop(&mut self) {
+        self.node.lock_state().joining_rooms.remove(&self.room_path);
     }
 }
 
@@ -399,6 +421,20 @@ impl NativeMeshNode {
         }
     }
 
+    /// Whether this device is in the room at `room_path`, or has asked to be and waits for the answer.
+    fn takes_part_in(&self, room_path: &str) -> bool {
+        let state = self.lock_state();
+        let holds_token = !state.unanswered_invites.contains(room_path)
+            && state.node.load_room_token(&state.host, room_path).is_some();
+        state.joining_rooms.contains(room_path)
+            || takes_part_in_room(
+                self.peer_id(),
+                room_path,
+                state.node.delivery.rooms.get(room_path),
+                holds_token,
+            )
+    }
+
     async fn mint_room_member_token_with_id(
         &self,
         room_path: &str,
@@ -446,6 +482,9 @@ impl NativeMeshNode {
             .await
         {
             return outcome;
+        }
+        if !self.takes_part_in(&room_path) {
+            return manage_error("unauthorized", None);
         }
         let ManageParams::RoomSend(rs) = request.command.params else {
             return manage_error("malformed_params", None);
@@ -556,6 +595,9 @@ impl NativeMeshNode {
         {
             return outcome;
         }
+        if !self.takes_part_in(&room_path) {
+            return manage_error("unauthorized", None);
+        }
         let ManageParams::Json(map) = request.command.params else {
             return manage_error("malformed_params", None);
         };
@@ -563,7 +605,8 @@ impl NativeMeshNode {
             return manage_error("malformed_params", None);
         };
         let event_json = cbor_to_json(raw_event);
-        let Ok(event) = plan_handle_room_notify(&room_path, &event_json) else {
+        let Ok(event) = plan_handle_room_notify(Some(&context.peer_id), &room_path, &event_json)
+        else {
             return manage_error("malformed_params", None);
         };
 
@@ -606,6 +649,9 @@ impl NativeMeshNode {
             .await
         {
             return outcome;
+        }
+        if !self.takes_part_in(&room_path) {
+            return manage_error("unauthorized", None);
         }
         let ManageParams::RoomRead(rr) = request.command.params else {
             return manage_error("malformed_params", None);
@@ -957,6 +1003,7 @@ impl NativeMeshNode {
                     return manage_error("internal_error", Some(err.to_string()));
                 }
             }
+            state.unanswered_invites.insert(room_path);
             let peer_id = state.node.peer_id.clone();
             let now_ms = state.host.now_ms();
             state.node.delivery.queue_delivery(&peer_id, event.clone());
@@ -1179,6 +1226,7 @@ impl NativeMeshNode {
         owner: &str,
         local_name: &str,
     ) -> Result<Room, CommsError> {
+        let _joining = JoiningRoom::new(self, room_path);
         let outcome = self
             .send_room_request(
                 owner,
@@ -1224,6 +1272,7 @@ impl NativeMeshNode {
             .node
             .store_room_token(&host, room_path, &token_data)
             .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
+        state.unanswered_invites.remove(room_path);
         state.node.record_remote_joined_room(room.clone());
         Ok(room)
     }

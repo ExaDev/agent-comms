@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
-use agent_comms_core::room_router::{FRAME_VERB, RoomRouterDecision, plan_incoming_request};
+use agent_comms_core::room_router::{
+    FRAME_VERB, RoomRouterDecision, admits_relayed_request, plan_incoming_request,
+};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use wire_mesh_core::domain::path_trace::{
@@ -56,6 +58,8 @@ pub struct HubSessionDeps {
     pub is_shutting_down: HubBoolFn,
     pub advertised_addresses: HubAddressesFn,
     pub is_trusted: HubTrustedFn,
+    /// Whether a device is trusted by its id or vouched for by a trusted principal or machine.
+    pub is_reachable: HubTrustedFn,
     pub admit_directory: HubAdmitDirectoryFn,
     pub on_revocations: HubRevocationsFn,
     pub on_error: HubErrorFn,
@@ -224,6 +228,8 @@ impl HubSession {
             handshake_timeout: HANDSHAKE_TIMEOUT,
         };
         let handler = Arc::new(HubManageRequestHandler {
+            own_device_hex: self.own_device_hex(),
+            is_reachable: Arc::clone(&self.deps.is_reachable),
             callbacks: Arc::clone(&self.deps.callbacks),
             is_shutting_down: Arc::clone(&self.deps.is_shutting_down),
             is_trusted: Arc::clone(&self.deps.is_trusted),
@@ -507,6 +513,8 @@ impl ManageRequestSender for RelayedManageSender {
 }
 
 struct HubManageRequestHandler {
+    own_device_hex: String,
+    is_reachable: HubTrustedFn,
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     is_shutting_down: HubBoolFn,
     is_trusted: HubTrustedFn,
@@ -559,6 +567,18 @@ impl ManageRequestHandler for HubManageRequestHandler {
 
         match plan_incoming_request(true, &sender_hex, verb, params, &registered) {
             RoomRouterDecision::DispatchRoomVerb { verb: inner_verb } => {
+                if !admits_relayed_request(
+                    &self.own_device_hex,
+                    &inner_verb,
+                    request.scope.path.as_deref(),
+                    request.token.is_some(),
+                    (self.is_reachable)(&sender_hex),
+                ) {
+                    return ManageOutcome::Error(ManageError {
+                        code: "unauthorized".to_owned(),
+                        message: None,
+                    });
+                }
                 if let Some(handler) = handlers.get(&inner_verb) {
                     handler
                         .handle(
