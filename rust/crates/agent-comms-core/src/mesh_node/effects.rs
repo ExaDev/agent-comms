@@ -34,6 +34,19 @@ pub enum QuarantineDecision {
     RefuseNotApprovedAndClose,
 }
 
+impl QuarantineDecision {
+    /// The decision for a session that is `machine_local` or not. Introducing itself is how an agent
+    /// of this machine joins its mesh. Anyone may dial a listener that other machines reach, so there
+    /// it approves nothing, and a peer asks with `connect_request` and waits for a person.
+    #[must_use]
+    pub fn on_session(self, machine_local: bool) -> Self {
+        match self {
+            Self::PromoteAndIntroduce { .. } if !machine_local => Self::RefuseNotApprovedAndClose,
+            decision => decision,
+        }
+    }
+}
+
 /// Evaluates an incoming `manage` command received on an inbound peer session during/after quarantine.
 ///
 /// - When `shut_down` is true, stops consuming the session immediately.

@@ -35,7 +35,6 @@ use agent_comms_core::mesh_node::{
     ListenerPolicy, MeshEffect, MeshNode, MeshNodeOptions, QuarantineDecision, TransportEvent,
     decide_quarantined_frame,
 };
-use agent_comms_core::mesh_store_shared::ROOM_TOKEN_LIFETIME_MS;
 use agent_comms_core::naming::{
     DisplayNameParts, ResolvedNamer, collect_name_parts, merge_self_names,
 };
@@ -43,8 +42,8 @@ use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::pgp_keyserver::KEYSERVER_BASE_URL;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
 use agent_comms_core::room_lifecycle::{
-    JoinRoomStartPlan, LeaveRoomPlan, mint_room_member_grant, plan_create_room,
-    plan_decline_invite, plan_destroy_room, plan_kick_from_room,
+    JoinRoomStartPlan, LeaveRoomPlan, plan_create_room, plan_decline_invite, plan_destroy_room,
+    plan_kick_from_room,
 };
 use agent_comms_core::room_protocol::PendingRoomRequestQueue;
 use agent_comms_core::room_router::{LegacyRouteAction, RoomRouterDecision, plan_incoming_request};
@@ -505,6 +504,21 @@ impl NativeMeshNode {
                         .is_some_and(|i| check_is_reachable(&mut lock_state_inner(&i), hex))
                 })
             };
+            let hub_trusts_groups = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade().is_some_and(|i| {
+                        let mut state = lock_state_inner(&i);
+                        let host = state.host.clone();
+                        [
+                            state.node.list_trusted_gateway_principals(&host),
+                            state.node.list_trusted_gateway_machines(&host),
+                        ]
+                        .into_iter()
+                        .any(|trusted| trusted.is_ok_and(|ids| !ids.is_empty()))
+                    })
+                })
+            };
             let hub_admit = {
                 let w = weak.clone();
                 Arc::new(move |entries: Vec<DirectoryEntry>| {
@@ -557,6 +571,7 @@ impl NativeMeshNode {
                 advertised_addresses: hub_addrs,
                 is_trusted: hub_is_trusted,
                 is_reachable: hub_is_reachable,
+                trusts_groups: hub_trusts_groups,
                 admit_directory: hub_admit,
                 on_error: hub_error,
                 on_revocations: hub_revocations,
@@ -1751,32 +1766,15 @@ impl NativeMeshNode {
         room_path: &str,
         bearer_hex: &str,
     ) -> Result<CapabilityTokenData, CommsError> {
-        let bearer = device_id_from_hex(bearer_hex).ok_or_else(|| {
-            CommsError::new(
-                format!("invalid bearer device id: {bearer_hex}"),
-                CODE_MINT_FAILED,
-            )
-        })?;
-        let mut token_id = vec![0u8; 16];
-        {
-            let state = self.lock_state();
-            state
-                .host
-                .fill_random(&mut token_id)
-                .map_err(|e| CommsError::new(e.message, CODE_MINT_FAILED))?;
-        }
-        let now_ms = self.inner.clock.now_unix_ms();
-        let expires = now_ms.saturating_add(ROOM_TOKEN_LIFETIME_MS);
-        let cose = mint_room_member_grant(
-            self.inner.wire_identity.as_ref(),
-            self.inner.clock.as_ref(),
-            token_id,
-            bearer,
-            room_path,
-            expires,
-        )
-        .await
-        .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
+        let (token_id, cose) = self
+            .mint_room_member_token_with_id(room_path, bearer_hex)
+            .await?;
+        let mut state = self.lock_state();
+        let host = state.host.clone();
+        state
+            .node
+            .save_issued_room_grant(&host, room_path, bearer_hex, &token_id)
+            .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
         Ok(token_data_from_cose_sign1(&cose))
     }
 
@@ -4675,7 +4673,8 @@ impl ManageRequestHandler for SessionRequestHandler {
             });
         }
 
-        let decision = decide_quarantined_frame(shut_down, approved, &cmd_json, timeout_ms);
+        let decision = decide_quarantined_frame(shut_down, approved, &cmd_json, timeout_ms)
+            .on_session(machine_local);
         match decision {
             QuarantineDecision::Stop => {
                 session.close_after_response(request.request_id);

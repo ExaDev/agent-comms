@@ -351,9 +351,10 @@ pub fn plan_handle_room_send(
 /// Whether `peer_id` takes part in the room at `room_path`, so that a message for it is one to deliver.
 ///
 /// A room's owner signs its tokens, so a valid token shows that its bearer may speak in the room and
-/// not that this device ever joined it. `record` is what this device holds of the room, and decides
-/// when there is one. Rooms are not kept across a restart while room tokens are, so without a record
-/// `holds_token` stands in for it.
+/// not that this device ever joined it. `record` is what this device holds of the room. Rooms are not
+/// kept across a restart while room tokens are, and a record learnt again from another agent on this
+/// machine may be older than this device's joining. So a record without this device says nothing
+/// against a token it holds (`holds_token`), unless it says that the device left.
 #[must_use]
 pub fn takes_part_in_room(
     peer_id: &str,
@@ -365,9 +366,9 @@ pub fn takes_part_in_room(
         Ok(ParsedRoomPath::Dm { participants }) => participants.iter().any(|p| p == peer_id),
         Ok(ParsedRoomPath::OwnerNamed { owner, .. }) => {
             owner == peer_id
-                || record.map_or(holds_token, |room| {
-                    room.members.iter().any(|member| member == peer_id)
-                })
+                || record.is_some_and(|room| room.members.iter().any(|member| member == peer_id))
+                || (holds_token
+                    && record.is_none_or(|room| room.member_leaves.get(peer_id).is_none()))
         }
         Err(_) => false,
     }
@@ -925,6 +926,10 @@ mod tests {
         };
         let joined = with_members(&[B, A]);
         let known = with_members(&[B]);
+        let mut left = with_members(&[B, A]);
+        left.version += 1.0;
+        crate::delivery_engine::record_room_member_op(&mut left, false, false, A);
+        crate::delivery_engine::refresh_room_membership(&mut left);
         for (path, record, holds_token, expected) in [
             (format!("{A}/general"), None, false, true),
             (format!("{A}+{B}"), None, false, true),
@@ -932,7 +937,9 @@ mod tests {
             (theirs.clone(), None, false, false),
             (theirs.clone(), None, true, true),
             (theirs.clone(), Some(&joined), false, true),
-            (theirs.clone(), Some(&known), true, false),
+            (theirs.clone(), Some(&known), false, false),
+            (theirs.clone(), Some(&known), true, true),
+            (theirs.clone(), Some(&left), true, false),
             ("general".to_owned(), None, true, false),
         ] {
             assert_eq!(

@@ -60,6 +60,8 @@ pub struct HubSessionDeps {
     pub is_trusted: HubTrustedFn,
     /// Whether a device is trusted by its id or vouched for by a trusted principal or machine.
     pub is_reachable: HubTrustedFn,
+    /// Whether any principal or machine is trusted, so that a device may yet be vouched for.
+    pub trusts_groups: HubBoolFn,
     pub admit_directory: HubAdmitDirectoryFn,
     pub on_revocations: HubRevocationsFn,
     pub on_error: HubErrorFn,
@@ -230,6 +232,7 @@ impl HubSession {
         let handler = Arc::new(HubManageRequestHandler {
             own_device_hex: self.own_device_hex(),
             is_reachable: Arc::clone(&self.deps.is_reachable),
+            trusts_groups: Arc::clone(&self.deps.trusts_groups),
             callbacks: Arc::clone(&self.deps.callbacks),
             is_shutting_down: Arc::clone(&self.deps.is_shutting_down),
             is_trusted: Arc::clone(&self.deps.is_trusted),
@@ -515,6 +518,7 @@ impl ManageRequestSender for RelayedManageSender {
 struct HubManageRequestHandler {
     own_device_hex: String,
     is_reachable: HubTrustedFn,
+    trusts_groups: HubBoolFn,
     callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     is_shutting_down: HubBoolFn,
     is_trusted: HubTrustedFn,
@@ -574,8 +578,15 @@ impl ManageRequestHandler for HubManageRequestHandler {
                     request.token.is_some(),
                     (self.is_reachable)(&sender_hex),
                 ) {
+                    // The proof that vouches for a device comes by gossip and may come later than its
+                    // request, so the sender is told to try again and not that it is refused.
+                    let code = if (self.trusts_groups)() {
+                        "not_connected"
+                    } else {
+                        "unauthorized"
+                    };
                     return ManageOutcome::Error(ManageError {
-                        code: "unauthorized".to_owned(),
+                        code: code.to_owned(),
                         message: None,
                     });
                 }
