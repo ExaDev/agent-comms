@@ -2,7 +2,7 @@
 
 ## How it works
 
-Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every instance establishes direct data connections with every other peer, and one of them, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
+Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every pair of instances holds one direct connection: the one with the lower device id dials the other, and neither dials a peer it already has a session to (such as the one opened to the port holder). One instance, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
 
 ```mermaid
 graph LR
@@ -31,12 +31,10 @@ sequenceDiagram
     P1->>P1: binds port 19876, then claims the coordinator role once no holder has announced itself
     P2->>P1: connect to 19876
     P1-->>P2: peer list [P1]
-    P2->>P1: establish data connection
     P3->>P1: connect to 19876
     P1-->>P3: peer list [P1, P2]
-    P3->>P1: establish data connection
-    P3->>P2: establish data connection
-    Note over P1,P3: All peers now connected directly
+    P2->>P3: connect (P2 has the lower device id)
+    Note over P1,P3: One connection per pair
     rect rgb(255, 230, 230)
         Note over P1: Port holder and coordinator is killed
         P2->>P3: lowest device-id claims the coordinator role at a raised term
