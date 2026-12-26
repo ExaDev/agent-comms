@@ -631,7 +631,10 @@ pub fn plan_set_agent_offline(
 mod tests {
     use serde_json::json;
 
-    use crate::gossip_extensions::DEFAULT_PRESENCE_STALE_AFTER_MS;
+    use crate::gossip_extensions::{
+        DEFAULT_PRESENCE_STALE_AFTER_MS, HUB_HEARTBEAT_INTERVAL_MS,
+        PRESENCE_READVERTISE_INTERVAL_MS,
+    };
 
     use super::*;
 
@@ -684,6 +687,25 @@ mod tests {
         let listed_past = list_discoverable_agents(&[past_boundary], now_ms, stale_ms);
         assert_eq!(listed_past[0].status, AgentStatus::Offline);
         assert!(details_shared(&listed_past[0]));
+    }
+
+    #[test]
+    fn an_agent_known_through_a_hub_survives_one_missed_heartbeat_and_not_two() {
+        let status_after = |age_ms: u64| {
+            presence_status_for(
+                Some(0.0),
+                Some(&json!("busy")),
+                age_ms as f64,
+                DEFAULT_PRESENCE_STALE_AFTER_MS as f64,
+            )
+        };
+        // An unchanged advert is announced at the first tick after a heartbeat is due.
+        let latest = |heartbeats: u64| {
+            heartbeats * HUB_HEARTBEAT_INTERVAL_MS + PRESENCE_READVERTISE_INTERVAL_MS
+        };
+        assert_eq!(status_after(latest(1)), Some(AgentStatus::Busy));
+        assert_eq!(status_after(latest(2)), Some(AgentStatus::Busy));
+        assert_eq!(status_after(latest(3)), Some(AgentStatus::Offline));
     }
 
     #[test]
