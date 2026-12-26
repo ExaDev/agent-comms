@@ -1920,7 +1920,8 @@ async fn an_unchanged_advert_waits_for_the_heartbeat_and_a_changed_one_does_not(
             cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
         });
         node.init().await.expect("init");
-        register_visible(&node, "announcer", 4601.0).await;
+        // A process that is not running is found out and announced as offline, which would be a change.
+        register_visible(&node, "announcer", f64::from(std::process::id())).await;
         node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
             .await
             .expect("trust a device");
