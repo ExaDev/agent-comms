@@ -3946,9 +3946,11 @@ impl NativeMeshNode {
                 .insert(peer.id.clone(), DialState::InFlight);
         }
 
-        let host = peer.host.as_deref().unwrap_or(COORDINATOR_HOST);
+        // Always this machine, whatever address the peer is listed at: whoever answers is admitted
+        // with nobody asked, any session in the mesh can name a peer, and a data server listens on
+        // loopback only.
         let port = peer.port as u16;
-        let addr = format_host_port(host, port);
+        let addr = format_host_port(COORDINATOR_HOST, port);
 
         let conn_res = self.inner.wire_transport.connect(&addr).await;
         let connection = match conn_res {
@@ -3992,7 +3994,6 @@ impl NativeMeshNode {
             return;
         };
 
-        let machine_local = is_loopback_address(host);
         let Some(follow_up) = ({
             let mut state = self.lock_state();
             if state.node.is_shut_down() {
@@ -4008,7 +4009,7 @@ impl NativeMeshNode {
                         session: Arc::clone(&session),
                         peer_id: actual_hex.clone(),
                         policy: None,
-                        machine_local,
+                        machine_local: true,
                         approved: true,
                         refused: false,
                     },
@@ -4016,18 +4017,14 @@ impl NativeMeshNode {
                 state
                     .peer_sessions
                     .insert(actual_hex.clone(), (session_id, Arc::clone(&session)));
-                if machine_local {
-                    state.election_sessions.enrol(session_id, &actual_hex);
-                    let host_ref = state.host.clone();
-                    Some(state.node.handle_transport_event(
-                        &host_ref,
-                        TransportEvent::ElectionSessionEnrolled {
-                            connection_id: actual_hex.clone(),
-                        },
-                    ))
-                } else {
-                    Some(Vec::new())
-                }
+                state.election_sessions.enrol(session_id, &actual_hex);
+                let host_ref = state.host.clone();
+                Some(state.node.handle_transport_event(
+                    &host_ref,
+                    TransportEvent::ElectionSessionEnrolled {
+                        connection_id: actual_hex.clone(),
+                    },
+                ))
             }
         }) else {
             let _ = session.close().await;
