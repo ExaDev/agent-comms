@@ -22,8 +22,10 @@ use agent_comms_core::election_sessions::ElectionSessionsState;
 use agent_comms_core::gateway_trust::{
     FileGatewayTrustBackend, GroupKind, VerifiedMember, Voucher,
 };
-use agent_comms_core::gossip_directory::find_presence_advert;
-use agent_comms_core::gossip_extensions::PRESENCE_READVERTISE_INTERVAL_MS;
+use agent_comms_core::gossip_directory::{HubAnnouncement, find_presence_advert};
+use agent_comms_core::gossip_extensions::{
+    HUB_HEARTBEAT_INTERVAL_MS, PRESENCE_READVERTISE_INTERVAL_MS,
+};
 use agent_comms_core::host::Host;
 use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
@@ -187,6 +189,8 @@ pub struct NativeMeshConfig {
     pub identity: PeerIdentity,
     pub node_options: MeshNodeOptions,
     pub presence_readvertise_interval_ms: u64,
+    /// How often an unchanged advert is announced to the hub again.
+    pub hub_heartbeat_interval_ms: u64,
     pub enable_gossip_interval: bool,
     pub agent_comms_version: String,
     pub cc_peer_version: Option<String>,
@@ -215,6 +219,7 @@ impl NativeMeshConfig {
             identity,
             node_options: MeshNodeOptions::default(),
             presence_readvertise_interval_ms: PRESENCE_READVERTISE_INTERVAL_MS,
+            hub_heartbeat_interval_ms: HUB_HEARTBEAT_INTERVAL_MS,
             enable_gossip_interval: true,
             agent_comms_version: crate::OWN_PACKAGE_VERSION.to_owned(),
             cc_peer_version: None,
@@ -340,6 +345,8 @@ pub(super) struct CoreState {
     mark_read_timers: HashMap<u64, AbortHandle>,
     stale_probe_timer: Option<AbortHandle>,
     gossip_timer: Option<AbortHandle>,
+    /// The hub session last announced to, and what it was told.
+    hub_announcement: (Weak<Session>, HubAnnouncement),
     first_contact: Option<FirstContact>,
 }
 
@@ -511,6 +518,7 @@ impl NativeMeshNode {
             mark_read_timers: HashMap::new(),
             stale_probe_timer: None,
             gossip_timer: None,
+            hub_announcement: (Weak::new(), HubAnnouncement::default()),
             first_contact: None,
             next_pending_join_seq: 1,
             pending_join_resolvers: HashMap::new(),
@@ -3080,6 +3088,11 @@ impl NativeMeshNode {
 
     /// Forces one gossip re-advertisement pass across every active peer and hub session now.
     pub async fn trigger_gossip_readvertise(&self) {
+        self.readvertise(true).await;
+    }
+
+    /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
+    async fn readvertise(&self, force: bool) {
         let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
         let (sessions, peer_pairs, hub_pairs) = {
             let mut state = self.lock_state();
@@ -3097,8 +3110,7 @@ impl NativeMeshNode {
             };
             let hub_pairs = payloads
                 .hub_extensions
-                .as_ref()
-                .and_then(|m| json_map_to_extension_pairs(m).ok());
+                .and_then(|m| json_map_to_extension_pairs(&m).ok().map(|pairs| (m, pairs)));
             let sessions: Vec<Arc<Session>> = state
                 .all_sessions
                 .values()
@@ -3109,10 +3121,32 @@ impl NativeMeshNode {
         for session in sessions {
             let _ = session.send_gossip_update(peer_pairs.clone()).await;
         }
-        if let Some(hub_ext) = hub_pairs
+        if let Some((extensions, pairs)) = hub_pairs
             && let Some(hub_session) = self.inner.hub.current_session()
         {
-            let _ = hub_session.send_gossip_update(hub_ext).await;
+            let session = Arc::downgrade(&hub_session);
+            let now_ms = self.inner.clock.now_unix_ms();
+            {
+                let mut state = self.lock_state();
+                if !state.hub_announcement.0.ptr_eq(&session) {
+                    state.hub_announcement = (session.clone(), HubAnnouncement::default());
+                }
+                if !force
+                    && !state.hub_announcement.1.is_due(
+                        &extensions,
+                        now_ms,
+                        self.inner.config.hub_heartbeat_interval_ms,
+                    )
+                {
+                    return;
+                }
+            }
+            if hub_session.send_gossip_update(pairs).await.is_ok() {
+                let mut state = self.lock_state();
+                if state.hub_announcement.0.ptr_eq(&session) {
+                    state.hub_announcement.1.announced(extensions, now_ms);
+                }
+            }
         }
     }
 
@@ -4198,7 +4232,7 @@ impl NativeMeshNode {
                 if group_proofs_due(proofs_minted_at, SystemClock.now_unix_ms()) {
                     proofs_minted_at = me.mint_group_proofs().await;
                 }
-                me.trigger_gossip_readvertise().await;
+                me.readvertise(false).await;
             }
         });
         let mut state = self.lock_state();

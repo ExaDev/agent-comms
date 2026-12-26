@@ -247,7 +247,7 @@
       "args": [],
       "expect": {
         "agentSelfGossipKey": "agent/self",
-        "defaultPresenceStaleAfterMs": 60000,
+        "defaultPresenceStaleAfterMs": 220000,
         "hostedRoomsGossipKey": "room/hosted",
         "presenceGossipKey": "presence/status",
         "presenceReadvertiseIntervalMs": 20000
