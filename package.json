@@ -8,7 +8,7 @@
     "@mantine/hooks": "9.6.1",
     "@orpc/client": "2.0.0-beta.44",
     "@orpc/contract": "2.0.0-beta.35",
-    "@orpc/server": "2.0.0-beta.35",
+    "@orpc/server": "2.0.0-beta.55",
     "@orpc/tanstack-query": "2.0.0-beta.42",
     "@tanstack/react-query": "5.104.5",
     "d3-force": "3.0.0",
