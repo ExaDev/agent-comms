@@ -757,7 +757,7 @@ async fn listener_registry_dial_dedup_device_mismatch_no_route_and_presence_dedu
         id: id_a.clone(),
         port: f64::from(a.data_port()),
         started_at: "2026-01-01T00:00:00.000Z".to_owned(),
-        host: None,
+        host: Some("192.0.2.1".to_owned()),
     })
     .await;
 
