@@ -468,43 +468,58 @@ impl NativeMeshNode {
             )
     }
 
-    /// Mints a `room:member` token for `bearer_hex`, under the id of the grant it already has when it
+    /// The id to issue `bearer_hex` a token for the room under, which is the one it already has when it
     /// has one: a member is invited and then joins, and may join again, and ending its one grant has
-    /// to end every token it was given.
-    pub(super) async fn mint_room_member_token_with_id(
+    /// to end every token it was given. Two that are issued at once share it for the same reason.
+    fn reserve_room_grant(
         &self,
         room_path: &str,
         bearer_hex: &str,
-    ) -> Result<(Vec<u8>, CoseSign1), CommsError> {
+    ) -> Result<Vec<u8>, IdentityStoreError> {
+        let mut state = self.lock_state();
+        let host = state.host.clone();
+        state
+            .node
+            .reserve_issued_room_grant(&host, room_path, bearer_hex)
+    }
+
+    /// Issues `bearer_hex` a `room:member` token under the grant it has on record.
+    pub(super) async fn issue_room_member_token(
+        &self,
+        room_path: &str,
+        bearer_hex: &str,
+    ) -> Result<CoseSign1, CommsError> {
+        let token_id = self
+            .reserve_room_grant(room_path, bearer_hex)
+            .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
+        self.sign_room_member_token(room_path, bearer_hex, token_id)
+            .await
+    }
+
+    async fn sign_room_member_token(
+        &self,
+        room_path: &str,
+        bearer_hex: &str,
+        token_id: Vec<u8>,
+    ) -> Result<CoseSign1, CommsError> {
         let bearer = device_id_from_hex(bearer_hex).ok_or_else(|| {
             CommsError::new(
                 format!("invalid bearer device id: {bearer_hex}"),
                 CODE_MINT_FAILED,
             )
         })?;
-        let token_id = if let Some(token_id) = self.issued_room_grant(room_path, bearer_hex) {
-            token_id
-        } else {
-            let mut token_id = vec![0u8; 16];
-            self.lock_state()
-                .host
-                .fill_random(&mut token_id)
-                .map_err(|e| CommsError::new(e.message, CODE_MINT_FAILED))?;
-            token_id
-        };
         let now_ms = self.inner.clock.now_unix_ms();
         let expires = now_ms.saturating_add(ROOM_TOKEN_LIFETIME_MS);
-        let cose = mint_room_member_grant(
+        mint_room_member_grant(
             self.inner.wire_identity.as_ref(),
             self.inner.clock.as_ref(),
-            token_id.clone(),
+            token_id,
             bearer,
             room_path,
             expires,
         )
         .await
-        .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
-        Ok((token_id, cose))
+        .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))
     }
 
     async fn handle_room_send(
@@ -936,8 +951,17 @@ impl NativeMeshNode {
             return manage_error(err_resp.code, err_resp.message);
         }
 
-        let Ok((token_id, cose)) = self
-            .mint_room_member_token_with_id(room_path, requester_id)
+        let token_id = match self.reserve_room_grant(room_path, requester_id) {
+            Ok(token_id) => token_id,
+            Err(IdentityStoreError::Issuer(IssuerIdentityError::WriteLockTimeout(_))) => {
+                return manage_error("storage_busy", None);
+            }
+            Err(err) => {
+                return manage_error("internal_error", Some(err.to_string()));
+            }
+        };
+        let Ok(cose) = self
+            .sign_room_member_token(room_path, requester_id, token_id)
             .await
         else {
             return manage_error("mint_failed", None);
@@ -947,19 +971,6 @@ impl NativeMeshNode {
             let mut state = self.lock_state();
             if state.node.is_shut_down() {
                 return manage_error("shutting_down", None);
-            }
-            let host = state.host.clone();
-            match state
-                .node
-                .save_issued_room_grant(&host, room_path, requester_id, &token_id)
-            {
-                Ok(()) => {}
-                Err(IdentityStoreError::Issuer(IssuerIdentityError::WriteLockTimeout(_))) => {
-                    return manage_error("storage_busy", None);
-                }
-                Err(err) => {
-                    return manage_error("internal_error", Some(err.to_string()));
-                }
             }
             if let Some(mut room) = state.node.delivery.rooms.get(room_path).cloned() {
                 room.version += 1.0;
@@ -1505,17 +1516,7 @@ impl NativeMeshNode {
                 agent_comms_types::errors::CODE_INVALID_NAME,
             ));
         };
-        let (token_id, cose) = self
-            .mint_room_member_token_with_id(&room.id, target_id)
-            .await?;
-        {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            state
-                .node
-                .save_issued_room_grant(&host, &room.id, target_id, &token_id)
-                .map_err(|e| CommsError::new(e.to_string(), CODE_MINT_FAILED))?;
-        }
+        let cose = self.issue_room_member_token(&room.id, target_id).await?;
         let outcome = self
             .send_room_request(
                 target_id,
@@ -1578,21 +1579,25 @@ impl NativeMeshNode {
         }
     }
 
-    /// Mints, records locally, and broadcasts a revocation for `member_id`'s issued `room:member`
-    /// grant in `room_id`, if one was recorded.
+    /// Ends `member_id`'s issued `room:member` grant in `room_id`, if one was recorded, and announces
+    /// its revocation.
+    ///
+    /// The record goes first. This device takes no token without it, so the grant has ended here even
+    /// when the revocation, which is for the other members, cannot be made.
     pub async fn revoke_member_grant(&self, room_id: &str, member_id: &str) {
-        let token_id = {
-            let state = self.lock_state();
+        let Some(token_id) = self.issued_room_grant(room_id, member_id) else {
+            return;
+        };
+        let deleted = {
+            let mut state = self.lock_state();
             let host = state.host.clone();
             state
                 .node
-                .load_issued_room_grant(&host, room_id, member_id)
-                .ok()
-                .flatten()
+                .delete_issued_room_grant(&host, room_id, member_id)
         };
-        let Some(token_id) = token_id else {
-            return;
-        };
+        if let Err(err) = deleted {
+            self.emit_error(&err.to_string());
+        }
         let now_ms = self.inner.clock.now_unix_ms();
         let entry = match mint_revocation_entry(self.inner.wire_identity.as_ref(), token_id, now_ms)
             .await
@@ -1608,14 +1613,6 @@ impl NativeMeshNode {
             return;
         }
         self.broadcast_revocation(vec![entry]).await;
-        let mut state = self.lock_state();
-        let host = state.host.clone();
-        if let Err(err) = state
-            .node
-            .delete_issued_room_grant(&host, room_id, member_id)
-        {
-            self.emit_error(&err.to_string());
-        }
     }
 
     async fn emit_local_delivery_events(&self, events: Vec<DeliveryEvent>) {

@@ -1825,15 +1825,7 @@ impl NativeMeshNode {
         room_path: &str,
         bearer_hex: &str,
     ) -> Result<CapabilityTokenData, CommsError> {
-        let (token_id, cose) = self
-            .mint_room_member_token_with_id(room_path, bearer_hex)
-            .await?;
-        let mut state = self.lock_state();
-        let host = state.host.clone();
-        state
-            .node
-            .save_issued_room_grant(&host, room_path, bearer_hex, &token_id)
-            .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
+        let cose = self.issue_room_member_token(room_path, bearer_hex).await?;
         Ok(token_data_from_cose_sign1(&cose))
     }
 
@@ -2465,7 +2457,7 @@ impl NativeMeshNode {
             let discovered = state.node.discovered_rooms();
             plan_destroy_room(room_id_or_name, agent_id, &local_rooms, &discovered)?
         };
-        for member_id in &plan.member_ids {
+        for member_id in plan.member_ids.iter().chain(&plan.invited_ids) {
             self.revoke_member_grant(&plan.room_id, member_id).await;
         }
         let effects = {
