@@ -2,27 +2,29 @@
 //! establishment, state sync convergence, quarantine gate, listener policies,
 //! coordinator election & crash handover, dial dedup, and presence gossip dedup.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_comms::mesh::cbor_json::{
     build_frame_command, is_loopback_address, manage_command_to_json,
 };
-use agent_comms::mesh::listener_registry::retry_bind_on_addr_in_use;
+use agent_comms::mesh::listener_registry::{
+    DATA_DIAL_ATTEMPTS, retry_bind_on_addr_in_use, retry_dial,
+};
 use agent_comms::mesh::{
     DOMAIN, FRAME_SCOPE_KIND, NativeMeshCallbacks, NativeMeshConfig, NativeMeshNode, frame_scope,
 };
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
-use agent_comms_core::identity::generate_identity;
+use agent_comms_core::identity::{PeerIdentity, generate_identity};
 use agent_comms_core::mesh_node::{ListenerPolicy, MeshNodeOptions};
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_router::FRAME_VERB;
 use agent_comms_core::send_outcome::SendOutcome;
 use agent_comms_types::{
-    DeliveryEvent, MeshMessage, MeshStatePatch, PeerInfo, RoomType, TransientSendFailure,
-    Visibility,
+    AgentIdentity, AgentStatus, DeliveryEvent, MeshMessage, MeshStatePatch, PeerInfo, RoomType,
+    TransientSendFailure, Visibility,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -30,7 +32,7 @@ use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_core::domain::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
 };
-use wire_mesh_core::ports::Transport;
+use wire_mesh_core::ports::{Connection, ListenGuard, Transport};
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
@@ -1209,16 +1211,58 @@ impl ManageRequestHandler for BareReplyPeer {
     }
 }
 
-#[tokio::test]
-async fn a_peer_that_shares_state_only_when_dialled_is_still_dialled() {
-    let coord_port = free_port().await;
-    let events = Arc::new(RecordedEvents::default());
-    let (holder, _) = make_node(coord_port, &events);
-    holder.init().await.expect("init holder");
+/// A data server standing in for a node that shares its state only with whoever dials it: every session opened to it is sent the node's agent. Sessions are kept so they stay open.
+async fn start_dialled_only_server(port: u16, identity: &PeerIdentity) -> Box<dyn ListenGuard> {
+    let agent = AgentIdentity {
+        id: hex_encode_lower(&identity.device_id),
+        version: 1.0,
+        name: "dialled-only".to_owned(),
+        harness: "rust".to_owned(),
+        cwd: "/tmp/dialled-only".to_owned(),
+        pid: f64::from(std::process::id()),
+        started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        visibility: Visibility::Visible,
+        status: AgentStatus::Active,
+        tags: Vec::new(),
+        subscribed_rooms: Vec::new(),
+    };
+    let tls = TlsTransport::new(
+        TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
+    );
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let on_connection = Arc::new(move |connection: Box<dyn Connection>| {
+        let agent = agent.clone();
+        let sessions = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            let registry = HandlerRegistry::new().fallback(Arc::new(BareReplyPeer));
+            let (session, events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
+                .await
+                .expect("data session");
+            let _ = session
+                .send_manage_request(
+                    build_frame_command(&MeshMessage::StateUpdate {
+                        patch: MeshStatePatch::AgentUpsert { agent },
+                    })
+                    .expect("state frame"),
+                    frame_scope(),
+                    None,
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+            sessions.lock().unwrap().push((session, events));
+        });
+    });
+    tls.listen(&format!("127.0.0.1:{port}"), on_connection)
+        .await
+        .expect("listen")
+}
 
-    let data_server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let data_port = data_server.local_addr().expect("addr").port();
-    let identity = generate_identity(&StdHost::new()).expect("identity");
+/// Introduces a [`BareReplyPeer`] to the port holder, naming `data_port` as its data server.
+async fn introduce_bare_peer(
+    coord_port: u16,
+    identity: &PeerIdentity,
+    data_port: u16,
+) -> (Session, impl Sized) {
     let tls = TlsTransport::new(
         TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
     );
@@ -1227,7 +1271,7 @@ async fn a_peer_that_shares_state_only_when_dialled_is_still_dialled() {
         .await
         .expect("raw connect");
     let registry = HandlerRegistry::new().fallback(Arc::new(BareReplyPeer));
-    let (session, _raw_events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
+    let (session, events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
         .await
         .expect("raw session");
     let introduced = session
@@ -1244,12 +1288,164 @@ async fn a_peer_that_shares_state_only_when_dialled_is_still_dialled() {
         .await
         .expect("introduce outcome");
     assert!(matches!(introduced, ManageOutcome::Ok(_)));
+    (session, events)
+}
 
-    // The holder already has a session to this peer, and must dial its data server all the same.
-    tokio::time::timeout(Duration::from_secs(10), data_server.accept())
-        .await
-        .expect("the holder dials the peer's data server")
-        .expect("accept");
+#[tokio::test]
+async fn a_peer_that_shares_state_only_when_dialled_is_still_dialled() {
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, _) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
 
+    let identity = generate_identity(&StdHost::new()).expect("identity");
+    let peer_id = hex_encode_lower(&identity.device_id);
+    let data_port = free_port().await;
+    let _server = start_dialled_only_server(data_port, &identity).await;
+    // The holder ends up with a session to this peer either way, and must dial its data server all the same.
+    let _raw = introduce_bare_peer(coord_port, &identity, data_port).await;
+
+    wait_until(
+        || holder.get_agent(&peer_id).is_some(),
+        "the holder learns the agent only the data server sends",
+    )
+    .await;
     holder.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_dial_for_state_is_tried_again_when_the_peer_is_listed_again() {
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, holder_id) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
+
+    // A peer with the lower id is one the holder never dials from a peer list, so only the retry can dial it.
+    let identity = loop {
+        let identity = generate_identity(&StdHost::new()).expect("identity");
+        if hex_encode_lower(&identity.device_id) < holder_id {
+            break identity;
+        }
+    };
+    let peer_id = hex_encode_lower(&identity.device_id);
+    let data_port = free_port().await;
+    let (session, _raw_events) = introduce_bare_peer(coord_port, &identity, data_port).await;
+    wait_until(
+        || {
+            events
+                .errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("connectToPeer("))
+        },
+        "the dial to the absent data server fails",
+    )
+    .await;
+
+    let _server = start_dialled_only_server(data_port, &identity).await;
+    let listed = session
+        .send_manage_request(
+            build_frame_command(&MeshMessage::PeerList {
+                peers: vec![PeerInfo {
+                    id: peer_id.clone(),
+                    port: f64::from(data_port),
+                    started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                    host: None,
+                }],
+            })
+            .expect("peer list frame"),
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("peer list outcome");
+    assert!(matches!(listed, ManageOutcome::Ok(_)));
+
+    wait_until(
+        || holder.get_agent(&peer_id).is_some(),
+        "the holder dials again and learns the agent",
+    )
+    .await;
+    holder.shutdown().await;
+}
+
+#[tokio::test]
+async fn nodes_joined_by_an_approved_connection_learn_each_others_agents() {
+    let events_a = Arc::new(RecordedEvents::default());
+    let events_b = Arc::new(RecordedEvents::default());
+    let (a, id_a) = make_node(free_port().await, &events_a);
+    let (b, id_b) = make_node(free_port().await, &events_b);
+    for (node, name) in [(&a, "a"), (&b, "b")] {
+        node.init().await.expect("init");
+        node.register_agent(&RegisterAgentInput {
+            name: name.to_owned(),
+            harness: "rust".to_owned(),
+            cwd: format!("/tmp/{name}"),
+            pid: f64::from(std::process::id()),
+            visibility: Visibility::Visible,
+            tags: Vec::new(),
+        })
+        .await
+        .expect("register");
+    }
+    let listener_id = a
+        .add_listener("127.0.0.1", 0, ListenerPolicy::Observe)
+        .await
+        .expect("listener");
+    let port = a
+        .list_listeners()
+        .into_iter()
+        .find(|l| l.id == listener_id)
+        .expect("listener info")
+        .port;
+    let dialler = b.clone();
+    let dial =
+        tokio::spawn(async move { dialler.connect_to_remote("127.0.0.1", port, "b", "").await });
+    wait_until(
+        || {
+            a.list_pending_connections()
+                .iter()
+                .any(|p| p.peer_id == id_b)
+        },
+        "a sees b's request",
+    )
+    .await;
+    a.accept_connection(&id_b).await.expect("accept");
+    dial.await.expect("join").expect("connect");
+
+    wait_until(
+        || a.get_agent(&id_b).is_some() && b.get_agent(&id_a).is_some(),
+        "both ends learn the other's agent",
+    )
+    .await;
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_data_dial_is_retried_and_then_given_up() {
+    let attempts = AtomicUsize::new(0);
+    let succeeds_on_the_last: Result<(), ()> = retry_dial(|| {
+        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        async move {
+            if n == DATA_DIAL_ATTEMPTS as usize {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+    })
+    .await;
+    assert!(succeeds_on_the_last.is_ok());
+
+    attempts.store(0, Ordering::SeqCst);
+    let never: Result<(), ()> = retry_dial(|| {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        async { Err(()) }
+    })
+    .await;
+    assert!(never.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), DATA_DIAL_ATTEMPTS as usize);
 }

@@ -108,7 +108,7 @@ use super::hub_link::{
 use super::hub_session::{HubSession, HubSessionDeps};
 use super::listener_registry::{
     ListenerInfo, ListenerRegistry, TrackedListener, listener_port, mint_listener_id,
-    retry_bind_on_addr_in_use,
+    retry_bind_on_addr_in_use, retry_dial,
 };
 use super::pending_connection::{PendingConnectionEntry, PendingConnections};
 use super::relay_role::{RelayRole, RelayRoleDeps};
@@ -122,7 +122,7 @@ use super::room_wire::{
 use super::ws_dial;
 
 const COORDINATOR_HOST: &str = "127.0.0.1";
-/// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.0 and earlier) sends state only to whoever dials its data server.
+/// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.x and earlier) sends state only to whoever dials its data server.
 const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 
@@ -259,6 +259,8 @@ struct SessionRecord {
     policy: Option<ListenerPolicy>,
     machine_local: bool,
     approved: bool,
+    /// Both ends send their state over this session as it opens, so no second session to the peer is needed. False for a session opened through an approval-gated listener or `connect_to_remote`, where state still travels over the data dial that follows acceptance.
+    shares_state: bool,
     refused: bool,
 }
 
@@ -2855,22 +2857,30 @@ impl NativeMeshNode {
         }
     }
 
-    /// Dials `peer_id`'s data server so that a peer which only shares its state with whoever dials it does so. Does nothing when the peer's data port is not known.
+    /// Records that `peer_id` only shares its state with whoever dials it, and dials it if its data port is known. The record outlives a failed dial, so the dial is made again when the peer is next listed.
     async fn dial_for_state(&self, peer_id: &str) {
-        let effect = {
-            let mut state = self.lock_state();
-            let Some(peer) = state.node.peer_info.get(peer_id).cloned() else {
-                return;
-            };
-            if !state.dial_for_state.insert(peer_id.to_owned()) {
-                return;
-            }
-            MeshEffect::ConnectToPeer {
-                peer,
-                self_peer_id: self.inner.peer_id.clone(),
-            }
+        self.lock_state().dial_for_state.insert(peer_id.to_owned());
+        self.dial_wanted_for_state().await;
+    }
+
+    /// Dials every peer recorded by [`Self::dial_for_state`] that is listed and has no data dial made or under way.
+    async fn dial_wanted_for_state(&self) {
+        let effects: Vec<MeshEffect> = {
+            let state = self.lock_state();
+            state
+                .dial_for_state
+                .iter()
+                .filter(|peer_id| !state.data_dials.contains_key(*peer_id))
+                .filter_map(|peer_id| state.node.peer_info.get(peer_id).cloned())
+                .map(|peer| MeshEffect::ConnectToPeer {
+                    peer,
+                    self_peer_id: self.inner.peer_id.clone(),
+                })
+                .collect()
         };
-        if let Err(err) = self.execute_effects(vec![effect]).await {
+        if !effects.is_empty()
+            && let Err(err) = self.execute_effects(effects).await
+        {
             self.emit_error(&err);
         }
     }
@@ -3525,6 +3535,7 @@ impl NativeMeshNode {
                         policy: accept.policy,
                         machine_local: accept.machine_local,
                         approved,
+                        shares_state: accept.fire_on_peer_connected,
                         refused: false,
                     },
                 );
@@ -3604,6 +3615,7 @@ impl NativeMeshNode {
                 policy: None,
                 machine_local,
                 approved,
+                shares_state: false,
                 refused: false,
             },
         );
@@ -3893,6 +3905,7 @@ impl NativeMeshNode {
                         policy: None,
                         machine_local,
                         approved: true,
+                        shares_state: true,
                         refused: false,
                     },
                 );
@@ -3993,14 +4006,14 @@ impl NativeMeshNode {
     async fn execute_connect_to_peer(&self, peer: PeerInfo) {
         {
             let mut state = self.lock_state();
-            // An approved session already open to the peer (the one to the port holder, or one it opened to us) carries everything a dialled one would, unless the peer only shares its state with whoever dials it.
+            // A session already open to the peer that shares state (the one to the port holder, or one it opened to our data server) carries everything a dialled one would, unless the peer only shares its state with whoever dials it.
             if state.node.is_shut_down()
                 || state.data_dials.contains_key(&peer.id)
                 || (!state.dial_for_state.contains(&peer.id)
                     && state
                         .all_sessions
                         .values()
-                        .any(|record| record.approved && record.peer_id == peer.id))
+                        .any(|record| record.shares_state && record.peer_id == peer.id))
             {
                 return;
             }
@@ -4015,7 +4028,8 @@ impl NativeMeshNode {
         let port = peer.port as u16;
         let addr = format_host_port(COORDINATOR_HOST, port);
 
-        let conn_res = self.inner.wire_transport.connect(&addr).await;
+        // Only this side of the pair dials, so a dial that fails once has no second attempt from the other end.
+        let conn_res = retry_dial(|| self.inner.wire_transport.connect(&addr)).await;
         let connection = match conn_res {
             Ok(c) => c,
             Err(err) => {
@@ -4074,6 +4088,7 @@ impl NativeMeshNode {
                         policy: None,
                         machine_local: true,
                         approved: true,
+                        shares_state: true,
                         refused: false,
                     },
                 );
@@ -4772,6 +4787,7 @@ impl ManageRequestHandler for SessionRequestHandler {
                     let mut state = self.node.lock_state();
                     if let Some(rec) = state.all_sessions.get_mut(&self.session_id) {
                         rec.approved = true;
+                        rec.shares_state = true;
                     }
                     state
                         .peer_sessions
@@ -4929,6 +4945,8 @@ impl ManageRequestHandler for SessionRequestHandler {
                         };
                         let is_peer_list =
                             matches!(event_opt, Some(TransportEvent::PeerList { .. }));
+                        let lists_peers = is_peer_list
+                            || matches!(event_opt, Some(TransportEvent::PeerJoined { .. }));
                         if let Some(ev) = event_opt {
                             let fx = {
                                 let mut state = self.node.lock_state();
@@ -4947,6 +4965,9 @@ impl ManageRequestHandler for SessionRequestHandler {
                                     self.node.emit_error(&err);
                                 }
                             }
+                        }
+                        if lists_peers {
+                            self.node.dial_wanted_for_state().await;
                         }
                         let mut extra = CanonicalMap::new();
                         if is_peer_list {
