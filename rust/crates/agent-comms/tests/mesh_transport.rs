@@ -1196,3 +1196,60 @@ async fn a_frame_arriving_during_shutdown_does_not_cost_the_handover() {
     )
     .await;
 }
+
+/// A peer that answers every frame with a bare `Ok`, as a node that only shares its state with whoever dials it does.
+struct BareReplyPeer;
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for BareReplyPeer {
+    async fn handle(&self, _request: IncomingManageRequest) -> ManageOutcome {
+        ManageOutcome::Ok(ManageOk {
+            extra: CanonicalMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_shares_state_only_when_dialled_is_still_dialled() {
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, _) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
+
+    let data_server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let data_port = data_server.local_addr().expect("addr").port();
+    let identity = generate_identity(&StdHost::new()).expect("identity");
+    let tls = TlsTransport::new(
+        TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
+    );
+    let connection = tls
+        .connect(&format!("127.0.0.1:{coord_port}"))
+        .await
+        .expect("raw connect");
+    let registry = HandlerRegistry::new().fallback(Arc::new(BareReplyPeer));
+    let (session, _raw_events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
+        .await
+        .expect("raw session");
+    let introduced = session
+        .send_manage_request(
+            build_frame_command(&MeshMessage::Introduce {
+                peer_id: hex_encode_lower(&identity.device_id),
+                data_port: f64::from(data_port),
+            })
+            .expect("introduce frame"),
+            frame_scope(),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("introduce outcome");
+    assert!(matches!(introduced, ManageOutcome::Ok(_)));
+
+    // The holder already has a session to this peer, and must dial its data server all the same.
+    tokio::time::timeout(Duration::from_secs(10), data_server.accept())
+        .await
+        .expect("the holder dials the peer's data server")
+        .expect("accept");
+
+    holder.shutdown().await;
+}

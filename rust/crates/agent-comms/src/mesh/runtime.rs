@@ -83,7 +83,7 @@ use wire_mesh_wire::management::{
 };
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
-use wire_mesh_wire::value::CanonicalMap;
+use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 use agent_comms_core::tool_format::WebUrlStatus;
 
@@ -122,6 +122,8 @@ use super::room_wire::{
 use super::ws_dial;
 
 const COORDINATOR_HOST: &str = "127.0.0.1";
+/// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.0 and earlier) sends state only to whoever dials its data server.
+const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 
 /// Metadata describing where an incoming room-verb request arrived from.
@@ -267,6 +269,8 @@ pub(super) struct CoreState {
     all_sessions: HashMap<u64, SessionRecord>,
     pub(super) peer_sessions: HashMap<String, (u64, Arc<Session>)>,
     data_dials: HashMap<String, DialState>,
+    /// Peers found not to share state on the sessions they open, which are therefore dialled even though a session to them already exists.
+    dial_for_state: HashSet<String>,
     election_sessions: ElectionSessionsState,
     election_sending_guards: HashSet<u64>,
     coordinator_session_id: Option<u64>,
@@ -446,6 +450,7 @@ impl NativeMeshNode {
             all_sessions: HashMap::new(),
             peer_sessions: HashMap::new(),
             data_dials: HashMap::new(),
+            dial_for_state: HashSet::new(),
             election_sessions: ElectionSessionsState::new(),
             election_sending_guards: HashSet::new(),
             coordinator_session_id: None,
@@ -2831,13 +2836,42 @@ impl NativeMeshNode {
                 let res = session
                     .send_manage_request(cmd, frame_scope(), None, Some(deadline))
                     .await;
-                if let Err(err) = res
-                    && !self.lock_state().node.is_shut_down()
-                {
-                    self.emit_error(&format!("send({peer_id}) failed: {err}"));
+                match res {
+                    Ok(ManageOutcome::Ok(ok))
+                        if matches!(message, MeshMessage::PeerList { .. })
+                            && ok.extra.get(&SHARES_STATE_KEY.to_owned()).is_none() =>
+                    {
+                        self.dial_for_state(peer_id).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if !self.lock_state().node.is_shut_down() {
+                            self.emit_error(&format!("send({peer_id}) failed: {err}"));
+                        }
+                    }
                 }
             }
             Err(err) => self.emit_error(&format!("send({peer_id}) failed: {err}")),
+        }
+    }
+
+    /// Dials `peer_id`'s data server so that a peer which only shares its state with whoever dials it does so. Does nothing when the peer's data port is not known.
+    async fn dial_for_state(&self, peer_id: &str) {
+        let effect = {
+            let mut state = self.lock_state();
+            let Some(peer) = state.node.peer_info.get(peer_id).cloned() else {
+                return;
+            };
+            if !state.dial_for_state.insert(peer_id.to_owned()) {
+                return;
+            }
+            MeshEffect::ConnectToPeer {
+                peer,
+                self_peer_id: self.inner.peer_id.clone(),
+            }
+        };
+        if let Err(err) = self.execute_effects(vec![effect]).await {
+            self.emit_error(&err);
         }
     }
 
@@ -3728,6 +3762,13 @@ impl NativeMeshNode {
                 if was_tracked {
                     state.peer_sessions.remove(&peer_hex);
                 }
+                if !state
+                    .all_sessions
+                    .values()
+                    .any(|record| record.peer_id == peer_hex)
+                {
+                    state.dial_for_state.remove(&peer_hex);
+                }
                 let pending = state
                     .pending_connections
                     .remove_if_session(&peer_hex, session_id);
@@ -3952,13 +3993,14 @@ impl NativeMeshNode {
     async fn execute_connect_to_peer(&self, peer: PeerInfo) {
         {
             let mut state = self.lock_state();
-            // An approved session already open to the peer (the one to the port holder, or one it opened to us) carries everything a dialled one would.
+            // An approved session already open to the peer (the one to the port holder, or one it opened to us) carries everything a dialled one would, unless the peer only shares its state with whoever dials it.
             if state.node.is_shut_down()
                 || state.data_dials.contains_key(&peer.id)
-                || state
-                    .all_sessions
-                    .values()
-                    .any(|record| record.approved && record.peer_id == peer.id)
+                || (!state.dial_for_state.contains(&peer.id)
+                    && state
+                        .all_sessions
+                        .values()
+                        .any(|record| record.approved && record.peer_id == peer.id))
             {
                 return;
             }
@@ -4885,6 +4927,8 @@ impl ManageRequestHandler for SessionRequestHandler {
                                 })
                             }
                         };
+                        let is_peer_list =
+                            matches!(event_opt, Some(TransportEvent::PeerList { .. }));
                         if let Some(ev) = event_opt {
                             let fx = {
                                 let mut state = self.node.lock_state();
@@ -4904,9 +4948,12 @@ impl ManageRequestHandler for SessionRequestHandler {
                                 }
                             }
                         }
-                        ManageOutcome::Ok(ManageOk {
-                            extra: CanonicalMap::new(),
-                        })
+                        let mut extra = CanonicalMap::new();
+                        if is_peer_list {
+                            let _ =
+                                extra.insert(SHARES_STATE_KEY.to_owned(), CborValue::Bool(true));
+                        }
+                        ManageOutcome::Ok(ManageOk { extra })
                     }
                     RoomRouterDecision::DispatchRoomVerb { verb: inner_verb } => {
                         let handler = self
