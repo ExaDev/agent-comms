@@ -100,6 +100,30 @@ where
     }
 }
 
+/// How many times a data dial is attempted before its peer is reported unreachable.
+pub const DATA_DIAL_ATTEMPTS: u32 = 3;
+/// The pause between two attempts at one data dial, in milliseconds.
+pub const DATA_DIAL_RETRY_DELAY_MS: u64 = 100;
+
+/// Runs `attempt_dial` until it succeeds or [`DATA_DIAL_ATTEMPTS`] have failed, returning the last failure.
+///
+/// # Errors
+///
+/// The error of the final attempt.
+pub async fn retry_dial<F, Fut, T, E>(mut attempt_dial: F) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    for _ in 1..DATA_DIAL_ATTEMPTS {
+        if let Ok(value) = attempt_dial().await {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(DATA_DIAL_RETRY_DELAY_MS)).await;
+    }
+    attempt_dial().await
+}
+
 /// Stores tracked listeners in insertion order alongside the optional default listener ID.
 #[derive(Default)]
 pub(crate) struct ListenerRegistry {
