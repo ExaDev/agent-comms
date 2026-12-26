@@ -1883,6 +1883,29 @@ impl MeshNode {
             .map_err(|e| e.to_string())
     }
 
+    /// The `token-id` to issue `member_hex` a `room:member` token under: that of the grant on record, or a new one, which is on record before anything is signed with it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot storage and random source errors.
+    pub fn reserve_issued_room_grant(
+        &mut self,
+        host: &dyn Host,
+        room_path: &str,
+        member_hex: &str,
+    ) -> Result<Vec<u8>, IdentityStoreError> {
+        let on_record = self
+            .load_issued_room_grant(host, room_path, member_hex)
+            .map_err(IdentityStoreError::Other)?;
+        if let Some(token_id) = on_record {
+            return Ok(token_id);
+        }
+        let mut token_id = vec![0u8; 16];
+        host.fill_random(&mut token_id)?;
+        self.save_issued_room_grant(host, room_path, member_hex, &token_id)?;
+        Ok(token_id)
+    }
+
     /// Loads the recorded `token-id` of an owner-issued `room:member` grant for `member_hex`.
     ///
     /// # Errors

@@ -2,6 +2,7 @@
 //! management, coordinator election, and gossip integration around `MeshNode`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,19 +15,27 @@ use agent_comms_core::comms_store::{
     SentDm, SentRoomMessage, StoreError, StoredIdentityRef,
 };
 use agent_comms_core::coordinator_role::CoordinatorClaimView;
+use agent_comms_core::data_directory::resolve_data_dir;
 use agent_comms_core::delivery_engine::DeliveryEffect;
+use agent_comms_core::directory_admission::{MAX_VERIFICATIONS_PER_BATCH, PROOF_SOURCES};
 use agent_comms_core::election_sessions::ElectionSessionsState;
 use agent_comms_core::gateway_trust::{
     FileGatewayTrustBackend, GroupKind, VerifiedMember, Voucher,
 };
-use agent_comms_core::gossip_directory::find_presence_advert;
-use agent_comms_core::gossip_extensions::PRESENCE_READVERTISE_INTERVAL_MS;
+use agent_comms_core::gossip_directory::{HubAnnouncement, find_presence_advert};
+use agent_comms_core::gossip_extensions::{
+    HUB_HEARTBEAT_INTERVAL_MS, PRESENCE_READVERTISE_INTERVAL_MS,
+};
 use agent_comms_core::host::Host;
 use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
 use agent_comms_core::lan_web_uis::LanWebUiEntry;
-use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
+use agent_comms_core::machine_identity::{MachineIdentityOptions, load_or_create_machine_identity};
+use agent_comms_core::membership_proof::{
+    MembershipProofVerdict, mint_membership_proof, verify_membership_proof,
+};
+use agent_comms_core::membership_proofs::PROOF_REFRESH_INTERVAL_MS;
 use agent_comms_core::mesh_graph::{
     MeshGraph, TracePathRoute, compute_mesh_graph_from_adverts, format_mesh_trace_result_json,
     not_connected_trace_result, plan_trace_mesh_path,
@@ -55,6 +64,7 @@ use agent_comms_core::tool_format::{
     CommsResult, ListenerInfoInput, MeshTraceResultInput, PendingConnectionInput,
     PendingRoomJoinInput, format_internal_error,
 };
+use agent_comms_core::user_identity::{UserIdentityOptions, load_or_create_user_identity};
 use agent_comms_core::wire_mesh_bridge::{cose_sign1_from_token_data, token_data_from_cose_sign1};
 use agent_comms_types::errors::CODE_INVALID_NAME;
 use agent_comms_types::{
@@ -65,6 +75,7 @@ use agent_comms_types::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
+use wire_mesh_core::adapters::node_identity::NodeIdentity;
 use wire_mesh_core::adapters::{SystemClock, TlsIdentity, TlsTransport};
 use wire_mesh_core::domain::path_trace::{
     PathTraceLocal, PathTraceResult, TracePath, build_path_trace_command, path_trace_scope,
@@ -163,12 +174,23 @@ pub struct NativeMeshCallbacks {
     pub room_verb_handlers: HashMap<String, Arc<dyn NativeRoomVerbHandler>>,
 }
 
+/// The account key and the machine key, in that order.
+pub(crate) struct GroupKeys([NodeIdentity; 2]);
+
+impl fmt::Debug for GroupKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GroupKeys(..)")
+    }
+}
+
 /// Construction settings for [`NativeMeshNode`].
 #[derive(Clone, Debug)]
 pub struct NativeMeshConfig {
     pub identity: PeerIdentity,
     pub node_options: MeshNodeOptions,
     pub presence_readvertise_interval_ms: u64,
+    /// How often an unchanged advert is announced to the hub again.
+    pub hub_heartbeat_interval_ms: u64,
     pub enable_gossip_interval: bool,
     pub agent_comms_version: String,
     pub cc_peer_version: Option<String>,
@@ -183,6 +205,8 @@ pub struct NativeMeshConfig {
     pub pgp_keyserver_base_url: Option<String>,
     pub user_principal_id: Option<String>,
     pub machine_id: Option<String>,
+    /// The account and machine keys that vouch for this device, set by [`Self::attach_groups`].
+    pub(crate) group_keys: Option<Arc<GroupKeys>>,
     pub version_checker: Option<Arc<VersionDriftChecker>>,
 }
 
@@ -195,6 +219,7 @@ impl NativeMeshConfig {
             identity,
             node_options: MeshNodeOptions::default(),
             presence_readvertise_interval_ms: PRESENCE_READVERTISE_INTERVAL_MS,
+            hub_heartbeat_interval_ms: HUB_HEARTBEAT_INTERVAL_MS,
             enable_gossip_interval: true,
             agent_comms_version: crate::OWN_PACKAGE_VERSION.to_owned(),
             cc_peer_version: None,
@@ -209,8 +234,33 @@ impl NativeMeshConfig {
             pgp_keyserver_base_url: None,
             user_principal_id: None,
             machine_id: None,
+            group_keys: None,
             version_checker: None,
         }
+    }
+
+    /// Puts the node in this host's account and machine groups, creating either identity in
+    /// `data_dir` if it is missing. The keys are read once: a bridge picks up another account when
+    /// it restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data directory or an identity file in it cannot be used.
+    pub fn attach_groups(&mut self, data_dir: Option<&str>) -> Result<(), String> {
+        let host = StdHost::new();
+        let dir = Some(resolve_data_dir(&host, data_dir, None)?);
+        let user =
+            load_or_create_user_identity(&host, Some(&UserIdentityOptions { dir: dir.clone() }))
+                .map_err(|e| e.to_string())?;
+        let machine = load_or_create_machine_identity(&host, Some(&MachineIdentityOptions { dir }))
+            .map_err(|e| e.to_string())?;
+        self.user_principal_id = Some(hex_encode_lower(&user.device_id));
+        self.machine_id = Some(hex_encode_lower(&machine.device_id));
+        self.group_keys = Some(Arc::new(GroupKeys([
+            user.to_wire_mesh_identity().map_err(|e| e.to_string())?,
+            machine.to_wire_mesh_identity().map_err(|e| e.to_string())?,
+        ])));
+        Ok(())
     }
 }
 
@@ -226,6 +276,12 @@ struct AcceptOptions {
     fire_on_peer_connected: bool,
     requires_approval: bool,
     machine_local: bool,
+}
+
+/// Whether the group proofs are due again. Wall-clock time, because the proofs expire by it: a
+/// monotonic clock stops while the machine sleeps, and would leave expired proofs in place after.
+fn group_proofs_due(minted_at_ms: Option<u64>, now_ms: u64) -> bool {
+    minted_at_ms.is_none_or(|at| now_ms.abs_diff(at) >= PROOF_REFRESH_INTERVAL_MS)
 }
 
 const DATA_SERVER_ACCEPT: AcceptOptions = AcceptOptions {
@@ -289,6 +345,8 @@ pub(super) struct CoreState {
     mark_read_timers: HashMap<u64, AbortHandle>,
     stale_probe_timer: Option<AbortHandle>,
     gossip_timer: Option<AbortHandle>,
+    /// The hub session last announced to, and what it was told.
+    hub_announcement: (Weak<Session>, HubAnnouncement),
     first_contact: Option<FirstContact>,
 }
 
@@ -460,6 +518,7 @@ impl NativeMeshNode {
             mark_read_timers: HashMap::new(),
             stale_probe_timer: None,
             gossip_timer: None,
+            hub_announcement: (Weak::new(), HubAnnouncement::default()),
             first_contact: None,
             next_pending_join_seq: 1,
             pending_join_resolvers: HashMap::new(),
@@ -1766,15 +1825,7 @@ impl NativeMeshNode {
         room_path: &str,
         bearer_hex: &str,
     ) -> Result<CapabilityTokenData, CommsError> {
-        let (token_id, cose) = self
-            .mint_room_member_token_with_id(room_path, bearer_hex)
-            .await?;
-        let mut state = self.lock_state();
-        let host = state.host.clone();
-        state
-            .node
-            .save_issued_room_grant(&host, room_path, bearer_hex, &token_id)
-            .map_err(|err| CommsError::new(err.to_string(), CODE_MINT_FAILED))?;
+        let cose = self.issue_room_member_token(room_path, bearer_hex).await?;
         Ok(token_data_from_cose_sign1(&cose))
     }
 
@@ -2406,7 +2457,7 @@ impl NativeMeshNode {
             let discovered = state.node.discovered_rooms();
             plan_destroy_room(room_id_or_name, agent_id, &local_rooms, &discovered)?
         };
-        for member_id in &plan.member_ids {
+        for member_id in plan.member_ids.iter().chain(&plan.invited_ids) {
             self.revoke_member_grant(&plan.room_id, member_id).await;
         }
         let effects = {
@@ -3029,6 +3080,11 @@ impl NativeMeshNode {
 
     /// Forces one gossip re-advertisement pass across every active peer and hub session now.
     pub async fn trigger_gossip_readvertise(&self) {
+        self.readvertise(true).await;
+    }
+
+    /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
+    async fn readvertise(&self, force: bool) {
         let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
         let (sessions, peer_pairs, hub_pairs) = {
             let mut state = self.lock_state();
@@ -3046,8 +3102,7 @@ impl NativeMeshNode {
             };
             let hub_pairs = payloads
                 .hub_extensions
-                .as_ref()
-                .and_then(|m| json_map_to_extension_pairs(m).ok());
+                .and_then(|m| json_map_to_extension_pairs(&m).ok().map(|pairs| (m, pairs)));
             let sessions: Vec<Arc<Session>> = state
                 .all_sessions
                 .values()
@@ -3058,10 +3113,32 @@ impl NativeMeshNode {
         for session in sessions {
             let _ = session.send_gossip_update(peer_pairs.clone()).await;
         }
-        if let Some(hub_ext) = hub_pairs
+        if let Some((extensions, pairs)) = hub_pairs
             && let Some(hub_session) = self.inner.hub.current_session()
         {
-            let _ = hub_session.send_gossip_update(hub_ext).await;
+            let session = Arc::downgrade(&hub_session);
+            let now_ms = self.inner.clock.now_unix_ms();
+            {
+                let mut state = self.lock_state();
+                if !state.hub_announcement.0.ptr_eq(&session) {
+                    state.hub_announcement = (session.clone(), HubAnnouncement::default());
+                }
+                if !force
+                    && !state.hub_announcement.1.is_due(
+                        &extensions,
+                        now_ms,
+                        self.inner.config.hub_heartbeat_interval_ms,
+                    )
+                {
+                    return;
+                }
+            }
+            if hub_session.send_gossip_update(pairs).await.is_ok() {
+                let mut state = self.lock_state();
+                if state.hub_announcement.0.ptr_eq(&session) {
+                    state.hub_announcement.1.announced(extensions, now_ms);
+                }
+            }
         }
     }
 
@@ -3114,27 +3191,33 @@ impl NativeMeshNode {
 
     async fn admit_hub_directory_entries(&self, entries: Vec<DirectoryEntry>) -> Vec<String> {
         let gossip_entries: Vec<_> = entries.iter().map(peer_advert_to_gossip_entry).collect();
-        let (pending_verifications, principals, machines) = {
-            let mut state = self.lock_state();
-            if state.node.is_shut_down() {
-                return Vec::new();
-            }
-            let host = state.host.clone();
-            let admission = state
-                .node
-                .admit_gossip_entries(&host, gossip_entries.clone(), false);
-            let principals = state
-                .node
-                .list_trusted_gateway_principals(&host)
-                .unwrap_or_default();
-            let machines = state
-                .node
-                .list_trusted_gateway_machines(&host)
-                .unwrap_or_default();
-            (admission.pending_verifications, principals, machines)
-        };
+        // One pass verifies a bounded number of proofs, so a frame that carries more takes several.
+        let proofs = gossip_entries.len() * PROOF_SOURCES.len();
+        for _ in 0..=proofs.div_ceil(MAX_VERIFICATIONS_PER_BATCH) {
+            let (pending_verifications, principals, machines) = {
+                let mut state = self.lock_state();
+                if state.node.is_shut_down() {
+                    return Vec::new();
+                }
+                let host = state.host.clone();
+                let admission =
+                    state
+                        .node
+                        .admit_gossip_entries(&host, gossip_entries.clone(), false);
+                let principals = state
+                    .node
+                    .list_trusted_gateway_principals(&host)
+                    .unwrap_or_default();
+                let machines = state
+                    .node
+                    .list_trusted_gateway_machines(&host)
+                    .unwrap_or_default();
+                (admission.pending_verifications, principals, machines)
+            };
 
-        if !pending_verifications.is_empty() {
+            if pending_verifications.is_empty() {
+                break;
+            }
             let mut verdicts = Vec::with_capacity(pending_verifications.len());
             for pending in pending_verifications {
                 let issuers = match pending.kind {
@@ -3183,9 +3266,6 @@ impl NativeMeshNode {
                         .record_gossip_proof_verdict(&host, cache_key, &device_id, None);
                 }
             }
-            let _ = state
-                .node
-                .admit_gossip_entries(&host, gossip_entries.clone(), false);
         }
 
         let (admitted_devices, reach_fx) = {
@@ -4093,6 +4173,38 @@ impl NativeMeshNode {
         }
     }
 
+    /// Mints this device's account and machine proofs, which peers that trust the account or the
+    /// machine need before they admit it. Returns when, in Unix milliseconds, or `None` if it failed
+    /// and is to be retried.
+    async fn mint_group_proofs(&self) -> Option<u64> {
+        let now = SystemClock.now_unix_ms();
+        let Some(keys) = &self.inner.config.group_keys else {
+            return Some(now); // a node that was given no account or machine
+        };
+        let host = self.lock_state().host.clone();
+        let minted = async {
+            let device = device_id_from_hex(self.peer_id()).ok_or("peer id is not a device id")?;
+            let GroupKeys([user, machine]) = keys.as_ref();
+            let principal = mint_membership_proof(user, &SystemClock, &host, device).await;
+            let machine = mint_membership_proof(machine, &SystemClock, &host, device).await;
+            Ok::<_, String>((
+                principal.map_err(|e| e.to_string())?,
+                machine.map_err(|e| e.to_string())?,
+            ))
+        }
+        .await;
+        match minted {
+            Ok((principal, machine)) => {
+                self.set_membership_proofs(Some(principal), Some(machine));
+                Some(now)
+            }
+            Err(err) => {
+                self.emit_error(&err);
+                None
+            }
+        }
+    }
+
     fn start_gossip_timer_if_enabled(&self) {
         if !self.inner.config.enable_gossip_interval {
             return;
@@ -4103,12 +4215,16 @@ impl NativeMeshNode {
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut proofs_minted_at = me.mint_group_proofs().await;
             loop {
                 ticker.tick().await;
                 if me.lock_state().node.is_shut_down() {
                     break;
                 }
-                me.trigger_gossip_readvertise().await;
+                if group_proofs_due(proofs_minted_at, SystemClock.now_unix_ms()) {
+                    proofs_minted_at = me.mint_group_proofs().await;
+                }
+                me.readvertise(false).await;
             }
         });
         let mut state = self.lock_state();
@@ -5860,5 +5976,82 @@ impl ToolHost for NativeToolHost {
             Ok(res) => res,
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod group_proof_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn proofs_are_due_after_a_failure_an_interval_or_a_clock_step() {
+        let at = 10 * PROOF_REFRESH_INTERVAL_MS;
+        assert!(group_proofs_due(None, at));
+        assert!(!group_proofs_due(
+            Some(at),
+            at + PROOF_REFRESH_INTERVAL_MS - 1
+        ));
+        assert!(group_proofs_due(Some(at), at + PROOF_REFRESH_INTERVAL_MS));
+        assert!(group_proofs_due(Some(at), at - PROOF_REFRESH_INTERVAL_MS));
+    }
+}
+
+#[cfg(test)]
+mod hub_admission_tests {
+    use agent_comms_core::identity::generate_identity;
+    use agent_comms_core::identity_store::IdentitySlot;
+    use agent_comms_core::membership_proof::mint_membership_proof;
+    use wire_mesh_wire::transport::PeerAdvert;
+    use wire_mesh_wire::value::CanonicalMap;
+
+    use super::*;
+    use crate::mesh::cbor_json::json_to_cbor;
+
+    #[tokio::test]
+    async fn one_frame_admits_every_vouched_device_however_many_proofs_it_carries() {
+        let host = StdHost::new();
+        let dir = std::env::temp_dir().join(format!("ac-hub-admission-{}", std::process::id()));
+        let mut config = NativeMeshConfig::new(generate_identity(&host).expect("identity"));
+        config.node_options.slot = Some(IdentitySlot {
+            harness: "test".to_owned(),
+            cwd: "/tmp".to_owned(),
+            dir: None,
+            data_dir: Some(dir.display().to_string()),
+            agent_session_id: None,
+            stream_id: None,
+        });
+        let node = NativeMeshNode::new(config, NativeMeshCallbacks::default()).expect("node");
+        let machine = generate_identity(&host).expect("machine");
+        node.add_trusted_gateway_machine(&hex_encode_lower(&machine.device_id))
+            .await
+            .expect("trust the machine");
+        let machine = machine.to_wire_mesh_identity().expect("machine key");
+
+        let mut entries = Vec::new();
+        for _ in 0..2 * MAX_VERIFICATIONS_PER_BATCH + 1 {
+            let device = generate_identity(&host).expect("device");
+            let device = device.to_wire_mesh_identity().expect("device key");
+            let id = *device.device_id();
+            let proof = mint_membership_proof(&machine, &SystemClock, &host, id)
+                .await
+                .expect("proof");
+            let agent = serde_json::json!({ "membership": "not a proof", "machine": proof });
+            let mut extra = CanonicalMap::new();
+            let _ = extra.insert("agent/self".to_owned(), json_to_cbor(&agent).expect("cbor"));
+            entries.push(DirectoryEntry {
+                device: id,
+                advert: PeerAdvert {
+                    device: id,
+                    addresses: Vec::new(),
+                    snapshot_seconds: 1,
+                    identity_key: device.identity_key().clone(),
+                    signature: Vec::new(),
+                    extra,
+                },
+            });
+        }
+        let admitted = node.admit_hub_directory_entries(entries.clone()).await;
+        assert_eq!(admitted.len(), entries.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

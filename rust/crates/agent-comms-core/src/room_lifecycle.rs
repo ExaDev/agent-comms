@@ -128,6 +128,8 @@ pub struct InviteToRoomPlan {
 pub struct DestroyRoomPlan {
     pub room_id: String,
     pub member_ids: Vec<String>,
+    /// Who was invited and has not joined. They hold a token for the room too.
+    pub invited_ids: Vec<String>,
 }
 
 /// Plan returned by [`classify_present_dm_grant`].
@@ -740,6 +742,7 @@ pub fn plan_destroy_room(
     Ok(DestroyRoomPlan {
         room_id,
         member_ids: room.members.clone(),
+        invited_ids: room.invited.clone(),
     })
 }
 

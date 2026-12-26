@@ -559,6 +559,25 @@ fn quarantine_gate_promotes_holds_accepts_rejects_expires_and_closes_violations(
         machine_local: true,
     }));
 
+    // On a session that is not machine-local the same introduce promotes nothing.
+    node.note_unapproved_session(hex_id('4'));
+    let (remote_dec, remote_fx) = node.handle_quarantined_frame(
+        &host,
+        &hex_id('4'),
+        14,
+        &json!({
+            "verb": FRAME_VERB,
+            "params": { "message": { "method": "introduce", "peerId": hex_id('4'), "dataPort": 4567 } }
+        }),
+        false,
+    );
+    assert_eq!(remote_dec, QuarantineDecision::RefuseNotApprovedAndClose);
+    assert!(
+        !remote_fx
+            .iter()
+            .any(|e| matches!(e, MeshEffect::PromoteSession { .. }))
+    );
+
     // connect_request holds open -> expire -> no longer pending.
     node.note_unapproved_session(hex_id('3'));
     let (hold_dec, _) = node.handle_quarantined_frame(
@@ -928,6 +947,8 @@ fn multi_node_exchange_coordination_failover_stale_probe_and_gossip_admission() 
         json!({ "name": "trusted-peer", "harness": "pi", "membership": "valid-proof" }),
     );
     trusted_advert.insert("presence/status".to_owned(), json!("busy"));
+    let mut renewed_advert = trusted_advert.clone();
+    renewed_advert["agent/self"]["membership"] = json!("renewed-proof");
     node2.record_gossip_proof_verdict(
         &host_1,
         format!("principal:{dev_trusted}:valid-proof"),
@@ -952,4 +973,20 @@ fn multi_node_exchange_coordination_failover_stale_probe_and_gossip_admission() 
     );
     assert_eq!(res3.accepted_devices, vec![dev_trusted.clone()]);
     assert!(node2.get_agent(&host_1, &dev_trusted).is_some());
+    assert!(res3.pending_verifications.is_empty());
+
+    // A renewed proof is verified while the one before it still admits the device.
+    let res4 = node2.admit_gossip_entries(
+        &host_1,
+        vec![GossipDirectoryEntry {
+            device_id: dev_trusted.clone(),
+            snapshot_seconds: 121,
+            raw_advert: Value::Object(renewed_advert.clone()),
+            advert: renewed_advert,
+        }],
+        false,
+    );
+    assert_eq!(res4.accepted_devices, vec![dev_trusted]);
+    assert_eq!(res4.pending_verifications.len(), 1);
+    assert_eq!(res4.pending_verifications[0].proof, "renewed-proof");
 }
