@@ -854,6 +854,40 @@ impl HubLinkSession for FakeScriptedSession {
 }
 
 #[tokio::test]
+async fn hub_link_woken_while_backing_off_dials_only_a_hub_that_has_not_failed() {
+    let failing = "ws://127.0.0.1:49003/".to_owned();
+    let other = "ws://127.0.0.1:49004/".to_owned();
+    let fake = FakeScriptedSession::new(&[&failing]);
+    let offered = Arc::new(Mutex::new(failing.clone()));
+    let selected = Arc::clone(&offered);
+    let link = HubLink::new(HubLinkOptions {
+        hub: Arc::clone(&fake) as Arc<dyn HubLinkSession>,
+        select_url: Arc::new(move |_| selected.lock().unwrap().clone()),
+        should_connect: Arc::new(|| true),
+        on_connected: Arc::new(|_| {}),
+        on_disconnected: Arc::new(|| {}),
+        on_error: Arc::new(|_| {}),
+        initial_delay_ms: 60_000,
+        max_delay_ms: 60_000,
+        poll_interval_ms: 40,
+    });
+    link.start();
+    wait_until(|| async { fake.attempts().len() == 1 }, "first dial fails").await;
+
+    for _ in 0..20 {
+        link.reconsider();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.attempts(), vec![failing.clone()]);
+
+    *offered.lock().unwrap() = other.clone();
+    link.reconsider();
+    wait_until(|| async { fake.is_connected() }, "the other hub is dialled").await;
+    assert_eq!(fake.attempts(), vec![failing, other]);
+    link.stop().await;
+}
+
+#[tokio::test]
 async fn hub_link_excludes_failed_preferred_url_and_backs_off_then_recovers() {
     // Part A: failed preferred URL is excluded and falls back to public hub.
     let bad_relay = "ws://127.0.0.1:49001/".to_owned();
