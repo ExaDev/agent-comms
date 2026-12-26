@@ -22,7 +22,7 @@ use agent_comms::mesh::{
     RelayServer, RelayServerOptions, RoomRequestOrigin, SessionRequestContext, frame_scope,
 };
 use agent_comms::std_host::StdHost;
-use agent_comms_core::agent_registry::RegisterAgentInput;
+use agent_comms_core::agent_registry::{AgentUpdatePatch, RegisterAgentInput};
 use agent_comms_core::identity::generate_identity;
 use agent_comms_core::identity_store::IdentitySlot;
 use agent_comms_core::membership_proof::mint_membership_proof;
@@ -30,7 +30,7 @@ use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_lifecycle::mint_room_member_grant;
 use agent_comms_core::room_router::FRAME_VERB;
-use agent_comms_types::{DeliveryEvent, RoomType, Visibility};
+use agent_comms_types::{AgentStatus, DeliveryEvent, RoomType, Visibility};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -1820,5 +1820,99 @@ async fn hub_session_answers_a_frame_of_many_adverts_with_one_directory_pass() {
     assert_eq!(*passes.lock().unwrap(), vec![PEERS]);
 
     session.disconnect().await;
+    hub.stop().await;
+}
+
+/// Every presence a hub sends on for `device` within `window`.
+async fn announced_presences(
+    observer: &mut RawWsClient,
+    device: DeviceId,
+    window: Duration,
+) -> Vec<String> {
+    let mut heard = Vec::new();
+    let _ = tokio::time::timeout(window, async {
+        loop {
+            let ServerWsMsg::Binary(bytes) = observer.next_message().await else {
+                panic!("the hub closed the observer");
+            };
+            let Ok(Frame::Gossip(gossip)) = decode_frame(&bytes) else {
+                continue;
+            };
+            for advert in gossip.peers.iter().filter(|peer| peer.device == device) {
+                if let Some(CborValue::Text(status)) =
+                    advert.extra.get(&"presence/status".to_owned())
+                {
+                    heard.push(status.clone());
+                }
+            }
+        }
+    })
+    .await;
+    heard
+}
+
+#[tokio::test]
+async fn an_unchanged_advert_waits_for_the_heartbeat_and_a_changed_one_does_not() {
+    const TICK_MS: u64 = 50;
+    let (hub_id, _, _) = wire_id(&StdHost::new());
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let hub_url = hub.addresses()[0].clone();
+    let mut observer = RawWsClient::connect(&hub_url).await;
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    // Neither node reaches its next heartbeat by itself unless it is given a short one.
+    let quiet_heartbeat_ms = 10 * 60 * 1_000;
+    let mut nodes = Vec::new();
+    for heartbeat_ms in [quiet_heartbeat_ms, 4 * TICK_MS] {
+        let (node, id) = make_node_with(free_port().await, &errors, |cfg| {
+            cfg.node_options.hub_url = Some(hub_url.clone());
+            cfg.presence_readvertise_interval_ms = TICK_MS;
+            cfg.hub_heartbeat_interval_ms = heartbeat_ms;
+            cfg.enable_gossip_interval = true;
+            cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+        });
+        node.init().await.expect("init");
+        register_visible(&node, "announcer", 4601.0).await;
+        node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+            .await
+            .expect("trust a device");
+        wait_until(|| async { node.hub_is_connected() }, "node on the hub").await;
+        let device = wire_mesh_core::domain::room_path::device_id_from_hex(&id).expect("device");
+        nodes.push((node, id, device));
+    }
+    let settle = Duration::from_millis(20 * TICK_MS);
+    let (quiet, quiet_id, quiet_device) = &nodes[0];
+    let (_, _, beating_device) = &nodes[1];
+    let first = announced_presences(&mut observer, *quiet_device, settle).await;
+    assert!(!first.is_empty(), "the first advert is announced");
+
+    let unchanged = announced_presences(&mut observer, *quiet_device, settle).await;
+    assert_eq!(unchanged, Vec::<String>::new(), "nothing new, nothing sent");
+    let beats = announced_presences(&mut observer, *beating_device, settle).await;
+    assert!(beats.len() >= 2, "a heartbeat repeats it: {beats:?}");
+
+    quiet
+        .update_agent(
+            quiet_id,
+            &AgentUpdatePatch {
+                status: Some(AgentStatus::Busy),
+                ..AgentUpdatePatch::default()
+            },
+        )
+        .await
+        .expect("set status");
+    let changed = announced_presences(&mut observer, *quiet_device, settle).await;
+    assert_eq!(changed, ["busy"], "a change is announced once");
+
+    for (node, _, _) in nodes {
+        node.shutdown().await;
+    }
     hub.stop().await;
 }

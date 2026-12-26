@@ -226,13 +226,12 @@ pub fn build_readvertise_gossip_payloads(
     {
         hub_extensions.insert(HOSTED_ROOMS_GOSSIP_KEY.to_owned(), summarised);
     }
-    if let Some(ref relay_offer) = input.relay_offer {
-        for (k, v) in build_relay_offer_extension(relay_offer)? {
-            hub_extensions.insert(k, v);
-        }
-    }
 
     let mut peer_extensions = hub_extensions.clone();
+    // The hosted hub refuses an advert whole when it carries a relay offer, and the offer names addresses on the local network.
+    if let Some(ref relay_offer) = input.relay_offer {
+        peer_extensions.extend(build_relay_offer_extension(relay_offer)?);
+    }
     if let Some(ref hosted) = input.hosted_rooms
         && let Ok(full_rooms) = serde_json::to_value(hosted)
     {
@@ -255,6 +254,27 @@ pub fn build_readvertise_gossip_payloads(
         hub_extensions: hub_payload,
         peer_extensions,
     })
+}
+
+/// What was last announced over one hub session, so that a tick with nothing new to say is not sent.
+#[derive(Clone, Debug, Default)]
+pub struct HubAnnouncement {
+    last: Option<(Map<String, Value>, u64)>,
+}
+
+impl HubAnnouncement {
+    /// Whether `extensions` is to be announced at `now_ms`: it differs from what was, or `heartbeat_ms` has passed since.
+    #[must_use]
+    pub fn is_due(&self, extensions: &Map<String, Value>, now_ms: u64, heartbeat_ms: u64) -> bool {
+        self.last.as_ref().is_none_or(|(announced, at_ms)| {
+            announced != extensions || now_ms.saturating_sub(*at_ms) >= heartbeat_ms
+        })
+    }
+
+    /// Notes that `extensions` was announced at `now_ms`.
+    pub fn announced(&mut self, extensions: Map<String, Value>, now_ms: u64) {
+        self.last = Some((extensions, now_ms));
+    }
 }
 
 /// Whether `startGossipInterval` should arm the periodic tick.
@@ -289,6 +309,21 @@ mod tests {
         assert_eq!(pruned, vec!["a".to_owned()]);
         assert!(!idx.contains("a"));
         assert!(idx.contains("b"));
+    }
+
+    #[test]
+    fn a_hub_hears_a_change_at_once_and_an_unchanged_advert_once_a_heartbeat() {
+        let advert = |status: &str| {
+            let mut map = Map::new();
+            map.insert(PRESENCE_GOSSIP_KEY.to_owned(), json!(status));
+            map
+        };
+        let mut announcement = HubAnnouncement::default();
+        assert!(announcement.is_due(&advert("active"), 0, 100));
+        announcement.announced(advert("active"), 0);
+        assert!(!announcement.is_due(&advert("active"), 99, 100));
+        assert!(announcement.is_due(&advert("busy"), 1, 100));
+        assert!(announcement.is_due(&advert("active"), 100, 100));
     }
 
     #[test]
@@ -336,7 +371,11 @@ mod tests {
             hub[HOSTED_ROOMS_GOSSIP_KEY],
             json!([{ "path": "o/pub", "name": "pub", "type": "public" }])
         );
-        assert_eq!(hub[RELAY_OFFER_GOSSIP_KEY], json!(["ws://127.0.0.1:4100/"]));
+        assert!(!hub.contains_key(RELAY_OFFER_GOSSIP_KEY));
+        assert_eq!(
+            payloads.peer_extensions[RELAY_OFFER_GOSSIP_KEY],
+            json!(["ws://127.0.0.1:4100/"])
+        );
         assert_eq!(
             payloads.peer_extensions[AGENT_SELF_GOSSIP_KEY]["cwd"],
             json!("/secret/cwd")

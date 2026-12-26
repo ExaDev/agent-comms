@@ -7,8 +7,13 @@ use crate::room_discovery::{HostedRoomAdvert, HostedRoomType};
 
 /// How often an agent re-advertises its presence state via wire-mesh gossip (20s).
 pub const PRESENCE_READVERTISE_INTERVAL_MS: u64 = 20_000;
-/// Age after which an unrefreshed presence advert is treated as stale (60s).
-pub const DEFAULT_PRESENCE_STALE_AFTER_MS: u64 = 60_000;
+/// How often an advert that has not changed is announced to a relay hub again.
+///
+/// A hub sends each announcement on to every client, so repeating one costs far more there than over a direct connection. A hub may give a device's place on a full connection to another once it has not heard from the device for 120 s, so this stays below that.
+pub const HUB_HEARTBEAT_INTERVAL_MS: u64 = 100_000;
+/// Age after which an unrefreshed presence advert is treated as stale: a device known only through a hub may miss one heartbeat and be a tick late with the next.
+pub const DEFAULT_PRESENCE_STALE_AFTER_MS: u64 =
+    2 * HUB_HEARTBEAT_INTERVAL_MS + PRESENCE_READVERTISE_INTERVAL_MS;
 /// Gossip extension key carrying agent presence status.
 pub const PRESENCE_GOSSIP_KEY: &str = "presence/status";
 /// Gossip extension key carrying hosted public and private rooms.
