@@ -1,7 +1,7 @@
 //! Tokio runtime, mutual-TLS session lifecycle, quarantine gate, listener
 //! management, coordinator election, and gossip integration around `MeshNode`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -769,6 +769,17 @@ impl NativeMeshNode {
     #[must_use]
     pub fn has_coordinator_connection(&self) -> bool {
         self.lock_state().coordinator_session_id.is_some()
+    }
+
+    /// How many sessions this node currently holds open to each peer, keyed by the peer's device id in hex. Every session is one established connection, so this is the node's connection count broken down by the peer at the far end.
+    #[must_use]
+    pub fn sessions_per_peer(&self) -> BTreeMap<String, usize> {
+        let state = self.lock_state();
+        let mut tally = BTreeMap::new();
+        for record in state.all_sessions.values() {
+            *tally.entry(record.peer_id.clone()).or_insert(0) += 1;
+        }
+        tally
     }
 
     /// Returns how many `SerialisedState` sync snapshots this node has applied from peers.
@@ -3488,22 +3499,7 @@ impl NativeMeshNode {
                         .peer_sessions
                         .insert(peer_hex.clone(), (session_id, Arc::clone(&session)));
                     if accept.fire_on_peer_connected {
-                        let host = state.host.clone();
-                        let now_iso =
-                            agent_comms_types::format_iso_timestamp_ms(host.now_ms() as i64);
-                        let info = PeerInfo {
-                            id: peer_hex.clone(),
-                            port: 0.0,
-                            started_at: now_iso,
-                            host: None,
-                        };
-                        effects.extend(state.node.handle_transport_event(
-                            &host,
-                            TransportEvent::PeerConnected {
-                                connection_id: peer_hex.clone(),
-                                info,
-                            },
-                        ));
+                        effects.extend(Self::peer_connected_effects(&mut state, &peer_hex));
                     }
                     if accept.machine_local {
                         state.election_sessions.enrol(session_id, &peer_hex);
@@ -3577,6 +3573,24 @@ impl NativeMeshNode {
                 refused: false,
             },
         );
+    }
+
+    /// Effects owed to a peer as soon as a mesh session to it is usable: this node's state, its peer list and any queued room requests. A pair holds one session, so both ends must do this, whichever of them dialled.
+    fn peer_connected_effects(state: &mut CoreState, peer_hex: &str) -> Vec<MeshEffect> {
+        let host = state.host.clone();
+        let started_at = agent_comms_types::format_iso_timestamp_ms(host.now_ms() as i64);
+        state.node.handle_transport_event(
+            &host,
+            TransportEvent::PeerConnected {
+                connection_id: peer_hex.to_owned(),
+                info: PeerInfo {
+                    id: peer_hex.to_owned(),
+                    port: 0.0,
+                    started_at,
+                    host: None,
+                },
+            },
+        )
     }
 
     fn spawn_session_watcher(
@@ -3910,17 +3924,17 @@ impl NativeMeshNode {
                     .peer_sessions
                     .entry(coord_hex.clone())
                     .or_insert((session_id, Arc::clone(&session)));
+                let mut effects = Self::peer_connected_effects(&mut state, &coord_hex);
                 if machine_local {
                     let host_ref = state.host.clone();
-                    Some(state.node.handle_transport_event(
+                    effects.extend(state.node.handle_transport_event(
                         &host_ref,
                         TransportEvent::ElectionSessionEnrolled {
                             connection_id: coord_hex,
                         },
-                    ))
-                } else {
-                    Some(Vec::new())
+                    ));
                 }
+                Some(effects)
             }
         }) else {
             let _ = session.close().await;
@@ -3938,7 +3952,14 @@ impl NativeMeshNode {
     async fn execute_connect_to_peer(&self, peer: PeerInfo) {
         {
             let mut state = self.lock_state();
-            if state.node.is_shut_down() || state.data_dials.contains_key(&peer.id) {
+            // An approved session already open to the peer (the one to the port holder, or one it opened to us) carries everything a dialled one would.
+            if state.node.is_shut_down()
+                || state.data_dials.contains_key(&peer.id)
+                || state
+                    .all_sessions
+                    .values()
+                    .any(|record| record.approved && record.peer_id == peer.id)
+            {
                 return;
             }
             state
@@ -4017,14 +4038,16 @@ impl NativeMeshNode {
                 state
                     .peer_sessions
                     .insert(actual_hex.clone(), (session_id, Arc::clone(&session)));
+                let mut effects = Self::peer_connected_effects(&mut state, &actual_hex);
                 state.election_sessions.enrol(session_id, &actual_hex);
                 let host_ref = state.host.clone();
-                Some(state.node.handle_transport_event(
+                effects.extend(state.node.handle_transport_event(
                     &host_ref,
                     TransportEvent::ElectionSessionEnrolled {
                         connection_id: actual_hex.clone(),
                     },
-                ))
+                ));
+                Some(effects)
             }
         }) else {
             let _ = session.close().await;
@@ -4719,6 +4742,7 @@ impl ManageRequestHandler for SessionRequestHandler {
                             },
                         ));
                     }
+                    out.extend(NativeMeshNode::peer_connected_effects(&mut state, &peer_id));
                     out.extend(state.node.handle_transport_event(
                         &host,
                         TransportEvent::Introduction {
