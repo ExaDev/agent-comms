@@ -2,7 +2,7 @@
 
 ## How it works
 
-Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every instance establishes direct data connections with every other peer, and one of them, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
+Each bridge instance is a peer in a TCP mesh on localhost. The first instance to start binds the well-known port (19876) and introduces later instances to the mesh; peers also find each other through first contact on UDP. Every pair of instances holds one direct connection. Of the two, the one with the lower device id opens it, and neither opens one to a peer it already shares a session with, such as the session to the port holder. The exception is a peer running 11.4.x or earlier: such a release sends its state only to whoever dials it, so a newer instance dials it whichever of the two has the lower id, and whether or not they already share a session. One instance, elected by gossiped claim, holds the **coordinator** role that runs the machine's housekeeping.
 
 ```mermaid
 graph LR
@@ -31,12 +31,10 @@ sequenceDiagram
     P1->>P1: binds port 19876, then claims the coordinator role once no holder has announced itself
     P2->>P1: connect to 19876
     P1-->>P2: peer list [P1]
-    P2->>P1: establish data connection
     P3->>P1: connect to 19876
     P1-->>P3: peer list [P1, P2]
-    P3->>P1: establish data connection
-    P3->>P2: establish data connection
-    Note over P1,P3: All peers now connected directly
+    P2->>P3: connect (P2 has the lower device id)
+    Note over P1,P3: One connection per pair
     rect rgb(255, 230, 230)
         Note over P1: Port holder and coordinator is killed
         P2->>P3: lowest device-id claims the coordinator role at a raised term
@@ -67,7 +65,7 @@ While the role is vacant, between the holder's loss and the successor's claim, n
 
 ### First contact without a coordinator
 
-The well-known port is one way for peers to find each other, not the only one. Every bridge also runs a small presence on UDP port 19877: it announces its own data port in a beacon (sent at start and every 30 seconds) and broadcasts one probe at start, which any peer that hears it answers with a fresh beacon so a newcomer does not wait for the next interval. A peer that hears a beacon dials the announced data port directly, on its own machine whatever address the peer is listed at, and every established connection shares the peers it knows, so the connections form transitively with no rendezvous at all. A mesh therefore forms and heals whether or not anything answers the well-known port.
+The well-known port is one way for peers to find each other, not the only one. Every bridge also runs a small presence on UDP port 19877: it announces its own data port in a beacon (sent at start and every 30 seconds) and broadcasts one probe at start, which any peer that hears it answers with a fresh beacon so a newcomer does not wait for the next interval. A peer that hears a beacon applies the same rule: if its device id is the lower of the two it dials the announced data port directly, on its own machine whatever address the peer is listed at, and otherwise the sender dials it on hearing its beacon. Every established connection shares the peers it knows, so the connections form transitively with no rendezvous at all. A mesh therefore forms and heals whether or not anything answers the well-known port.
 
 Beacons and probes go to a multicast group joined on the loopback interface (239.255.19.77) and to the limited broadcast address, never to a unicast address. Bridges on one machine share the same UDP port, and a unicast datagram to a shared port reaches only one of the sockets bound to it, so a reply addressed to a prober could land on the answerer instead. Loopback multicast reaches every bridge on the host whatever the state of the network. A host whose loopback interface cannot carry multicast still discovers its peers over broadcast, and reports the failure on the bridge's error channel. Broadcast also reaches other machines on the LAN, where a bridge ignores a beacon that did not come from its own machine: a peer found this way joins the mesh with nobody asked. Machines meet through a relay hub or a direct connection someone approves, never by first contact.
 

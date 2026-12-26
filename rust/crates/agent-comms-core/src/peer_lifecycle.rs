@@ -169,20 +169,20 @@ impl ContestCoordinatorState {
     }
 }
 
-/// Filters `peers` to those this store (`own_id`) should dial (all except itself).
+/// Filters `peers` to those this store (`own_id`) should dial, by the rule of [`should_dial_joined_peer`].
 #[must_use]
 pub fn plan_peer_list_dials(own_id: &str, peers: &[PeerInfo]) -> Vec<PeerInfo> {
     peers
         .iter()
-        .filter(|peer| peer.id != own_id)
+        .filter(|peer| should_dial_joined_peer(own_id, &peer.id))
         .cloned()
         .collect()
 }
 
-/// Whether `handlePeerJoined` should dial `peer_id`.
+/// Whether the store `own_id` is the side of the pair that dials `peer_id` for a data connection: the one with the lower device id. Both sides learn of each other (peer list and peer-joined, or each other's first-contact beacon), so if both dialled, every pair would hold two connections.
 #[must_use]
 pub fn should_dial_joined_peer(own_id: &str, peer_id: &str) -> bool {
-    peer_id != own_id
+    own_id < peer_id
 }
 
 /// Constructs a `PeerInfo` record at introduction time.
@@ -531,6 +531,27 @@ impl PeerLifecycleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exactly_one_side_of_a_pair_dials() {
+        let peers = [peer("aa", ""), peer("bb", ""), peer("cc", "")];
+        let dialled: Vec<(&str, String)> = peers
+            .iter()
+            .flat_map(|own| {
+                plan_peer_list_dials(&own.id, &peers)
+                    .into_iter()
+                    .map(move |other| (own.id.as_str(), other.id))
+            })
+            .collect();
+        assert_eq!(
+            dialled,
+            [
+                ("aa", "bb".to_owned()),
+                ("aa", "cc".to_owned()),
+                ("bb", "cc".to_owned())
+            ]
+        );
+    }
 
     fn peer(id: &str, started_at: &str) -> PeerInfo {
         PeerInfo {
