@@ -4,10 +4,11 @@
 //! `239.255.19.77` on `127.0.0.1` for same-host discovery, enables broadcast on `255.255.255.255`
 //! for LAN discovery, sends an immediate beacon + probe, answers probes to both multi-receiver
 //! destinations (never unicast), deduplicates discovered peers per instance, and forwards web
-//! beacons without deduplication.
+//! beacons without deduplication. Only peers on this machine are discovered: a beacon sent
+//! elsewhere is ignored.
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::udp_shared::bind_first_contact_udp_v4;
 use super::web_beacon::parse_web_beacon_payload;
+use crate::web::access::own_network_interfaces;
 
 /// Shared UDP port used by both `FirstContact` and `MdnsDiscoveryBackend`.
 pub const FIRST_CONTACT_PORT: u16 = 19877;
@@ -173,6 +175,7 @@ impl FirstContact {
                                     src,
                                     &options,
                                     &mut seen_peer_ids,
+                                    own_addresses,
                                 );
                                 if should_answer_probe {
                                     send_to_both(
@@ -250,12 +253,31 @@ fn emit_fc_error(cb: &Option<FirstContactErrorCallback>, msg: &str) {
     }
 }
 
+/// Whether a datagram from `source` was sent on this machine: over loopback, or by broadcast from an
+/// address of its own.
+///
+/// A peer found by first contact joins the mesh with nobody asked, which is right only for this
+/// machine. A bridge's data port is bound to loopback, so a beacon from another
+/// machine names nothing that can be reached there anyway.
+fn is_from_this_machine(source: IpAddr, own_addresses: impl Fn() -> Vec<IpAddr>) -> bool {
+    let source = source.to_canonical();
+    source.is_loopback() || own_addresses().contains(&source)
+}
+
+fn own_addresses() -> Vec<IpAddr> {
+    own_network_interfaces()
+        .iter()
+        .filter_map(|interface| interface.address.parse().ok())
+        .collect()
+}
+
 /// Processes a single incoming UDP datagram; returns `true` if a probe needs a fresh beacon reply.
 fn handle_datagram(
     bytes: &[u8],
     src: SocketAddr,
     options: &FirstContactOptions,
     seen_peer_ids: &mut HashSet<String>,
+    own_addresses: impl Fn() -> Vec<IpAddr>,
 ) -> bool {
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
         return false;
@@ -276,12 +298,16 @@ fn handle_datagram(
     }
 
     if let Some((peer_id, port)) = parse_first_contact_beacon(&val) {
+        // Before the id is noted, so that a beacon from elsewhere cannot stand in for a peer here.
+        if !is_from_this_machine(src.ip(), own_addresses) {
+            return false;
+        }
         if peer_id == options.peer_id || !seen_peer_ids.insert(peer_id.clone()) {
             return false;
         }
         (options.on_peer_discovered)(DiscoveredPeer {
             peer_id,
-            host: src.ip().to_string(),
+            host: Ipv4Addr::LOCALHOST.to_string(),
             port,
         });
         return false;
@@ -320,4 +346,55 @@ fn parse_valid_port(value: &Value) -> Option<u16> {
         f as u16
     };
     (port > 0).then_some(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn only_a_beacon_sent_on_this_machine_discovers_a_peer() {
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&found);
+        let options = FirstContactOptions {
+            peer_id: "self".to_owned(),
+            data_port: 1,
+            name: "self".to_owned(),
+            port: 0,
+            interval_ms: 1,
+            on_peer_discovered: Arc::new(move |peer| log.lock().unwrap().push(peer)),
+            on_web_beacon: None,
+            on_error: None,
+        };
+        let own = || vec![IpAddr::from([192, 0, 2, 10])];
+        let mut seen = HashSet::new();
+        let mut hear = |peer_id: &str, source: [u8; 4]| {
+            let beacon =
+                json!({ "type": BEACON_TYPE, "peerId": peer_id, "port": 41001, "name": "peer" });
+            let source = SocketAddr::from((source, 19877));
+            handle_datagram(
+                beacon.to_string().as_bytes(),
+                source,
+                &options,
+                &mut seen,
+                own,
+            );
+            std::mem::take(&mut *found.lock().unwrap())
+        };
+        let peer = |peer_id: &str| DiscoveredPeer {
+            peer_id: peer_id.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 41001,
+        };
+        assert_eq!(hear("a", [198, 51, 100, 7]), []);
+        assert_eq!(hear("a", [127, 0, 0, 1]), [peer("a")], "not shadowed");
+        assert_eq!(hear("a", [127, 0, 0, 1]), [], "found once");
+        assert_eq!(
+            hear("b", [192, 0, 2, 10]),
+            [peer("b")],
+            "heard by broadcast"
+        );
+    }
 }
