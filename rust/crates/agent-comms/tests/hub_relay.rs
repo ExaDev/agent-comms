@@ -23,18 +23,20 @@ use agent_comms_core::identity::generate_identity;
 use agent_comms_core::membership_proof::mint_membership_proof;
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::room_lifecycle::mint_room_member_grant;
 use agent_comms_core::room_router::FRAME_VERB;
-use agent_comms_types::Visibility;
+use agent_comms_types::{DeliveryEvent, RoomType, Visibility};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use wire_mesh_core::adapters::{SystemClock, tcp_transport::MAX_FRAME_BYTES};
 use wire_mesh_core::domain::IncomingManageRequest;
 use wire_mesh_core::domain::peer_advert::sign_peer_advert;
-use wire_mesh_core::ports::Identity;
+use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_wire::room_params::{RoomInvite, RoomSend};
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{Frame, decode_frame, encode_frame};
@@ -1349,4 +1351,329 @@ async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     public_hub.stop().await;
+}
+
+type Deliveries = Arc<Mutex<Vec<DeliveryEvent>>>;
+
+/// A node on the relay at `hub_url`, with its wire identity and everything delivered to its agent.
+async fn hub_node(
+    hub_url: &str,
+    name: &str,
+    pid: f64,
+) -> (NativeMeshNode, String, Arc<dyn Identity>, Deliveries) {
+    let identity = generate_identity(&StdHost::new()).expect("generate_identity");
+    let id = hex_encode_lower(&identity.device_id);
+    let wire: Arc<dyn Identity> =
+        Arc::new(identity.to_wire_mesh_identity().expect("wire identity"));
+    let mut cfg = NativeMeshConfig::new(identity);
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port: free_port().await,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        hub_url: Some(hub_url.to_owned()),
+        ..MeshNodeOptions::default()
+    };
+    cfg.relay_listen_host = LOOPBACK.to_owned();
+    cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+    cfg.enable_gossip_interval = true;
+    cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    let deliveries: Deliveries = Arc::default();
+    let log = Arc::clone(&deliveries);
+    let callbacks = NativeMeshCallbacks {
+        on_delivery: Some(Arc::new(move |_, event| {
+            log.lock().unwrap().push(event.clone());
+        })),
+        ..NativeMeshCallbacks::default()
+    };
+    let node = NativeMeshNode::new(cfg, callbacks).expect("NativeMeshNode::new");
+    node.init().await.expect("init");
+    register_visible(&node, name, pid).await;
+    (node, id, wire, deliveries)
+}
+
+/// A `room:member` token for `room` that `issuer` signs for `bearer`.
+async fn room_token(issuer: &dyn Identity, bearer: DeviceId, room: &str) -> CoseSign1 {
+    let expires = SystemClock.now_unix_ms() + 60_000;
+    mint_room_member_grant(issuer, &SystemClock, vec![7; 16], bearer, room, expires)
+        .await
+        .expect("mint token")
+}
+
+fn room_scope(room: &str) -> CapabilityScope {
+    CapabilityScope {
+        kind: "room".to_owned(),
+        path: Some(room.to_owned()),
+    }
+}
+
+fn room_command(params: ManageParams) -> ManageCommand {
+    ManageCommand {
+        verb: CapabilityVerb("room:member".to_owned()),
+        params,
+    }
+}
+
+fn send_command(id: u8, text: &str) -> ManageCommand {
+    room_command(ManageParams::RoomSend(RoomSend {
+        message_id: vec![id; 16],
+        sent_at: SystemClock.now_unix_ms(),
+        text: text.to_owned(),
+        content_type: None,
+        refs: None,
+        extra: CanonicalMap::new(),
+    }))
+}
+
+fn json_command(fields: Vec<(&str, CborValue)>) -> ManageCommand {
+    let mut params = CanonicalMap::new();
+    for (key, value) in fields {
+        params.insert(key.to_owned(), value).expect("unique keys");
+    }
+    room_command(ManageParams::Json(params))
+}
+
+fn text(value: &str) -> CborValue {
+    CborValue::Text(value.to_owned())
+}
+
+fn text_map(fields: &[(&str, CborValue)]) -> CborValue {
+    let mut map = CanonicalMap::new();
+    for (key, value) in fields {
+        map.insert(text(key), value.clone()).expect("unique keys");
+    }
+    CborValue::Map(map)
+}
+
+/// A `room.notify` carrying a DM that names `from` as its author.
+fn dm_notify_command(from: &str, to: &str) -> ManageCommand {
+    json_command(vec![
+        ("verb", text("room.notify")),
+        (
+            "event",
+            text_map(&[
+                ("type", text("dm")),
+                (
+                    "message",
+                    text_map(&[
+                        ("id", text("0909")),
+                        ("from", text(from)),
+                        ("to", text(to)),
+                        ("content", text("by notify")),
+                        ("timestamp", text("2030-01-01T00:00:00.000Z")),
+                        ("readBy", CborValue::Array(Vec::new())),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn is_refused(outcome: &ManageOutcome) -> bool {
+    matches!(outcome, ManageOutcome::Error(err) if err.code == "unauthorized" || err.code == "malformed_params")
+}
+
+async fn open_relay() -> (Arc<RelayServer>, String) {
+    let (hub_id, _, _) = wire_id(&StdHost::new());
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let url = hub.addresses()[0].clone();
+    (hub, url)
+}
+
+#[tokio::test]
+async fn relayed_requests_of_an_untrusted_device_need_a_grant_of_this_device() {
+    let (hub, url) = open_relay().await;
+    let (receiver, receiver_id, receiver_wire, delivered) =
+        hub_node(&url, "receiver", 4501.0).await;
+    let (sender, sender_id, sender_wire, _) = hub_node(&url, "sender", 4502.0).await;
+    // The receiver is on the relay because it trusts some device, which is not the sender.
+    receiver
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("receiver trusts another device");
+    sender
+        .add_trusted_gateway(&receiver_id)
+        .await
+        .expect("sender trusts receiver");
+    wait_until(
+        || async {
+            sender
+                .list_agents(&sender_id)
+                .iter()
+                .any(|a| a.id == receiver_id)
+        },
+        "sender sees receiver",
+    )
+    .await;
+    // The first request also sets up the channel between the two, which is not what is timed below.
+    wait_until(
+        || async {
+            matches!(
+                sender.query_version(&receiver_id).await,
+                ManageOutcome::Ok(_)
+            )
+        },
+        "sender has a channel to receiver",
+    )
+    .await;
+
+    let sender_device = *sender_wire.device_id();
+    let theirs = format!("{sender_id}/general");
+    let own_token = room_token(sender_wire.as_ref(), sender_device, &theirs).await;
+    let invite_token = room_token(sender_wire.as_ref(), *receiver_wire.device_id(), &theirs).await;
+    let ours = format!("{receiver_id}/general");
+    let refused = [
+        (
+            "room.send",
+            send_command(1, "hello"),
+            &theirs,
+            Some(own_token.clone()),
+        ),
+        (
+            "room.notify",
+            dm_notify_command(REMOTE_PLACEHOLDER_HEX, &receiver_id),
+            &theirs,
+            Some(own_token.clone()),
+        ),
+        (
+            "room.invite",
+            room_command(ManageParams::RoomInvite(RoomInvite {
+                invitee: *receiver_wire.device_id(),
+                token: invite_token,
+                extra: CanonicalMap::new(),
+            })),
+            &theirs,
+            None,
+        ),
+        (
+            "room.join",
+            json_command(vec![("verb", text("room.join"))]),
+            &ours,
+            None,
+        ),
+        (
+            "room.join with a token",
+            json_command(vec![("verb", text("room.join"))]),
+            &ours,
+            Some(own_token),
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (name, command, room, token) in refused {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(TEST_TIMEOUT_SECS),
+            sender.send_room_request(&receiver_id, command, room_scope(room), token),
+        )
+        .await;
+        if !outcome.as_ref().is_ok_and(is_refused) {
+            accepted.push(format!("{name}: {outcome:?}"));
+        }
+    }
+    assert!(accepted.is_empty(), "not refused: {accepted:#?}");
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        Vec::new(),
+        "nothing is delivered"
+    );
+
+    // A grant this device issued admits its bearer, trusted or not.
+    let dm = agent_comms_core::room_path::dm_room_path(&receiver_id, &sender_id).expect("dm path");
+    let granted = room_token(receiver_wire.as_ref(), sender_device, &dm).await;
+    let outcome = sender
+        .send_room_request(
+            &receiver_id,
+            send_command(2, "granted"),
+            room_scope(&dm),
+            Some(granted),
+        )
+        .await;
+    assert!(matches!(outcome, ManageOutcome::Ok(_)), "{outcome:?}");
+    assert!(matches!(
+        delivered.lock().unwrap().as_slice(),
+        [DeliveryEvent::Dm { message }] if message.from == sender_id && message.content == "granted"
+    ));
+
+    sender.shutdown().await;
+    receiver.shutdown().await;
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_trusted_device_reaches_only_joined_rooms_and_speaks_only_for_itself() {
+    let (hub, url) = open_relay().await;
+    let (receiver, receiver_id, _, delivered) = hub_node(&url, "receiver", 4511.0).await;
+    let (owner, owner_id, owner_wire, _) = hub_node(&url, "owner", 4512.0).await;
+    receiver
+        .add_trusted_gateway(&owner_id)
+        .await
+        .expect("receiver trusts owner");
+    owner
+        .add_trusted_gateway(&receiver_id)
+        .await
+        .expect("owner trusts receiver");
+    let room = owner
+        .create_room("general", RoomType::Public, &owner_id, "")
+        .await
+        .expect("create room");
+    wait_until(
+        || async {
+            owner
+                .list_agents(&owner_id)
+                .iter()
+                .any(|a| a.id == receiver_id)
+                && receiver
+                    .list_agents(&receiver_id)
+                    .iter()
+                    .any(|a| a.id == owner_id)
+        },
+        "mutual discovery",
+    )
+    .await;
+
+    let owner_device = *owner_wire.device_id();
+    let token = room_token(owner_wire.as_ref(), owner_device, &room.id).await;
+    let request = |command: ManageCommand| {
+        owner.send_room_request(
+            &receiver_id,
+            command,
+            room_scope(&room.id),
+            Some(token.clone()),
+        )
+    };
+    let before = request(send_command(3, "before joining")).await;
+    assert!(is_refused(&before), "{before:?}");
+
+    let (joined, ()) = tokio::join!(receiver.join_room(&room.id, &receiver_id), async {
+        wait_until(
+            || async { !owner.list_pending_room_joins().is_empty() },
+            "owner sees the join request",
+        )
+        .await;
+        owner
+            .accept_room_join(&room.id, &receiver_id)
+            .expect("accept join");
+    });
+    joined.expect("join");
+    delivered.lock().unwrap().clear();
+
+    let after = request(send_command(4, "after joining")).await;
+    assert!(matches!(after, ManageOutcome::Ok(_)), "{after:?}");
+    for author in [REMOTE_PLACEHOLDER_HEX, owner_id.as_str()] {
+        let notify = request(dm_notify_command(author, &receiver_id)).await;
+        assert!(is_refused(&notify), "{notify:?}");
+    }
+    assert!(matches!(
+        delivered.lock().unwrap().as_slice(),
+        [DeliveryEvent::RoomMessage { message }] if message.from == owner_id && message.content == "after joining"
+    ));
+
+    owner.shutdown().await;
+    receiver.shutdown().await;
+    hub.stop().await;
 }
