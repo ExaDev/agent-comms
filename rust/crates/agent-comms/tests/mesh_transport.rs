@@ -425,6 +425,11 @@ async fn survivors_of_a_handover_join_the_new_listener_once() {
         "joining settles",
     )
     .await;
+    for node in &nodes {
+        let sessions = node.sessions_per_peer();
+        assert_eq!(sessions.len(), nodes.len() - 1, "{sessions:?}");
+        assert!(sessions.values().all(|held| *held == 1), "{sessions:?}");
+    }
 
     for node in nodes {
         node.shutdown().await;

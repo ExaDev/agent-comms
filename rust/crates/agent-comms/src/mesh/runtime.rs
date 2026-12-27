@@ -3979,6 +3979,25 @@ impl NativeMeshNode {
             return false;
         };
         let coord_hex = hex_encode_lower(coord_dev.as_bytes());
+        // After a handover the new holder is a peer this node already shares a session with, and a pair holds one: that session is then the one to the port holder.
+        let shared = {
+            let mut state = self.lock_state();
+            let id = state
+                .all_sessions
+                .iter()
+                .find(|(_, record)| record.shares_state && record.peer_id == coord_hex)
+                .map(|(id, _)| *id);
+            if id.is_some() {
+                state.coordinator_session_id = id;
+                state.coordinator_device_hex = Some(coord_hex.clone());
+            }
+            id
+        };
+        if shared.is_some() {
+            let mut conn = connection;
+            let _ = conn.close().await;
+            return true;
+        }
         let Ok(Some((session_id, session, _gate, events_rx, ready, session_slot))) =
             self.open_session_for_outbound(connection).await
         else {

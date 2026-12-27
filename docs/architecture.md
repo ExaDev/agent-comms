@@ -49,7 +49,7 @@ sequenceDiagram
 - The first instance to bind it answers every later instance that connects there with the peer list; it is not a router
 - On graceful shutdown, the port holder names its longest-running peer as successor and hands the listener over before closing
 - On a crash, every surviving peer independently races to rebind the port; the operating system's exclusive bind picks the single winner, and the losers re-introduce themselves to it
-- An instance that neither listens on the port nor has a session with whoever does dials it again until one is true, so one that missed the holder at startup still joins its mesh
+- An instance that neither listens on the port nor has a session with whoever does dials it again until one is true, so one that missed the holder at startup still joins its mesh. If the holder turns out to be a peer it already shares a session with, that session is the one it keeps
 
 Either way, direct peer-to-peer data connections are untouched, so messages between survivors keep flowing throughout, and first contact keeps finding peers while nothing answers the port.
 
