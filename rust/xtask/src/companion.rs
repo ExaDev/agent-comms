@@ -4886,7 +4886,7 @@ export declare function planHandleRoomSend(
   | { readonly ok: true; readonly plan: CoreHandleRoomSendPlan }
   | { readonly ok: false; readonly code: string };
 
-/** Without `senderId`, the authenticated sender, a read receipt or a change of name is refused. */
+/** Every event is one agent's to report, or the owner's of the room, so without `senderId`, the authenticated sender, it is refused. */
 export declare function planHandleRoomNotify(
   roomPath: string,
   rawParams: unknown,

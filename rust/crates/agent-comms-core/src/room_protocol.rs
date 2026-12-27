@@ -382,7 +382,8 @@ pub fn takes_part_in_room(
 /// A notification reports what happened in a room. Messages, invites and requests have verbs of
 /// their own, whose handlers take the author from the connection, so none is accepted here, where
 /// the event names its author itself. A read receipt or a change of name is only its own agent's to
-/// report.
+/// report. Who joined, who left and an agent's status are also the room's owner's to report, and the
+/// list of members is the owner's alone.
 ///
 /// # Errors
 ///
@@ -396,11 +397,17 @@ pub fn plan_handle_room_notify(
     let shape: ShapeValue =
         serde_json::from_value(event_val.clone()).map_err(|_| "malformed_params")?;
     let event = DeliveryEvent::from_json(&shape).map_err(|_| "malformed_params")?;
+    let from_owner = matches!(
+        parse_room_path(room_path),
+        Ok(ParsedRoomPath::OwnerNamed { owner, .. }) if sender_id == Some(owner.as_str())
+    );
     let accepted = match &event {
-        DeliveryEvent::MemberJoined { room, .. }
-        | DeliveryEvent::MemberLeft { room, .. }
-        | DeliveryEvent::RoomMembers { room, .. }
-        | DeliveryEvent::MemberStatus { room, .. } => room == room_path,
+        DeliveryEvent::MemberJoined { room, agent }
+        | DeliveryEvent::MemberLeft { room, agent }
+        | DeliveryEvent::MemberStatus { room, agent, .. } => {
+            room == room_path && (from_owner || sender_id == Some(agent.as_str()))
+        }
+        DeliveryEvent::RoomMembers { room, .. } => room == room_path && from_owner,
         DeliveryEvent::DeliveryStatus { room, agent, .. } => {
             sender_id == Some(agent.as_str()) && room.as_ref().is_none_or(|room| room == room_path)
         }
@@ -788,10 +795,12 @@ impl<T: RoomRequestTransport> RoomRequestSender for RoomProtocolCore<T> {
 mod tests {
     use super::*;
     use crate::room_lifecycle::build_remote_joined_room;
+    use crate::room_path::dm_room_path;
     use serde_json::json;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     #[test]
     fn retry_queue_enforces_count_and_age_bounds_preserving_queued_at() {
@@ -873,18 +882,6 @@ mod tests {
         };
         let renamed = |agent: &str| json!({ "type": "name_changed", "agent": agent, "oldName": "a", "newName": "b" });
         for (event, accepted) in [
-            (
-                json!({ "type": "member_joined", "room": room, "agent": A }),
-                true,
-            ),
-            (
-                json!({ "type": "member_left", "room": room, "agent": A }),
-                true,
-            ),
-            (
-                json!({ "type": "room_members", "room": room, "members": [] }),
-                true,
-            ),
             (renamed(B), true),
             (renamed(A), false),
             (receipt(B), true),
@@ -909,6 +906,30 @@ mod tests {
                 "{event}"
             );
         }
+        let of_agent = |kind: &str, agent: &str| {
+            let mut event = json!({ "type": kind, "room": room, "agent": agent });
+            if kind == "member_status" {
+                event["status"] = json!("busy");
+            }
+            event
+        };
+        let members = json!({ "type": "room_members", "room": room, "members": [] });
+        let accepts = |sender, event: &Value| plan_handle_room_notify(sender, &room, event).is_ok();
+        for kind in ["member_joined", "member_left", "member_status"] {
+            let of_b = of_agent(kind, B);
+            assert!(accepts(Some(B), &of_b), "{kind} by the agent itself");
+            assert!(accepts(Some(A), &of_b), "{kind} by the owner");
+            assert!(!accepts(Some(C), &of_b), "{kind} by another member");
+            assert!(!accepts(None, &of_b), "{kind} by nobody known");
+        }
+        assert!(accepts(Some(A), &members));
+        assert!(!accepts(Some(B), &members));
+        assert!(!accepts(None, &members));
+        // A room of two has no owner.
+        let dm = dm_room_path(A, B).expect("dm path");
+        let of_a = json!({ "type": "member_status", "room": dm, "agent": A, "status": "busy" });
+        assert!(plan_handle_room_notify(Some(A), &dm, &of_a).is_ok());
+        assert!(plan_handle_room_notify(Some(B), &dm, &of_a).is_err());
         for event in [renamed(B), receipt(B)] {
             assert!(
                 plan_handle_room_notify(None, &room, &event).is_err(),
