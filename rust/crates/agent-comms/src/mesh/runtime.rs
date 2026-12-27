@@ -3982,20 +3982,31 @@ impl NativeMeshNode {
         // After a handover the new holder is a peer this node already shares a session with, and a pair holds one: that session is then the one to the port holder.
         let shared = {
             let mut state = self.lock_state();
-            let id = state
+            let shared = state
                 .all_sessions
                 .iter()
                 .find(|(_, record)| record.shares_state && record.peer_id == coord_hex)
-                .map(|(id, _)| *id);
-            if id.is_some() {
-                state.coordinator_session_id = id;
+                .map(|(id, record)| (*id, Arc::clone(&record.session)));
+            if let Some((id, _)) = &shared {
+                state.coordinator_session_id = Some(*id);
                 state.coordinator_device_hex = Some(coord_hex.clone());
             }
-            id
+            shared
         };
-        if shared.is_some() {
+        if let Some((_, session)) = shared {
             let mut conn = connection;
             let _ = conn.close().await;
+            // The holder tells every peer it knows about this one. The previous holder may have left before two of the survivors had heard of each other.
+            let introduction = MeshMessage::Introduce {
+                peer_id,
+                data_port: f64::from(data_port),
+            };
+            if let Ok(cmd) = build_frame_command(&introduction) {
+                let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
+                let _ = session
+                    .send_manage_request(cmd, frame_scope(), None, Some(deadline))
+                    .await;
+            }
             return true;
         }
         let Ok(Some((session_id, session, _gate, events_rx, ready, session_slot))) =
