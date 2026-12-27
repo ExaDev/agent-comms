@@ -157,6 +157,12 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
+/// Whether a relay offer's URL is one only its own machine can dial.
+#[must_use]
+pub fn is_loopback_relay_url(url: &str) -> bool {
+    parse_ws_host(url).is_some_and(is_loopback_host)
+}
+
 fn is_private_v4(v4: Ipv4Addr) -> bool {
     v4.is_private() || v4.is_link_local()
 }

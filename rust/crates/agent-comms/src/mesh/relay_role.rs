@@ -1,13 +1,16 @@
 //! Coordinator relay role controller (`RelayRole`): chooses the best relay URL via
 //! `agent_comms_core::relay_selection::select_relay`, manages the node's `HubLink`, and serves
-//! a local/LAN `RelayServer` (with uplink fronting) only while eligible AND upstream-connected
-//! (`src/core/relay-role.ts`, `#516`).
+//! a local/LAN `RelayServer` (with uplink fronting) while eligible AND wanting a hub session. The
+//! server outlives an upstream outage, so this machine's other stores wait it out behind the
+//! relay and only the coordinator redials the public hub.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY;
-use agent_comms_core::relay_selection::{RelayOffer, SelectRelayInput, select_relay};
+use agent_comms_core::relay_selection::{
+    RelayOffer, SelectRelayInput, is_loopback_relay_url, select_relay,
+};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 use wire_mesh_core::ports::Identity;
@@ -43,11 +46,22 @@ pub struct RelayRoleDeps {
 #[derive(Default)]
 struct RelayRoleState {
     eligible: bool,
+    /// Whether the node wants a hub session at all, as `HubLink` last found it.
+    hub_wanted: bool,
+    /// Whether the node's own session is up on the public hub.
     upstream: bool,
     stopped: bool,
     server: Option<Arc<RelayServer>>,
     hub_link: Option<Arc<HubLink>>,
     hub: Option<Arc<HubSession>>,
+}
+
+impl RelayRoleState {
+    /// A node that wants no hub session never gets an uplink, so the clients of its relay would
+    /// reach nobody beyond this machine.
+    const fn wants_server(&self) -> bool {
+        !self.stopped && self.eligible && self.hub_wanted
+    }
 }
 
 /// Controls this node's hub selection and coordinator relay serving lifecycle.
@@ -109,6 +123,13 @@ impl RelayRole {
             select_role.select_url(&select_public, excluded)
         });
 
+        let wanted_role = Arc::clone(self);
+        let should_connect: ShouldConnectFn = Arc::new(move || {
+            let wanted = should_connect();
+            wanted_role.set_hub_wanted(wanted);
+            wanted
+        });
+
         let connected_role = Arc::clone(self);
         let connected_public = public_hub_url;
         let readvertise_cb = Arc::clone(&self.deps.readvertise);
@@ -155,17 +176,22 @@ impl RelayRole {
         }
     }
 
-    /// Current `ws://` URLs offered by the served relay, or `None` when not serving.
+    /// Current `ws://` URLs offered by the served relay, or `None` when not serving. Without its
+    /// upstream the relay is offered to this machine only: a store elsewhere may still reach the
+    /// public hub itself.
     #[must_use]
     pub fn offer(&self) -> Option<Vec<String>> {
-        let server = {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .server
-                .clone()
+        let (server, upstream) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.server.clone(), guard.upstream)
         };
-        server.map(|s| s.addresses())
+        server.map(|s| {
+            let mut urls = s.addresses();
+            if !upstream {
+                urls.retain(|url| is_loopback_relay_url(url));
+            }
+            urls
+        })
     }
 
     /// Total WebSocket clients connected to the served relay (`0` when not serving).
@@ -271,12 +297,27 @@ impl RelayRole {
     }
 
     fn set_upstream(self: &Arc<Self>, upstream: bool) {
-        {
+        let lost = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.stopped {
                 return;
             }
-            guard.upstream = upstream;
+            std::mem::replace(&mut guard.upstream, upstream) && !upstream
+        };
+        self.spawn_reconcile();
+        if lost {
+            // The offer to other machines ends with the upstream.
+            (self.deps.readvertise)();
+        }
+    }
+
+    fn set_hub_wanted(self: &Arc<Self>, wanted: bool) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stopped || guard.hub_wanted == wanted {
+                return;
+            }
+            guard.hub_wanted = wanted;
         }
         self.spawn_reconcile();
     }
@@ -316,15 +357,21 @@ impl RelayRole {
 
     async fn reconcile_once(&self) {
         let _gate = self.reconcile_gate.lock().await;
-        let (wanted, existing_server, hub) = {
+        let (wanted, upstream, existing_server, hub) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let wanted = !guard.stopped && guard.eligible && guard.upstream;
-            (wanted, guard.server.clone(), guard.hub.clone())
+            (
+                guard.wants_server(),
+                guard.upstream,
+                guard.server.clone(),
+                guard.hub.clone(),
+            )
         };
 
         if wanted {
             if let Some(server) = existing_server {
-                if let Some(hub) = hub {
+                if let Some(hub) = hub
+                    && upstream
+                {
                     self.front_clients(&hub, &server);
                 }
                 return;
@@ -351,10 +398,9 @@ impl RelayRole {
 
             let (keep, current_hub) = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let still_wanted = !guard.stopped && guard.eligible && guard.upstream;
-                if still_wanted && guard.server.is_none() {
+                if guard.wants_server() && guard.server.is_none() {
                     guard.server = Some(Arc::clone(&server));
-                    (true, guard.hub.clone())
+                    (true, guard.hub.clone().filter(|_| guard.upstream))
                 } else {
                     (false, None)
                 }
