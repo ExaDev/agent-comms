@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.5 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) leave a pair one session when dials cross in a handover - (ce6b598) - *Mearman*
+
+- - -
+
 ## v11.4.4 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) introduce a survivor to the new listener over their shared session - (f6ee373) - *Mearman*
