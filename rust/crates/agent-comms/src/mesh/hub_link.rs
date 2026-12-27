@@ -29,7 +29,8 @@ pub trait HubLinkSession: Send + Sync {
     async fn when_disconnected(&self);
 }
 
-pub type SelectUrlFn = Arc<dyn Fn(&HashSet<String>) -> String + Send + Sync>;
+/// Chooses the hub to hold a session with, given the ones that have just failed, or `None` while it is worth waiting for a better one.
+pub type SelectUrlFn = Arc<dyn Fn(&HashSet<String>) -> Option<String> + Send + Sync>;
 pub type ShouldConnectFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type OnConnectedFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type OnDisconnectedFn = Arc<dyn Fn() + Send + Sync>;
@@ -158,7 +159,10 @@ impl HubLink {
             }
 
             let excluded = excluded_urls(&mut failed_at, self.max_delay_ms);
-            let url = (self.select_url)(&excluded);
+            let Some(url) = (self.select_url)(&excluded) else {
+                sleep_or_wake(Duration::from_millis(self.poll_interval_ms), wake_rx).await;
+                continue;
+            };
             let session_ended = match self.hub.connect(&url).await {
                 Ok(()) => {
                     if self.hub.is_connected() {
@@ -215,7 +219,9 @@ impl HubLink {
             // Marked as seen before looking, so a wake while looking is not lost.
             let _ = wake_rx.borrow_and_update();
             let excluded = excluded_urls(failed_at, self.max_delay_ms);
-            if (self.should_connect)() && !excluded.contains(&(self.select_url)(&excluded)) {
+            if (self.should_connect)()
+                && (self.select_url)(&excluded).is_some_and(|url| !excluded.contains(&url))
+            {
                 return;
             }
             sleep_or_wake(left, wake_rx).await;
@@ -248,7 +254,9 @@ impl HubLink {
                     }
                     let _ = wake_rx.borrow_and_update();
                     let excluded = excluded_urls(failed_at, self.max_delay_ms);
-                    if !(self.should_connect)() || (self.select_url)(&excluded) != url {
+                    if !(self.should_connect)()
+                        || (self.select_url)(&excluded).is_some_and(|selected| selected != url)
+                    {
                         self.hub.disconnect().await;
                         return false;
                     }

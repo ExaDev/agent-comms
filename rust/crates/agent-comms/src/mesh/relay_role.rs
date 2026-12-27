@@ -54,7 +54,7 @@ struct RelayRoleState {
     /// Whether the node's own session is up on the public hub.
     upstream: bool,
     stopped: bool,
-    /// Since when the node has wanted a hub session with no relay on offer from its own machine.
+    /// Since when the node has wanted a hub session with no usable relay on its own machine.
     without_machine_relay_since: Option<Instant>,
     server: Option<Arc<RelayServer>>,
     hub_link: Option<Arc<HubLink>>,
@@ -132,8 +132,7 @@ impl RelayRole {
         let should_connect: ShouldConnectFn = Arc::new(move || {
             let wanted = should_connect();
             wanted_role.set_hub_wanted(wanted);
-            let awaits_relay = wanted_role.awaits_machine_relay(wanted);
-            wanted && !awaits_relay
+            wanted
         });
 
         let connected_role = Arc::clone(self);
@@ -244,16 +243,17 @@ impl RelayRole {
     }
 
     /// Computes the next dial URL across `machine` -> `lan` -> `trusted` -> `public`, omitting
-    /// any excluded URL per-address; an eligible coordinator always returns `public_hub_url`.
+    /// any excluded URL per-address; an eligible coordinator always returns `public_hub_url`. `None` while the node waits to hear of a relay on its own machine that it can use.
     #[must_use]
-    pub fn select_url(&self, public_hub_url: &str, excluded: &HashSet<String>) -> String {
+    pub fn select_url(&self, public_hub_url: &str, excluded: &HashSet<String>) -> Option<String> {
         if self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .eligible
         {
-            return public_hub_url.to_owned();
+            self.stop_awaiting_machine_relay();
+            return Some(public_hub_url.to_owned());
         }
         let all_offers = self.collect_offers();
         let filtered_offers: Vec<RelayOffer> = all_offers
@@ -267,6 +267,12 @@ impl RelayRole {
                 }
             })
             .collect();
+        // A relay that has just failed is no better than none: a coordinator that leaves closes its relay before its other sessions, so it is still on offer when the nodes behind it look for another.
+        if filtered_offers.iter().any(|offer| offer.machine_local) {
+            self.stop_awaiting_machine_relay();
+        } else if self.awaits_machine_relay() {
+            return None;
+        }
         let trusted: Vec<String> = filtered_offers
             .iter()
             .filter(|offer| (self.deps.is_reachable)(&offer.device_hex))
@@ -277,14 +283,14 @@ impl RelayRole {
             .local_networks
             .as_ref()
             .map_or_else(default_local_network_cidrs, |f| Some(f()));
-        select_relay(&SelectRelayInput {
+        let selected = select_relay(&SelectRelayInput {
             offers: filtered_offers,
             own: self.deps.own_device_hex.clone(),
             public_hub: public_hub_url.to_owned(),
             trusted,
             local_networks,
-        })
-        .url
+        });
+        Some(selected.url)
     }
 
     /// Stops `HubLink`, detaches uplink, and shuts down any served `RelayServer`.
@@ -324,29 +330,29 @@ impl RelayRole {
                 return;
             }
             guard.hub_wanted = wanted;
+            guard.without_machine_relay_since = None;
         }
         self.spawn_reconcile();
     }
 
-    /// Whether a node that wants a hub session should hold off dialling, since its machine's relay may only not have been announced to it yet.
+    /// Whether a node without a usable relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
     ///
     /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again.
-    fn awaits_machine_relay(&self, wanted: bool) -> bool {
-        let offered = wanted
-            && self
-                .collect_offers()
-                .iter()
-                .any(|offer| offer.machine_local);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !wanted || offered || guard.eligible {
-            guard.without_machine_relay_since = None;
-            return false;
-        }
-        guard
+    fn awaits_machine_relay(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .without_machine_relay_since
             .get_or_insert_with(Instant::now)
             .elapsed()
             < self.deps.machine_relay_wait
+    }
+
+    fn stop_awaiting_machine_relay(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .without_machine_relay_since = None;
     }
 
     fn collect_offers(&self) -> Vec<RelayOffer> {
@@ -618,19 +624,22 @@ mod tests {
 
         let public_hub = "wss://mesh.example.com/";
         assert_eq!(
-            role.select_url(public_hub, &HashSet::new()),
-            "ws://100.123.240.67:36937/"
+            role.select_url(public_hub, &HashSet::new()).as_deref(),
+            Some("ws://100.123.240.67:36937/")
         );
 
         let mut excluded = HashSet::new();
         excluded.insert("ws://100.123.240.67:36937/".to_owned());
         assert_eq!(
-            role.select_url(public_hub, &excluded),
-            "ws://192.168.1.39:36937/"
+            role.select_url(public_hub, &excluded).as_deref(),
+            Some("ws://192.168.1.39:36937/")
         );
 
         excluded.insert("ws://192.168.1.39:36937/".to_owned());
-        assert_eq!(role.select_url(public_hub, &excluded), public_hub);
+        assert_eq!(
+            role.select_url(public_hub, &excluded).as_deref(),
+            Some(public_hub)
+        );
     }
 
     #[test]
