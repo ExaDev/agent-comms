@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.2 - 2026-12-27
+#### Bug Fixes
+- (**hub**) keep waiting for a hub that just failed when woken - (895afa2) - *Mearman*
+- (**mesh**) end a room grant before its revocation and those of invitations with the room - (2d3777e) - *Mearman*
+- (**mesh**) keep a session routable and its local advert whole between heartbeats - (da23172) - *Mearman*
+- (**mesh**) mint account and machine proofs in every bridge - (e5d3f55) - Battlelamb
+#### Performance Improvements
+- (**mesh**) announce an unchanged advert to the hub once a heartbeat - (1a4b435) - *Mearman*
+- (**mesh**) read the hub directory once per gossip frame - (c9e132b) - Battlelamb
+
+- - -
+
 ## v11.4.1 - 2026-12-26
 #### Bug Fixes
 - (**mesh**) dial listed peers on this machine only - (6ec3484) - *Mearman*
