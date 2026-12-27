@@ -1543,6 +1543,46 @@ async fn only_the_coordinator_redials_when_every_machine_loses_the_hub() {
 }
 
 #[tokio::test]
+async fn a_node_that_joins_a_machine_with_a_relay_never_dials_the_public_hub() {
+    let public_hub = start_public_hub().await;
+    let sibling_link = CuttableHubLink::to(public_hub.port()).await;
+    let port = free_port().await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    // The sibling has to hear of the relay when it joins, long before the next of these ticks.
+    let slow_ticks = |cfg: &mut NativeMeshConfig, hub_url: &str| {
+        cfg.node_options.hub_url = Some(hub_url.to_owned());
+        cfg.enable_gossip_interval = true;
+        cfg.presence_readvertise_interval_ms = 10 * TEST_TIMEOUT_SECS * 1_000;
+        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    };
+    let (coordinator, _) = make_node_with(port, &errors, |cfg| {
+        slow_ticks(cfg, &public_hub.addresses()[0]);
+    });
+    let (sibling, _) = make_node_with(port, &errors, |cfg| slow_ticks(cfg, &sibling_link.url));
+    for (node, name, pid) in [
+        (&coordinator, "coordinator", 4601.0),
+        (&sibling, "sibling", 4602.0),
+    ] {
+        node.init().await.expect("init");
+        register_visible(node, name, pid).await;
+        node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+            .await
+            .expect("trust");
+        wait_until(
+            || async { node.hub_is_connected() && coordinator.relay_offer().is_some() },
+            "the node has a hub session and the coordinator serves its relay",
+        )
+        .await;
+    }
+    assert_eq!(coordinator.relay_routable_client_count(), 1);
+    assert_eq!(sibling_link.dials(), 0);
+
+    sibling.shutdown().await;
+    coordinator.shutdown().await;
+    public_hub.stop().await;
+}
+
+#[tokio::test]
 async fn a_coordinator_that_wants_no_hub_session_offers_no_relay() {
     let public_hub = start_public_hub().await;
     let hub_url = public_hub.addresses()[0].clone();
