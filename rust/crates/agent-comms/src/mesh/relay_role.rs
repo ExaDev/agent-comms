@@ -54,7 +54,7 @@ struct RelayRoleState {
     /// Whether the node's own session is up on the public hub.
     upstream: bool,
     stopped: bool,
-    /// Since when the node has wanted a hub session with no usable relay on its own machine.
+    /// Since when the node has wanted a hub session with no relay on offer from its own machine.
     without_machine_relay_since: Option<Instant>,
     server: Option<Arc<RelayServer>>,
     hub_link: Option<Arc<HubLink>>,
@@ -243,7 +243,7 @@ impl RelayRole {
     }
 
     /// Computes the next dial URL across `machine` -> `lan` -> `trusted` -> `public`, omitting
-    /// any excluded URL per-address; an eligible coordinator always returns `public_hub_url`. `None` while the node waits to hear of a relay on its own machine that it can use.
+    /// any excluded URL per-address except those of a relay on this node's own machine; an eligible coordinator always returns `public_hub_url`. `None` while the node waits to hear of a relay on its own machine.
     #[must_use]
     pub fn select_url(&self, public_hub_url: &str, excluded: &HashSet<String>) -> Option<String> {
         if self
@@ -259,7 +259,10 @@ impl RelayRole {
         let filtered_offers: Vec<RelayOffer> = all_offers
             .into_iter()
             .filter_map(|mut offer| {
-                offer.addresses.retain(|addr| !excluded.contains(addr));
+                // The coordinator is still there and still offers its relay, so a dial that failed is one to repeat: every node here would otherwise turn to the public hub at the same moment, when the coordinator is busiest. The offer counts as this machine's only while there is a session to the coordinator.
+                if !offer.machine_local {
+                    offer.addresses.retain(|addr| !excluded.contains(addr));
+                }
                 if offer.addresses.is_empty() {
                     None
                 } else {
@@ -267,7 +270,6 @@ impl RelayRole {
                 }
             })
             .collect();
-        // A relay that has just failed is no better than none: a coordinator that leaves closes its relay before its other sessions, so it is still on offer when the nodes behind it look for another.
         if filtered_offers.iter().any(|offer| offer.machine_local) {
             self.stop_awaiting_machine_relay();
         } else if self.awaits_machine_relay() {
@@ -335,7 +337,7 @@ impl RelayRole {
         self.spawn_reconcile();
     }
 
-    /// Whether a node without a usable relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
+    /// Whether a node without a relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
     ///
     /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again.
     fn awaits_machine_relay(&self) -> bool {
@@ -668,13 +670,15 @@ mod tests {
             relay_admission_timeout_ms: 500,
         });
         let public_hub = "wss://mesh.example.com/";
-        let failed = HashSet::from([relay]);
-        assert_eq!(role.select_url(public_hub, &failed), None);
-        std::thread::sleep(2 * wait);
-        // The coordinator still offers its relay.
-        assert_ne!(
+        let failed = HashSet::from([relay.clone()]);
+        assert_eq!(
             role.select_url(public_hub, &failed).as_deref(),
-            Some(public_hub)
+            Some(relay.as_str())
+        );
+        std::thread::sleep(2 * wait);
+        assert_eq!(
+            role.select_url(public_hub, &failed).as_deref(),
+            Some(relay.as_str())
         );
     }
 
