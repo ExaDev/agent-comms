@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.4 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) introduce a survivor to the new listener over their shared session - (f6ee373) - *Mearman*
+- (**mesh**) renew the sessions behind a relay when its uplink is replaced - (6f78c0a) - *Mearman*
+- (**mesh**) keep a machine's relay up while its coordinator redials the hub - (5f9f160) - *Mearman*
+
+- - -
+
 ## v11.4.3 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) use the session a pair already has when its peer takes the port - (adc62a6) - *Mearman*
