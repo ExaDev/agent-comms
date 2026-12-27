@@ -3184,7 +3184,9 @@ impl NativeMeshNode {
         self.readvertise(true).await;
     }
 
-    /// Tells a peer that has just connected of the relay this node serves, if it serves one, so that the peer need not wait for the next gossip pass.
+    /// Tells the peer of a session that has just opened of the relay this node serves, if it serves one.
+    ///
+    /// Every session opens with an advert that names no relay and takes the place of the one the peer holds, so without this the peer would know of no relay until the next gossip pass, whether or not another session had told it of one.
     async fn announce_relay_to(&self, session: &Session) {
         let Some(relay_offer) = self.relay_offer().filter(|urls| !urls.is_empty()) else {
             return;
@@ -3716,15 +3718,7 @@ impl NativeMeshNode {
         };
         let _ = session_slot.set(Arc::clone(&session));
         ready.notify_waiters();
-        self.spawn_session_watcher(
-            session_id,
-            peer_hex.clone(),
-            Arc::clone(&session),
-            events_rx,
-        );
-        if !accept.requires_approval {
-            self.announce_relay_to(&session).await;
-        }
+        self.spawn_session_watcher(session_id, peer_hex.clone(), session, events_rx);
 
         if !follow_up_effects.is_empty()
             && let Err(err) = self.execute_effects(follow_up_effects).await
@@ -3808,6 +3802,7 @@ impl NativeMeshNode {
     ) {
         let me = self.clone();
         tokio::spawn(async move {
+            me.announce_relay_to(&session).await;
             let mut reported_presence: Option<AgentStatus> = None;
             while let Some(ev) = events_rx.recv().await {
                 match ev {
