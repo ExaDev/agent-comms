@@ -256,11 +256,19 @@ impl RelayRole {
             return Some(public_hub_url.to_owned());
         }
         let all_offers = self.collect_offers();
+        let is_usable_here = |offer: &RelayOffer| {
+            offer.machine_local
+                && offer
+                    .addresses
+                    .iter()
+                    .any(|addr| is_loopback_relay_url(addr) && !excluded.contains(addr))
+        };
+        // While a coordinator is still there and offers its relay, a dial that failed is one to repeat: every node here would otherwise turn to the public hub at the same moment, when the coordinator is busiest. During a handover two coordinators can offer one, and then the relay that has not failed goes first. An offer counts as this machine's only while there is a session to its coordinator.
+        let repeats_failed_dial = !all_offers.iter().any(is_usable_here);
         let filtered_offers: Vec<RelayOffer> = all_offers
             .into_iter()
             .filter_map(|mut offer| {
-                // The coordinator is still there and still offers its relay, so a dial that failed is one to repeat: every node here would otherwise turn to the public hub at the same moment, when the coordinator is busiest. The offer counts as this machine's only while there is a session to the coordinator.
-                if !offer.machine_local {
+                if !(offer.machine_local && repeats_failed_dial) {
                     offer.addresses.retain(|addr| !excluded.contains(addr));
                 }
                 if offer.addresses.is_empty() {
@@ -644,41 +652,92 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_node_whose_machine_relay_failed_once_does_not_turn_to_the_public_hub() {
-        let relay = "ws://127.0.0.1:36937/".to_owned();
-        let coordinator = "11".repeat(32);
-        let advert = serde_json::json!({
-            agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY: [relay.clone()]
-        });
-        let wait = Duration::from_millis(20);
-        let role = RelayRole::new(RelayRoleDeps {
+    /// A node on a machine whose coordinators, by device id, offer the relays at `offers`.
+    fn node_offered(
+        offers: Vec<(String, Vec<&str>)>,
+        machine_relay_wait: Duration,
+    ) -> Arc<RelayRole> {
+        let adverts: Vec<(String, Value)> = offers
+            .into_iter()
+            .map(|(device, urls)| {
+                let advert = serde_json::json!({
+                    agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY: urls
+                });
+                (device, advert)
+            })
+            .collect();
+        RelayRole::new(RelayRoleDeps {
             listen_host: "127.0.0.1".to_owned(),
             own_device_hex: "00".repeat(32),
             wire_identity: Arc::new(DummyIdentity::new()),
-            known_adverts: Arc::new(move || vec![(coordinator.clone(), advert.clone())]),
+            known_adverts: Arc::new(move || adverts.clone()),
             is_machine_local: Arc::new(|_| true),
             is_reachable: Arc::new(|_| true),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: None,
-            machine_relay_wait: wait,
+            machine_relay_wait,
             hub_reconnect_initial_delay_ms: 50,
             hub_reconnect_max_delay_ms: 60_000,
             hub_link_poll_interval_ms: 50,
             relay_request_timeout_ms: 500,
             relay_admission_timeout_ms: 500,
-        });
+        })
+    }
+
+    fn failed(urls: &[&str]) -> HashSet<String> {
+        urls.iter().map(|&url| url.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_node_whose_machine_relay_failed_does_not_turn_to_the_public_hub() {
         let public_hub = "wss://mesh.example.com/";
-        let failed = HashSet::from([relay.clone()]);
-        assert_eq!(
-            role.select_url(public_hub, &failed).as_deref(),
-            Some(relay.as_str())
+        let relay = "ws://127.0.0.1:36937/";
+        // Only its loopback address makes a relay this machine's own.
+        let on_the_network = "ws://192.168.1.39:36937/";
+        let wait = Duration::from_millis(20);
+        for urls in [vec![relay], vec![relay, on_the_network]] {
+            let role = node_offered(vec![("11".repeat(32), urls)], wait);
+            for _ in 0..2 {
+                assert_eq!(
+                    role.select_url(public_hub, &failed(&[relay])).as_deref(),
+                    Some(relay)
+                );
+                std::thread::sleep(2 * wait);
+            }
+        }
+    }
+
+    #[test]
+    fn a_relay_that_has_not_failed_goes_before_one_that_has() {
+        let public_hub = "wss://mesh.example.com/";
+        let (leaving, taking_over) = ("ws://127.0.0.1:36937/", "ws://127.0.0.1:36938/");
+        let role = node_offered(
+            vec![
+                ("11".repeat(32), vec![leaving]),
+                ("22".repeat(32), vec![taking_over]),
+            ],
+            Duration::ZERO,
         );
-        std::thread::sleep(2 * wait);
+        let select = |excluded: &[&str]| role.select_url(public_hub, &failed(excluded));
+        assert_eq!(select(&[leaving]).as_deref(), Some(taking_over));
+        assert_eq!(select(&[taking_over]).as_deref(), Some(leaving));
+        let both = select(&[leaving, taking_over]);
+        assert!(
+            both.as_deref()
+                .is_some_and(|url| url == leaving || url == taking_over),
+            "{both:?}"
+        );
+
+        let one_with_two = node_offered(
+            vec![("11".repeat(32), vec![leaving, taking_over])],
+            Duration::ZERO,
+        );
         assert_eq!(
-            role.select_url(public_hub, &failed).as_deref(),
-            Some(relay.as_str())
+            one_with_two
+                .select_url(public_hub, &failed(&[leaving]))
+                .as_deref(),
+            Some(taking_over)
         );
     }
 
