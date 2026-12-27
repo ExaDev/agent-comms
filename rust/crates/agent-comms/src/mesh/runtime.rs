@@ -51,8 +51,8 @@ use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::pgp_keyserver::KEYSERVER_BASE_URL;
 use agent_comms_core::request_timeouts::{ROOM_REQUEST_TIMEOUT_MS, manage_request_timeout_ms};
 use agent_comms_core::room_lifecycle::{
-    JoinRoomStartPlan, LeaveRoomPlan, plan_create_room, plan_decline_invite, plan_destroy_room,
-    plan_kick_from_room,
+    JoinRoomStartPlan, LeaveRoomPlan, joins_on_record, plan_create_room, plan_decline_invite,
+    plan_destroy_room, plan_kick_from_room,
 };
 use agent_comms_core::room_protocol::PendingRoomRequestQueue;
 use agent_comms_core::room_router::{LegacyRouteAction, RoomRouterDecision, plan_incoming_request};
@@ -2221,14 +2221,18 @@ impl NativeMeshNode {
         let resolved = {
             let mut state = self.lock_state();
             let host = state.host.clone();
-            let has_room_token = state
+            let joins_on_record = state
                 .node
                 .resolve_room_id(room_id_or_name)
                 .ok()
-                .is_some_and(|rid| state.node.load_room_token(&host, &rid).is_some());
+                .is_some_and(|rid| {
+                    let record = state.node.get_room(&rid);
+                    let token = state.node.room_token_holder(&host, &rid);
+                    joins_on_record(&self.inner.peer_id, record.as_ref(), token)
+                });
             match state
                 .node
-                .plan_join_room(room_id_or_name, agent_id, has_room_token)?
+                .plan_join_room(room_id_or_name, agent_id, joins_on_record)?
             {
                 JoinRoomStartPlan::Remote {
                     room_id,

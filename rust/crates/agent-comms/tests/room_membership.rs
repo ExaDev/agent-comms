@@ -12,7 +12,7 @@ use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::{PeerIdentity, generate_identity};
 use agent_comms_core::identity_store::{
-    IdentitySlot, SlotStore, holds_member_token, load_or_create_identity,
+    IdentitySlot, SlotStore, TokenHolder, load_or_create_identity, room_token_holder,
 };
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
@@ -21,9 +21,10 @@ use agent_comms_core::wire_mesh_bridge::cose_sign1_from_token_data;
 use agent_comms_types::{DeliveryEvent, MessageDelivery, RoomType, Visibility};
 use tokio::net::TcpListener;
 use wire_mesh_core::domain::IncomingManageRequest;
+use wire_mesh_core::domain::room_path::device_id_from_hex;
 use wire_mesh_core::ports::Identity;
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
-use wire_mesh_wire::room_params::RoomSend;
+use wire_mesh_wire::room_params::{RoomInvite, RoomSend};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::value::CanonicalMap;
 
@@ -419,13 +420,119 @@ async fn an_unanswered_invitation_is_still_one_after_a_restart() {
         .kick_from_room(&room, &id, &owner_id)
         .await
         .expect("kick");
+    invite().await.expect("invite");
+    assert_eq!(hears(6).await, refused, "removed, then invited again");
+    join(&owner, &invited, &room).await;
+    assert_eq!(hears(7).await, None, "joined again");
+    owner
+        .kick_from_room(&room, &id, &owner_id)
+        .await
+        .expect("kick");
     invited.shutdown().await;
 
     let invited = wake().await;
     invite().await.expect("invite");
-    assert_eq!(hears(6).await, refused, "removed, then invited again");
+    assert_eq!(hears(8).await, refused, "removed, restarted, invited again");
 
     invited.shutdown().await;
+    owner.shutdown().await;
+    relay.stop().await;
+}
+
+/// An owner that restarts keeps the grants it gave and not its rooms, so a room it makes again under the same name has the old grants and none of the members.
+#[tokio::test]
+async fn an_invitation_to_a_room_made_again_does_not_make_a_member() {
+    let data = DataDir::new("again-owner");
+    let Invitation {
+        relay,
+        owner_config,
+        owner,
+        owner_id,
+        member: other,
+        member_id: other_id,
+        room,
+        token: _,
+    } = invitation(&data).await;
+    let relay_url = relay.addresses()[0].clone();
+    let member_data = DataDir::new("again-member");
+    let identity =
+        load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &member_data.slot())
+            .expect("member identity");
+    let id = hex_encode_lower(&identity.device_id);
+    let mut member_config = config(&identity, &relay_url, free_port().await);
+    member_config.node_options.slot = Some(member_data.slot());
+    let (member, _) = start(member_config, NativeMeshCallbacks::default(), "again").await;
+    owner.add_trusted_gateway(&id).await.expect("trust");
+    member.add_trusted_gateway(&owner_id).await.expect("trust");
+    member.add_trusted_gateway(&other_id).await.expect("trust");
+    other.add_trusted_gateway(&id).await.expect("trust");
+    wait_until(
+        || {
+            sees(&owner, &id)
+                && sees(&member, &owner_id)
+                && sees(&other, &id)
+                && sees(&member, &other_id)
+        },
+        "all see each other",
+    )
+    .await;
+    let is_member = || {
+        Some(TokenHolder::Member)
+            == room_token_holder(
+                &SlotStore::new(),
+                &StdHost::new(),
+                &member_data.slot(),
+                &room,
+            )
+            .expect("slot")
+    };
+    reach(&owner, &id).await;
+    owner
+        .invite_to_room(&room, &id, &owner_id)
+        .await
+        .expect("invite");
+    join(&owner, &member, &room).await;
+    assert!(is_member(), "joined");
+
+    // A token as an invitation brings it, passed on by somebody who is not the owner.
+    let held = owner
+        .mint_room_member_token(&room, &id)
+        .await
+        .expect("token");
+    let passed_on = ManageCommand {
+        verb: CapabilityVerb("room:member".to_owned()),
+        params: ManageParams::RoomInvite(RoomInvite {
+            invitee: device_id_from_hex(&id).expect("device"),
+            token: cose_sign1_from_token_data(&held),
+            extra: CanonicalMap::new(),
+        }),
+    };
+    let scope = CapabilityScope {
+        kind: "room".to_owned(),
+        path: Some(room.clone()),
+    };
+    reach(&other, &id).await;
+    let outcome = other.send_room_request(&id, passed_on, scope, None).await;
+    assert_eq!(refusal(&outcome), Some("unauthorized"));
+    assert!(is_member(), "only the owner invites");
+
+    owner.shutdown().await;
+    let (owner, _) = start(owner_config, NativeMeshCallbacks::default(), "owner").await;
+    owner.add_trusted_gateway(&id).await.expect("trust");
+    wait_until(|| sees(&owner, &id), "the owner is back").await;
+    owner
+        .create_room("general", RoomType::Private, &owner_id, "")
+        .await
+        .expect("room");
+    reach(&owner, &id).await;
+    owner
+        .invite_to_room(&room, &id, &owner_id)
+        .await
+        .expect("invite");
+    assert!(!is_member(), "the room was made again");
+
+    member.shutdown().await;
+    other.shutdown().await;
     owner.shutdown().await;
     relay.stop().await;
 }
@@ -459,7 +566,8 @@ async fn joining_on_a_record_answers_the_invitation() {
 
     // What a restarted process would read.
     let is_member = || {
-        holds_member_token(&SlotStore::new(), &StdHost::new(), &data.slot(), &room).expect("slot")
+        let holder = room_token_holder(&SlotStore::new(), &StdHost::new(), &data.slot(), &room);
+        holder.expect("slot") == Some(TokenHolder::Member)
     };
     owner
         .invite_to_room(&room, &id, &owner_id)

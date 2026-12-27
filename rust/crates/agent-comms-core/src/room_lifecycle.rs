@@ -17,6 +17,7 @@ use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::delegation_policy::resolve_delegations_remaining;
 use crate::dm_token_verification::{DM_SEND_CAPABILITY, DM_SEND_SCOPE_KIND};
+use crate::identity_store::TokenHolder;
 use crate::mesh_store_shared::{DM_SEND_GRANT_LIFETIME_MS, ROOM_TOKEN_LIFETIME_MS};
 use crate::room_discovery::{DiscoveredRoom, discovered_room_placeholder};
 use crate::room_lookup::{RoomLookupEntry, resolve_room_id};
@@ -398,6 +399,21 @@ pub fn plan_list_rooms(
         result.push(discovered_room_placeholder(discovered));
     }
     result
+}
+
+/// Whether `peer_id` can join a room on `record`, what this device holds of it, without asking the owner. `token` is what it is to the room by the token it holds.
+///
+/// The record may be older than the invitation, and then does not know of it: it still has the device as a member from before it was removed, or does not have it as invited to a room that is not public.
+#[must_use]
+pub fn joins_on_record(peer_id: &str, record: Option<&Room>, token: Option<TokenHolder>) -> bool {
+    let names = |ids: &[String]| ids.iter().any(|id| id == peer_id);
+    match token {
+        None => false,
+        Some(TokenHolder::Member) => true,
+        Some(TokenHolder::Invited) => record.is_some_and(|room| {
+            !names(&room.members) && (room.r#type == RoomType::Public || names(&room.invited))
+        }),
+    }
 }
 
 /// Plans `joinRoom`, selecting either the remote `room.join` round-trip or local CRDT admission.
