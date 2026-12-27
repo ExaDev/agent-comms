@@ -48,8 +48,8 @@ use crate::gossip_extensions::hosted_room_adverts;
 use crate::group_proofs::{GroupAdvertFields, GroupProofsCore};
 use crate::host::Host;
 use crate::identity_store::{
-    CapabilityTokenData, IdentitySlot, IdentityStoreError, SlotStore,
-    delete_issued_room_grant_sync, delete_room_token_sync, deserialize_token,
+    CapabilityTokenData, IdentitySlot, IdentityStoreError, SlotStore, TokenHolder,
+    delete_issued_room_grant_sync, delete_room_token_sync, deserialize_token, holds_member_token,
     load_issued_room_grant as load_slot_issued_room_grant, load_room_tokens,
     save_issued_room_grant_sync, save_room_token_sync, serialize_token,
 };
@@ -1875,13 +1875,21 @@ impl MeshNode {
         host: &dyn Host,
         room_path: &str,
         token: &CapabilityTokenData,
+        holder: TokenHolder,
     ) -> Result<(), IdentityStoreError> {
         let slot = self.effective_slot().clone();
         let serialized = serialize_token(token);
-        save_room_token_sync(&mut self.slot_store, host, &slot, room_path, &serialized)
+        save_room_token_sync(
+            &mut self.slot_store,
+            host,
+            &slot,
+            room_path,
+            &serialized,
+            holder,
+        )
     }
 
-    /// Saves a room capability token into the node's `SlotStore` / `host` storage.
+    /// Saves the token of a room this node is in into its `SlotStore` / `host` storage.
     ///
     /// # Errors
     ///
@@ -1892,8 +1900,15 @@ impl MeshNode {
         room_path: &str,
         token: &CapabilityTokenData,
     ) -> Result<(), String> {
-        self.store_room_token_detailed(host, room_path, token)
+        self.store_room_token_detailed(host, room_path, token, TokenHolder::Member)
             .map_err(|e| e.to_string())
+    }
+
+    /// Whether this node holds a token of the room as one of its members, and not only from an invitation it has yet to answer.
+    #[must_use]
+    pub fn holds_member_token(&self, host: &dyn Host, room_path: &str) -> bool {
+        holds_member_token(&self.slot_store, host, self.effective_slot(), room_path)
+            .unwrap_or(false)
     }
 
     /// Loads and deserialises the stored `room:member` capability token for `room_path`, if any.

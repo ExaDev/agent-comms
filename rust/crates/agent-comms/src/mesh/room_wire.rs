@@ -11,7 +11,7 @@ use agent_comms_core::delivery_engine::{
 };
 use agent_comms_core::dm_token_verification::{DmSendTokenVerdict, verify_dm_send_token};
 use agent_comms_core::host::Host;
-use agent_comms_core::identity_store::{CapabilityTokenData, IdentityStoreError};
+use agent_comms_core::identity_store::{CapabilityTokenData, IdentityStoreError, TokenHolder};
 use agent_comms_core::issuer_identity_file::IssuerIdentityError;
 use agent_comms_core::mesh_store_shared::ROOM_TOKEN_LIFETIME_MS;
 use agent_comms_core::room_lifecycle::{
@@ -66,8 +66,8 @@ use agent_comms_core::user_identity::{UserIdentityOptions, read_account_contents
 
 use super::cbor_json::{cbor_to_json, json_to_cbor};
 use super::runtime::{
-    AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler, RuntimeInner,
-    SessionRequestContext, push_delivery_effect,
+    AccountInviteOutcome, CoreState, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler,
+    RuntimeInner, SessionRequestContext, push_delivery_effect,
 };
 
 const ROOM_VERBS: [&str; 8] = [
@@ -80,6 +80,16 @@ const ROOM_VERBS: [&str; 8] = [
     "room.notify",
     ACCOUNT_JOIN_VERB,
 ];
+
+/// Whether this device is in the room at `room_path`, by its records or by a token it holds as a member.
+fn is_member(state: &CoreState, room_path: &str) -> bool {
+    takes_part_in_room(
+        &state.node.peer_id,
+        room_path,
+        state.node.delivery.rooms.get(room_path),
+        state.node.holds_member_token(&state.host, room_path),
+    )
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum RoomJoinDecision {
@@ -457,15 +467,7 @@ impl NativeMeshNode {
     /// Whether this device is in the room at `room_path`, or has asked to be and waits for the answer.
     fn takes_part_in(&self, room_path: &str) -> bool {
         let state = self.lock_state();
-        let holds_token = !state.unanswered_invites.contains(room_path)
-            && state.node.load_room_token(&state.host, room_path).is_some();
-        state.joining_rooms.contains(room_path)
-            || takes_part_in_room(
-                self.peer_id(),
-                room_path,
-                state.node.delivery.rooms.get(room_path),
-                holds_token,
-            )
+        state.joining_rooms.contains(room_path) || is_member(&state, room_path)
     }
 
     /// The id to issue `bearer_hex` a token for the room under, which is the one it already has when it
@@ -1040,9 +1042,15 @@ impl NativeMeshNode {
                 return manage_error("shutting_down", None);
             }
             let host = state.host.clone();
+            // Another invitation to a room it is in leaves it there. One that waits for the answer to its own request is not in yet.
+            let holder = if is_member(&state, &room_path) {
+                TokenHolder::Member
+            } else {
+                TokenHolder::Invited
+            };
             match state
                 .node
-                .store_room_token_detailed(&host, &room_path, &token_data)
+                .store_room_token_detailed(&host, &room_path, &token_data, holder)
             {
                 Ok(()) => {}
                 Err(IdentityStoreError::Issuer(IssuerIdentityError::WriteLockTimeout(_))) => {
@@ -1052,7 +1060,6 @@ impl NativeMeshNode {
                     return manage_error("internal_error", Some(err.to_string()));
                 }
             }
-            state.unanswered_invites.insert(room_path);
             let peer_id = state.node.peer_id.clone();
             let now_ms = state.host.now_ms();
             state.node.delivery.queue_delivery(&peer_id, event.clone());
@@ -1321,7 +1328,6 @@ impl NativeMeshNode {
             .node
             .store_room_token(&host, room_path, &token_data)
             .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
-        state.unanswered_invites.remove(room_path);
         state.node.record_remote_joined_room(room.clone());
         Ok(room)
     }
