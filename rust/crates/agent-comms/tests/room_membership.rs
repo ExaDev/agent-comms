@@ -15,6 +15,7 @@ use agent_comms_core::identity_store::{IdentitySlot, SlotStore, load_or_create_i
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_path::dm_room_path;
+use agent_comms_core::wire_mesh_bridge::cose_sign1_from_token_data;
 use agent_comms_types::{DeliveryEvent, MessageDelivery, RoomType, Visibility};
 use tokio::net::TcpListener;
 use wire_mesh_core::domain::IncomingManageRequest;
@@ -351,6 +352,71 @@ async fn an_invitation_ends_with_its_room() {
     invited.owner.shutdown().await;
     invited.member.shutdown().await;
     invited.relay.stop().await;
+}
+
+/// An invitation brings a token, and what is kept over a restart has to tell it from a member's.
+#[tokio::test]
+async fn an_unanswered_invitation_is_still_one_after_a_restart() {
+    let (relay, url) = open_relay().await;
+    let (owner_identity, owner_id) = new_identity();
+    let owner_config = config(&owner_identity, &url, free_port().await);
+    let (owner, _) = start(owner_config, NativeMeshCallbacks::default(), "owner").await;
+    let data = DataDir::new("unanswered");
+    let identity = load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &data.slot())
+        .expect("invited identity");
+    let id = hex_encode_lower(&identity.device_id);
+    let mut invited_config = config(&identity, &url, free_port().await);
+    invited_config.node_options.slot = Some(data.slot());
+    owner.add_trusted_gateway(&id).await.expect("trust");
+    let room = owner
+        .create_room("general", RoomType::Private, &owner_id, "")
+        .await
+        .expect("room")
+        .id;
+    let token = owner
+        .mint_room_member_token(&room, &owner_id)
+        .await
+        .expect("token");
+    let token = Some(cose_sign1_from_token_data(&token));
+
+    let wake = async || {
+        let quiet = NativeMeshCallbacks::default();
+        let (invited, _) = start(invited_config.clone(), quiet, "invited").await;
+        invited.add_trusted_gateway(&owner_id).await.expect("trust");
+        wait_until(
+            || sees(&owner, &id) && sees(&invited, &owner_id),
+            "owner and invited see each other",
+        )
+        .await;
+        reach(&owner, &id).await;
+        invited
+    };
+    let hears = async |message| {
+        let outcome = speak(&owner, &id, &room, token.clone(), message).await;
+        refusal(&outcome).map(str::to_owned)
+    };
+    let refused = Some("unauthorized".to_owned());
+
+    let invited = wake().await;
+    let invite = || owner.invite_to_room(&room, &id, &owner_id);
+    invite().await.expect("invite");
+    assert_eq!(hears(1).await, refused, "invited");
+    invited.shutdown().await;
+
+    let invited = wake().await;
+    assert_eq!(hears(2).await, refused, "invited, then restarted");
+    join(&owner, &invited, &room).await;
+    assert_eq!(hears(3).await, None, "joined");
+    invited.shutdown().await;
+
+    let invited = wake().await;
+    assert_eq!(hears(4).await, None, "joined, then restarted");
+    invite().await.expect("invite");
+    assert_eq!(hears(5).await, None, "a member invited again");
+
+    invited.shutdown().await;
+    owner.shutdown().await;
+    relay.stop().await;
 }
 
 /// After a restart a member holds its token and no record of the room, or the older record of another agent of its machine, which does not name it.

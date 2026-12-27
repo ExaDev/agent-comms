@@ -202,6 +202,12 @@ fn is_token_map(value: &OrderedJsonValue) -> bool {
         .all(|(_, v)| is_serialized_capability_token(v))
 }
 
+fn is_string_list(value: &OrderedJsonValue) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(|item| item.as_str().is_some()))
+}
+
 fn is_string_map(value: &OrderedJsonValue) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
@@ -230,6 +236,11 @@ pub fn is_stored_identity(value: &OrderedJsonValue) -> bool {
     }
     if let Some(group_tokens) = obj.get("groupTokens")
         && !is_token_map(group_tokens)
+    {
+        return false;
+    }
+    if let Some(unanswered) = obj.get(UNANSWERED_INVITES)
+        && !is_string_list(unanswered)
     {
         return false;
     }
@@ -282,16 +293,47 @@ pub fn oplog_dir_for(host: &dyn Host, slot: &IdentitySlot) -> Result<String, Str
     Ok(join_path(host.path_style(), &paths.dir, &base))
 }
 
+/// The field of a slot file that lists the rooms whose token came with an invitation nobody has answered.
+const UNANSWERED_INVITES: &str = "unansweredInvites";
+
 #[derive(Clone, Debug, Default)]
 struct SlotTokenRecords {
     room_tokens: Option<OrderedJsonObject>,
+    /// The rooms of `room_tokens` this slot was invited to and has not joined. A token that is not among them, as none from a version without this list is, is a member's.
+    unanswered_invites: Vec<String>,
     issued_grants: Option<OrderedJsonObject>,
     group_tokens: Option<OrderedJsonObject>,
 }
 
 impl SlotTokenRecords {
+    fn set_room_token(&mut self, room_path: &str, token: OrderedJsonValue, holder: TokenHolder) {
+        self.room_tokens
+            .get_or_insert_with(OrderedJsonObject::new)
+            .set(room_path.to_owned(), token);
+        self.unanswered_invites.retain(|path| path != room_path);
+        if holder == TokenHolder::Invited {
+            self.unanswered_invites.push(room_path.to_owned());
+        }
+    }
+
+    /// Returns whether there was anything to remove.
+    fn remove_room_token(&mut self, room_path: &str) -> bool {
+        self.unanswered_invites.retain(|path| path != room_path);
+        self.room_tokens
+            .as_mut()
+            .is_some_and(|tokens| tokens.remove(room_path).is_some())
+    }
+
     fn from_stored_object(obj: &OrderedJsonObject) -> Self {
         Self {
+            unanswered_invites: obj
+                .get(UNANSWERED_INVITES)
+                .and_then(OrderedJsonValue::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(OrderedJsonValue::as_str)
+                .map(str::to_owned)
+                .collect(),
             room_tokens: obj
                 .get("roomTokens")
                 .and_then(OrderedJsonValue::as_object)
@@ -316,6 +358,15 @@ impl SlotTokenRecords {
         }
         if let Some(ref gt) = self.group_tokens {
             obj.set("groupTokens", OrderedJsonValue::Object(gt.clone()));
+        }
+        if self.unanswered_invites.is_empty() {
+            let _ = obj.remove(UNANSWERED_INVITES);
+        } else {
+            let paths = self.unanswered_invites.iter().cloned();
+            obj.set(
+                UNANSWERED_INVITES,
+                OrderedJsonValue::Array(paths.map(OrderedJsonValue::String).collect()),
+            );
         }
     }
 }
@@ -686,8 +737,7 @@ pub fn apply_save_room_token(
 ) -> Result<(), IdentityStoreError> {
     let json_val = token.to_json_value();
     mutate_token_records(store, host, slot, true, |rec| {
-        let map = rec.room_tokens.get_or_insert_with(OrderedJsonObject::new);
-        map.set(room_path.to_owned(), json_val.clone());
+        rec.set_room_token(room_path, json_val.clone(), TokenHolder::Member);
         true
     })
 }
@@ -704,15 +754,20 @@ pub fn apply_delete_room_token(
     room_path: &str,
 ) -> Result<(), IdentityStoreError> {
     mutate_token_records(store, host, slot, false, |rec| {
-        let Some(ref mut map) = rec.room_tokens else {
-            return false;
-        };
-        let _ = map.remove(room_path);
-        true
+        rec.remove_room_token(room_path)
     })
 }
 
-/// Synchronous wrapper for [`apply_save_room_token`] (used by native Rust callers and tests).
+/// What the holder of a room token is to the room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenHolder {
+    /// It is in the room: it made it, joined it or asked to.
+    Member,
+    /// It was invited, and has not joined. This ends when a token is saved for it as a [`TokenHolder::Member`].
+    Invited,
+}
+
+/// Saves or overwrites a room capability token and, with it in one write, what its holder is to the room.
 ///
 /// # Errors
 ///
@@ -723,13 +778,36 @@ pub fn save_room_token_sync(
     slot: &IdentitySlot,
     room_path: &str,
     token: &SerializedCapabilityToken,
+    holder: TokenHolder,
 ) -> Result<(), IdentityStoreError> {
     let json_val = token.to_json_value();
     update_token_records_sync(store, host, slot, true, |rec| {
-        let map = rec.room_tokens.get_or_insert_with(OrderedJsonObject::new);
-        map.set(room_path.to_owned(), json_val.clone());
+        rec.set_room_token(room_path, json_val.clone(), holder);
         true
     })
+}
+
+/// Whether `slot` holds a token of the room at `room_path` as one of its members, and not only from an invitation it has yet to answer.
+///
+/// # Errors
+///
+/// Returns an error if the slot's data directory is invalid.
+pub fn holds_member_token(
+    store: &SlotStore,
+    host: &dyn Host,
+    slot: &IdentitySlot,
+    room_path: &str,
+) -> Result<bool, String> {
+    let paths = slot_paths(host, slot)?;
+    let records = read_token_records(store, host, &paths.identity_file);
+    let holds = records
+        .room_tokens
+        .is_some_and(|tokens| tokens.contains_key(room_path));
+    Ok(holds
+        && !records
+            .unanswered_invites
+            .iter()
+            .any(|path| path == room_path))
 }
 
 /// Synchronous wrapper for [`apply_delete_room_token`].
@@ -744,11 +822,7 @@ pub fn delete_room_token_sync(
     room_path: &str,
 ) -> Result<(), IdentityStoreError> {
     update_token_records_sync(store, host, slot, false, |rec| {
-        let Some(ref mut map) = rec.room_tokens else {
-            return false;
-        };
-        let _ = map.remove(room_path);
-        true
+        rec.remove_room_token(room_path)
     })
 }
 
@@ -1287,10 +1361,47 @@ mod tests {
             payload: Some(vec![6, 7]),
             signature: vec![8, 9],
         });
-        save_room_token_sync(&mut store2, &host, &slot, "r1", &tok).unwrap();
+        save_room_token_sync(&mut store2, &host, &slot, "r1", &tok, TokenHolder::Member).unwrap();
         // Ephemeral writes never touch store1 on disk.
         assert_eq!(load_room_tokens(&store2, &host, &slot).unwrap().len(), 1);
         assert!(load_room_tokens(&store1, &host, &slot).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_invitation_is_no_membership_until_a_members_token_replaces_it() {
+        let host = MemoryHost::new("/home/u", "host-a", 10);
+        let slot = sample_slot();
+        let mut store = SlotStore::new();
+        load_or_create_identity(&mut store, &host, &slot).unwrap();
+        let token = serialize_token(&CapabilityTokenData {
+            protected_header: vec![1],
+            alg: None,
+            kid: None,
+            payload: None,
+            signature: vec![2],
+        });
+        let mut save = |room: &str, holder| {
+            save_room_token_sync(&mut store, &host, &slot, room, &token, holder).unwrap();
+        };
+        save("joined", TokenHolder::Member);
+        save("invited", TokenHolder::Invited);
+        save("invited", TokenHolder::Invited);
+        save("answered", TokenHolder::Invited);
+        save("answered", TokenHolder::Member);
+
+        // A store of its own reads what a restarted process does.
+        let holds = |room: &str| holds_member_token(&SlotStore::new(), &host, &slot, room).unwrap();
+        assert!(holds("joined"));
+        assert!(!holds("invited"));
+        assert!(holds("answered"));
+        assert!(!holds("unheard of"));
+        assert_eq!(load_room_tokens(&store, &host, &slot).unwrap().len(), 3);
+
+        delete_room_token_sync(&mut store, &host, &slot, "invited").unwrap();
+        let file = host
+            .read_text(&slot_identity_file(&host, &slot).unwrap())
+            .unwrap();
+        assert!(!file.contains(UNANSWERED_INVITES), "{file}");
     }
 
     #[test]
@@ -1339,7 +1450,15 @@ mod tests {
             payload: None,
             signature: vec![2],
         });
-        save_room_token_sync(&mut store, &host, &target, "race-room", &tok).unwrap();
+        save_room_token_sync(
+            &mut store,
+            &host,
+            &target,
+            "race-room",
+            &tok,
+            TokenHolder::Member,
+        )
+        .unwrap();
         let loaded = load_room_tokens(&store, &host, &target).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, "race-room");
