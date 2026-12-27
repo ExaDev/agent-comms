@@ -356,8 +356,8 @@ pub fn plan_handle_room_send(
 /// kept across a restart while room tokens are, and a record learnt again from another agent on this
 /// machine may be older than this device's joining. So a record without this device says nothing
 /// against the token of a member, unless it says that the device left. `token` is what the device is
-/// to the room by the token it holds. An invitation it has not answered comes from the owner, who
-/// does not have it as a member, so then no record makes it one.
+/// to the room by the token it holds. While its invitation is unanswered this device has not joined,
+/// whatever the owner or a record says.
 #[must_use]
 pub fn takes_part_in_room(
     peer_id: &str,
