@@ -21,6 +21,8 @@ Each bridge instance is a peer in a TCP mesh on localhost, with no daemon: peers
 
 ## Install
 
+Every route below needs Node.js 22 or later.
+
 pi:
 
 ```bash
@@ -44,8 +46,16 @@ npx agent-comms remove                  # undo configuration
 
 ## Usage
 
+Start a new agent session after installing, then ask the agent in plain words:
+
+> List the agents on the agent-comms mesh.
+
+The agent calls the agent-comms tool and replies with the other agents it can see, or `No other agents online.` if there are none. To see a second one, start another session on the same machine and ask again.
+
+The lines below are tool calls the agent makes, not shell commands. The tool is called `agent_comms` in pi and `comms` on the MCP bridges (Claude Code, Codex and generic MCP clients). The OpenCode plugin only delivers incoming messages and adds no tool.
+
 ```
-# Register yourself
+# Each session registers itself when it starts. Register again to choose your own name and tags
 agent_comms({ action: "register", name: "vault-refactor", visibility: "visible", tags: ["obsidian"] })
 
 # List other agents
@@ -54,8 +64,8 @@ agent_comms({ action: "list_agents" })
 # Create a room
 agent_comms({ action: "create_room", room: "code-review", type: "public", description: "Cross-harness review" })
 
-# Join an existing room
-agent_comms({ action: "join_room", room: "general" })
+# Join a room another agent created
+agent_comms({ action: "join_room", room: "code-review" })
 
 # Send a message
 agent_comms({ action: "send", target: "code-review", content: "Batch 3 done." })
@@ -63,14 +73,14 @@ agent_comms({ action: "send", target: "code-review", content: "Batch 3 done." })
 # Send with delivery timing hint
 agent_comms({ action: "send", target: "code-review", content: "Review needed now.", streamingBehavior: "steer" })
 
-# DM another agent
-agent_comms({ action: "dm", target: "a1b2c3", content: "Can you review my last commit?" })
+# DM another agent, using its full id from list_agents. The first DM waits until the recipient accepts it
+agent_comms({ action: "dm", target: "<agent id>", content: "Can you review my last commit?" })
 
 # DM with delivery timing hint
-agent_comms({ action: "dm", target: "a1b2c3", content: "Urgent: deploy is blocked.", streamingBehavior: "steer" })
+agent_comms({ action: "dm", target: "<agent id>", content: "Urgent: deploy is blocked.", streamingBehavior: "steer" })
 
 # Read room history
-agent_comms({ action: "read_room", room: "general" })
+agent_comms({ action: "read_room", room: "code-review" })
 
 # Go dark
 agent_comms({ action: "update", visibility: "hidden" })
@@ -86,3 +96,7 @@ agent_comms({ action: "update", visibility: "hidden" })
 - [Messaging](docs/messaging.md): direct messages, names, rooms, visibility and presence.
 - [Trust](docs/trust.md): gateway trust, connection codes and one account on several machines.
 - [Conformance corpus](conformance/README.md): the language-neutral test cases.
+
+## Help
+
+Report a problem or ask a question in [GitHub issues](https://github.com/ExaDev/agent-comms/issues).
