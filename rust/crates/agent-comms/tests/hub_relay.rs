@@ -1639,6 +1639,80 @@ async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
     public_hub.stop().await;
 }
 
+/// A hub that is replaced in stages drops its clients several times in a row.
+#[tokio::test]
+async fn only_the_coordinator_dials_a_hub_that_drops_it_again_and_again() {
+    const DROPS: usize = 4;
+    const SIBLINGS: u32 = 8;
+    let public_hub = start_public_hub().await;
+    let coordinator_link = CuttableHubLink::to(public_hub.port()).await;
+    let sibling_link = CuttableHubLink::to(public_hub.port()).await;
+    let port = free_port().await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut siblings = Vec::new();
+    let (coordinator, _) = make_node_with(port, &errors, |cfg| {
+        cfg.node_options.hub_url = Some(coordinator_link.url.clone());
+        cfg.enable_gossip_interval = true;
+    });
+    coordinator.init().await.expect("init coordinator");
+    register_visible(&coordinator, "coordinator", 4801.0).await;
+    coordinator
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust");
+    wait_until(
+        || async { coordinator.relay_offer().is_some() && coordinator.hub_is_connected() },
+        "the coordinator serves its relay",
+    )
+    .await;
+    for pid in 4802..4802 + SIBLINGS {
+        let (node, _) = make_node_with(port, &errors, |cfg| {
+            cfg.node_options.hub_url = Some(sibling_link.url.clone());
+            cfg.enable_gossip_interval = true;
+        });
+        node.init().await.expect("init sibling");
+        register_visible(&node, &format!("sibling-{pid}"), f64::from(pid)).await;
+        node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+            .await
+            .expect("trust");
+        siblings.push(node);
+    }
+    let behind_the_relay = || async {
+        let offer = coordinator.relay_offer().unwrap_or_default();
+        coordinator.hub_is_connected()
+            && siblings
+                .iter()
+                .all(|node| node.hub_url().is_some_and(|url| offer.contains(&url)))
+    };
+    wait_until(behind_the_relay, "the siblings are behind the relay").await;
+
+    for _ in 0..DROPS {
+        let dials = coordinator_link.dials();
+        coordinator_link.set_open(false);
+        wait_until(
+            || async { !coordinator.hub_is_connected() },
+            "the coordinator loses the hub",
+        )
+        .await;
+        coordinator_link.set_open(true);
+        wait_until(
+            || async { coordinator_link.dials() > dials && coordinator.hub_is_connected() },
+            "the coordinator has the hub again",
+        )
+        .await;
+    }
+    // Longer than a node waits for its machine's relay before it dials another hub.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    wait_until(behind_the_relay, "the siblings are behind the relay again").await;
+    assert_eq!(sibling_link.dials(), 0, "{:?}", errors.lock().unwrap());
+
+    for node in &siblings {
+        node.shutdown().await;
+    }
+    coordinator.shutdown().await;
+    public_hub.stop().await;
+}
+
 #[tokio::test]
 async fn a_coordinator_that_wants_no_hub_session_offers_no_relay() {
     let public_hub = start_public_hub().await;
