@@ -14,6 +14,7 @@ use trilean_json_shape::{Shape, Value as ShapeValue};
 use wire_mesh_core::domain::room_path::bytes_to_hex;
 
 use crate::delivery_engine::{DirectedRoomPayload, DirectedRoomRequest, RoomRequestSender};
+use crate::identity_store::TokenHolder;
 use crate::mesh_store_shared::{MAX_PENDING_ROOM_REQUESTS_PER_MEMBER, PENDING_ROOM_REQUEST_TTL_MS};
 use crate::room_path::{ParsedRoomPath, parse_room_path};
 use crate::room_wire_extensions::{
@@ -354,21 +355,30 @@ pub fn plan_handle_room_send(
 /// not that this device ever joined it. `record` is what this device holds of the room. Rooms are not
 /// kept across a restart while room tokens are, and a record learnt again from another agent on this
 /// machine may be older than this device's joining. So a record without this device says nothing
-/// against a token it holds (`holds_token`), unless it says that the device left.
+/// against the token of a member, unless it says that the device left. `token` is what the device is
+/// to the room by the token it holds. An invitation it has not answered comes from the owner, who
+/// does not have it as a member, so then no record makes it one.
 #[must_use]
 pub fn takes_part_in_room(
     peer_id: &str,
     room_path: &str,
     record: Option<&Room>,
-    holds_token: bool,
+    token: Option<TokenHolder>,
 ) -> bool {
     match parse_room_path(room_path) {
         Ok(ParsedRoomPath::Dm { participants }) => participants.iter().any(|p| p == peer_id),
         Ok(ParsedRoomPath::OwnerNamed { owner, .. }) => {
+            let on_record =
+                || record.is_some_and(|room| room.members.iter().any(|member| member == peer_id));
             owner == peer_id
-                || record.is_some_and(|room| room.members.iter().any(|member| member == peer_id))
-                || (holds_token
-                    && record.is_none_or(|room| room.member_leaves.get(peer_id).is_none()))
+                || match token {
+                    Some(TokenHolder::Invited) => false,
+                    Some(TokenHolder::Member) => {
+                        on_record()
+                            || record.is_none_or(|room| room.member_leaves.get(peer_id).is_none())
+                    }
+                    None => on_record(),
+                }
         }
         Err(_) => false,
     }
@@ -794,7 +804,7 @@ impl<T: RoomRequestTransport> RoomRequestSender for RoomProtocolCore<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::room_lifecycle::build_remote_joined_room;
+    use crate::room_lifecycle::{build_remote_joined_room, joins_on_record};
     use crate::room_path::dm_room_path;
     use serde_json::json;
 
@@ -951,24 +961,51 @@ mod tests {
         left.version += 1.0;
         crate::delivery_engine::record_room_member_op(&mut left, false, false, A);
         crate::delivery_engine::refresh_room_membership(&mut left);
-        for (path, record, holds_token, expected) in [
-            (format!("{A}/general"), None, false, true),
-            (format!("{A}+{B}"), None, false, true),
-            (format!("{B}+{}", "c".repeat(64)), None, true, false),
-            (theirs.clone(), None, false, false),
-            (theirs.clone(), None, true, true),
-            (theirs.clone(), Some(&joined), false, true),
-            (theirs.clone(), Some(&known), false, false),
-            (theirs.clone(), Some(&known), true, true),
-            (theirs.clone(), Some(&left), true, false),
-            ("general".to_owned(), None, true, false),
+        let member = Some(TokenHolder::Member);
+        let invited = Some(TokenHolder::Invited);
+        for (path, record, token, expected) in [
+            (format!("{A}/general"), None, None, true),
+            (format!("{A}+{B}"), None, None, true),
+            (format!("{B}+{}", "c".repeat(64)), None, member, false),
+            (theirs.clone(), None, None, false),
+            (theirs.clone(), None, member, true),
+            (theirs.clone(), None, invited, false),
+            (theirs.clone(), Some(&joined), None, true),
+            (theirs.clone(), Some(&joined), invited, false),
+            (theirs.clone(), Some(&known), None, false),
+            (theirs.clone(), Some(&known), member, true),
+            (theirs.clone(), Some(&left), member, false),
+            ("general".to_owned(), None, member, false),
         ] {
             assert_eq!(
-                takes_part_in_room(A, &path, record, holds_token),
+                takes_part_in_room(A, &path, record, token),
                 expected,
-                "{path} {record:?} {holds_token}"
+                "{path} {record:?} {token:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_invited_device_joins_on_a_record_only_if_that_admits_it() {
+        let room = |room_type, members: &[&str], invited: &[&str]| {
+            let owned = |ids: &[&str]| -> Vec<String> { ids.iter().map(|&id| id.into()).collect() };
+            let mut room = build_remote_joined_room("", B, "general", &owned(members), None, "");
+            room.r#type = room_type;
+            room.invited = owned(invited);
+            room
+        };
+        for (record, expected) in [
+            (room(RoomType::Public, &[B], &[]), true),
+            (room(RoomType::Private, &[B], &[A]), true),
+            (room(RoomType::Private, &[B], &[]), false),
+            (room(RoomType::Public, &[B, A], &[]), false),
+        ] {
+            let joins = |token| joins_on_record(A, Some(&record), token);
+            assert_eq!(joins(Some(TokenHolder::Invited)), expected, "{record:?}");
+            assert!(joins(Some(TokenHolder::Member)));
+            assert!(!joins(None));
+        }
+        assert!(!joins_on_record(A, None, Some(TokenHolder::Invited)));
     }
 
     #[test]

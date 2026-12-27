@@ -293,7 +293,7 @@ const UNANSWERED_INVITES: &str = "unansweredInvites";
 #[derive(Clone, Debug, Default)]
 struct SlotTokenRecords {
     room_tokens: Option<OrderedJsonObject>,
-    /// The rooms this slot was invited to and has not joined, each with the signature of the token the invitation brought. Any other token of the room is a member's. A version without this field leaves it as it is and stores a token of its own when it joins, which the signature tells apart.
+    /// The rooms this slot was invited to and has not joined, each with the signature of the token the invitation brought. Any other token of the room is a member's. A version without this field leaves it as it is and stores a new token when the owner lets it in, which the signature tells apart.
     unanswered_invites: OrderedJsonObject,
     issued_grants: Option<OrderedJsonObject>,
     group_tokens: Option<OrderedJsonObject>,
@@ -320,14 +320,18 @@ impl SlotTokenRecords {
         }
     }
 
-    fn holds_member_token(&self, room_path: &str) -> bool {
-        self.room_tokens
+    fn room_token_holder(&self, room_path: &str) -> Option<TokenHolder> {
+        let token = self
+            .room_tokens
             .as_ref()
             .and_then(|tokens| tokens.get(room_path))
-            .and_then(SerializedCapabilityToken::from_json_value)
-            .is_some_and(|token| {
-                self.unanswered_invites.get_str(room_path) != Some(token.signature.as_str())
-            })
+            .and_then(SerializedCapabilityToken::from_json_value)?;
+        let of_invitation = self.unanswered_invites.get_str(room_path);
+        Some(if of_invitation == Some(token.signature.as_str()) {
+            TokenHolder::Invited
+        } else {
+            TokenHolder::Member
+        })
     }
 
     /// Returns whether there was anything to remove.
@@ -770,7 +774,7 @@ pub fn apply_delete_room_token(
 /// What the holder of a room token is to the room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenHolder {
-    /// It is in the room: it made it, joined it or asked to.
+    /// It is in the room: it made it, joined it or was let into it.
     Member,
     /// It was invited, and has not joined. This ends when a token is saved for it as a [`TokenHolder::Member`], and with [`answer_room_invite_sync`].
     Invited,
@@ -795,20 +799,20 @@ pub fn save_room_token_sync(
     })
 }
 
-/// Whether `slot` holds a token of the room at `room_path` as one of its members, and not only from an invitation it has yet to answer.
+/// What `slot` is to the room at `room_path`, or `None` when it holds no token of it.
 ///
 /// # Errors
 ///
 /// Returns an error if the slot's data directory is invalid.
-pub fn holds_member_token(
+pub fn room_token_holder(
     store: &SlotStore,
     host: &dyn Host,
     slot: &IdentitySlot,
     room_path: &str,
-) -> Result<bool, String> {
+) -> Result<Option<TokenHolder>, String> {
     let paths = slot_paths(host, slot)?;
     let records = read_token_records(store, host, &paths.identity_file);
-    Ok(records.holds_member_token(room_path))
+    Ok(records.room_token_holder(room_path))
 }
 
 /// Notes that `slot` has joined the room at `room_path`, so that the token its invitation brought is a member's.
@@ -1411,12 +1415,12 @@ mod tests {
         answer_room_invite_sync(&mut store, &host, &slot, "joined on record").unwrap();
 
         // A store of its own reads what a restarted process does.
-        let holds = |room: &str| holds_member_token(&SlotStore::new(), &host, &slot, room).unwrap();
-        assert!(holds("joined"));
-        assert!(!holds("invited"));
-        assert!(holds("answered"));
-        assert!(holds("joined on record"));
-        assert!(!holds("unheard of"));
+        let holder = |room: &str| room_token_holder(&SlotStore::new(), &host, &slot, room).unwrap();
+        assert_eq!(holder("joined"), Some(TokenHolder::Member));
+        assert_eq!(holder("invited"), Some(TokenHolder::Invited));
+        assert_eq!(holder("answered"), Some(TokenHolder::Member));
+        assert_eq!(holder("joined on record"), Some(TokenHolder::Member));
+        assert_eq!(holder("unheard of"), None);
         assert_eq!(load_room_tokens(&store, &host, &slot).unwrap().len(), 4);
 
         // An earlier version joins the room, and leaves in the file what it does not know.
@@ -1434,7 +1438,7 @@ mod tests {
         tokens.set("invited", token(3).to_json_value());
         fields.set("roomTokens", OrderedJsonValue::Object(tokens));
         write_stored_identity(&host, &path, fields).unwrap();
-        assert!(holds("invited"));
+        assert_eq!(holder("invited"), Some(TokenHolder::Member));
 
         delete_room_token_sync(&mut store, &host, &slot, "invited").unwrap();
         let file = host

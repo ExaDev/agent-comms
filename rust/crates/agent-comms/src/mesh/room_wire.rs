@@ -32,7 +32,9 @@ use agent_comms_core::room_protocol::{
 use agent_comms_core::room_token_verification::{
     ROOM_MEMBER_CAPABILITY, RoomTokenVerdict, verify_room_token,
 };
-use agent_comms_core::room_wire_extensions::{RoomStateExtension, parse_room_state_extension};
+use agent_comms_core::room_wire_extensions::{
+    INVITEE_IS_MEMBER_EXT_KEY, RoomStateExtension, parse_room_state_extension,
+};
 use agent_comms_core::send_outcome::SendOutcome;
 use agent_comms_core::wire_mesh_bridge::{cose_sign1_from_token_data, token_data_from_cose_sign1};
 use agent_comms_types::{
@@ -66,8 +68,8 @@ use agent_comms_core::user_identity::{UserIdentityOptions, read_account_contents
 
 use super::cbor_json::{cbor_to_json, json_to_cbor};
 use super::runtime::{
-    AccountInviteOutcome, CoreState, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler,
-    RuntimeInner, SessionRequestContext, push_delivery_effect,
+    AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler, RuntimeInner,
+    SessionRequestContext, push_delivery_effect,
 };
 
 const ROOM_VERBS: [&str; 8] = [
@@ -80,24 +82,6 @@ const ROOM_VERBS: [&str; 8] = [
     "room.notify",
     ACCOUNT_JOIN_VERB,
 ];
-
-/// What this device is to the room at `room_path` once it stores `offered`, the token of an invitation.
-///
-/// Another invitation to a room it is in leaves it there. The owner has one grant on record for each member and ends it when it removes the member or the room, so only a token of the grant this device is a member by is such an invitation. After a removal the old token is still here, and the invitation brings another grant.
-fn holder_once_invited(state: &CoreState, room_path: &str, offered: &CoseSign1) -> TokenHolder {
-    let grant = |token: &CoseSign1| token.decode_claims().ok().map(|claims| claims.token_id);
-    let member_by = state
-        .node
-        .holds_member_token(&state.host, room_path)
-        .then(|| state.node.load_room_token(&state.host, room_path))
-        .flatten()
-        .and_then(|held| grant(&cose_sign1_from_token_data(&held)));
-    if member_by.is_some() && member_by == grant(offered) {
-        TokenHolder::Member
-    } else {
-        TokenHolder::Invited
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) enum RoomJoinDecision {
@@ -317,6 +301,11 @@ pub(super) fn build_room_invite_params(
     inviter_cwd: Option<&str>,
 ) -> ManageParams {
     let mut extra = room_state_extra_from_room(Some(room));
+    let invitee_hex = device_id_to_hex(&invitee);
+    let _ = extra.insert(
+        INVITEE_IS_MEMBER_EXT_KEY.to_owned(),
+        CborValue::Bool(room.members.contains(&invitee_hex)),
+    );
     if let (Some(name), Some(cwd)) = (inviter_name, inviter_cwd) {
         let mut inv = CanonicalMap::new();
         let _ = inv.insert(
@@ -405,7 +394,7 @@ impl NativeMeshNode {
             "room.send" => self.handle_room_send(request, context).await,
             "room.read" => self.handle_room_read(request, context).await,
             "room.members" => self.handle_room_members(request, context).await,
-            "room.invite" => self.handle_room_invite(request).await,
+            "room.invite" => self.handle_room_invite(request, context).await,
             "room.leave" => self.handle_room_leave(request, context).await,
             "room.notify" => self.handle_room_notify(request, context).await,
             ACCOUNT_JOIN_VERB => self.handle_account_join(request).await,
@@ -480,7 +469,7 @@ impl NativeMeshNode {
                 self.peer_id(),
                 room_path,
                 state.node.delivery.rooms.get(room_path),
-                state.node.holds_member_token(&state.host, room_path),
+                state.node.room_token_holder(&state.host, room_path),
             )
     }
 
@@ -1024,13 +1013,23 @@ impl NativeMeshNode {
         )
     }
 
+    /// Stores the token of an invitation and tells the agent of it.
+    ///
+    /// Only the room's owner invites to it, and says whether it has this device as a member. If it does not, this device is not in the room until it joins, whatever a record of the room says.
     async fn handle_room_invite(
         &self,
         request: wire_mesh_core::domain::IncomingManageRequest,
+        context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
             return manage_error("missing_scope_path", None);
         };
+        if !matches!(
+            parse_room_path(&room_path),
+            Ok(ParsedRoomPath::OwnerNamed { owner, .. }) if owner == context.peer_id
+        ) {
+            return manage_error("unauthorized", None);
+        }
         let ManageParams::RoomInvite(ri) = request.command.params else {
             return manage_error("malformed_params", None);
         };
@@ -1049,6 +1048,10 @@ impl NativeMeshNode {
             inv_json.as_ref(),
         );
         let token_data = token_data_from_cose_sign1(&ri.token);
+        let holder = match ri.extra.get(&INVITEE_IS_MEMBER_EXT_KEY.to_owned()) {
+            Some(CborValue::Bool(true)) => TokenHolder::Member,
+            _ => TokenHolder::Invited,
+        };
 
         let effects = {
             let mut state = self.lock_state();
@@ -1056,7 +1059,6 @@ impl NativeMeshNode {
                 return manage_error("shutting_down", None);
             }
             let host = state.host.clone();
-            let holder = holder_once_invited(&state, &room_path, &ri.token);
             match state
                 .node
                 .store_room_token_detailed(&host, &room_path, &token_data, holder)

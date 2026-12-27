@@ -50,8 +50,8 @@ use crate::host::Host;
 use crate::identity_store::{
     CapabilityTokenData, IdentitySlot, IdentityStoreError, SlotStore, TokenHolder,
     answer_room_invite_sync, delete_issued_room_grant_sync, delete_room_token_sync,
-    deserialize_token, holds_member_token, load_issued_room_grant as load_slot_issued_room_grant,
-    load_room_tokens, save_issued_room_grant_sync, save_room_token_sync, serialize_token,
+    deserialize_token, load_issued_room_grant as load_slot_issued_room_grant, load_room_tokens,
+    room_token_holder, save_issued_room_grant_sync, save_room_token_sync, serialize_token,
 };
 use crate::lan_web_uis::{LanWebUiEntry, LanWebUis};
 use crate::mesh_store_shared::COORDINATOR_HOST;
@@ -1904,11 +1904,12 @@ impl MeshNode {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether this node holds a token of the room as one of its members, and not only from an invitation it has yet to answer.
+    /// What this node is to the room at `room_path` by the token it holds, if it holds one.
     #[must_use]
-    pub fn holds_member_token(&self, host: &dyn Host, room_path: &str) -> bool {
-        holds_member_token(&self.slot_store, host, self.effective_slot(), room_path)
-            .unwrap_or(false)
+    pub fn room_token_holder(&self, host: &dyn Host, room_path: &str) -> Option<TokenHolder> {
+        room_token_holder(&self.slot_store, host, self.effective_slot(), room_path)
+            .ok()
+            .flatten()
     }
 
     /// Notes that this node has joined the room at `room_path`, so that the token its invitation brought, if it was invited, is a member's.

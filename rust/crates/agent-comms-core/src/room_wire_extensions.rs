@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 pub const ROOM_STATE_EXT_KEY: &str = "room-state";
 /// Extension key carrying the inviting agent's name and working directory.
 pub const INVITER_AGENT_EXT_KEY: &str = "inviter-agent";
+/// Extension key of an invitation, a boolean: whether the owner has the invited device as a member. Without it, the device is not one.
+pub const INVITEE_IS_MEMBER_EXT_KEY: &str = "invitee-is-member";
 
 /// Room metadata carried in `room-state`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
