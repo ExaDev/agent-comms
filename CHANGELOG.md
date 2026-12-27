@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.10 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) try a machine's other relay before one that has failed - (a7c162d) - *Mearman*
+- (**mesh**) go on dialling the machine's relay after a failed dial - (3fb5861) - *Mearman*
+
+- - -
+
 ## v11.4.9 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) wait for the next relay when the machine's relay has just failed - (4274084) - *Mearman*
