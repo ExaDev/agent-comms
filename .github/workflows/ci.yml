@@ -120,7 +120,7 @@ jobs:
             native_test: true
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            # Cross-built: an arm64 macOS runner is not reliably available, and a release needs every binary.
+            # Cross-built: an arm64 macOS runner is not reliably available, and a release needs every binary. apple-silicon.yml runs its tests.
             runs_on: macos-26-intel
             native_test: false
           - platform: darwin-x64
