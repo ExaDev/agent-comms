@@ -1138,9 +1138,20 @@ impl MeshNode {
         self.delivery.rooms.get(id).cloned()
     }
 
+    /// Lists the rooms `requester_id` can see. A room this node is only invited to does not list it as a member, also when the record of the room still does.
     #[must_use]
-    pub fn list_rooms(&self, requester_id: &str) -> Vec<Room> {
-        let local_rooms: Vec<Room> = self.delivery.rooms.iter().map(|(_, r)| r.clone()).collect();
+    pub fn list_rooms(&self, host: &dyn Host, requester_id: &str) -> Vec<Room> {
+        let mut local_rooms: Vec<Room> =
+            self.delivery.rooms.iter().map(|(_, r)| r.clone()).collect();
+        if requester_id == self.peer_id {
+            for room in &mut local_rooms {
+                if room.members.iter().any(|member| member == requester_id)
+                    && self.room_token_holder(host, &room.id) == Some(TokenHolder::Invited)
+                {
+                    room.members.retain(|member| member != requester_id);
+                }
+            }
+        }
         let discovered = self.discovered_rooms();
         plan_list_rooms(requester_id, &local_rooms, &discovered)
     }

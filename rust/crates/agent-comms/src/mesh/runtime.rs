@@ -2077,7 +2077,8 @@ impl NativeMeshNode {
     /// Lists known rooms visible to `requester_id`.
     #[must_use]
     pub fn list_rooms(&self, requester_id: &str) -> Vec<Room> {
-        self.lock_state().node.list_rooms(requester_id)
+        let state = self.lock_state();
+        state.node.list_rooms(&state.host, requester_id)
     }
 
     /// Lists all known gossiped device adverts `(device_hex, raw_advert)`.
