@@ -401,7 +401,7 @@ async fn port_range_probing_ephemeral_fallback_and_validation() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let handle = loop {
         let handle = start_web_server(opts.clone()).await.unwrap();
-        if handle.fallback_from().is_none() || tokio::time::Instant::now() > deadline {
+        if handle.port() == base + 2 || tokio::time::Instant::now() > deadline {
             break handle;
         }
         handle.close().await;
