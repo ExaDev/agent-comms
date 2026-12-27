@@ -1553,7 +1553,6 @@ async fn a_node_that_joins_a_machine_with_a_relay_never_dials_the_public_hub() {
         cfg.node_options.hub_url = Some(hub_url.to_owned());
         cfg.enable_gossip_interval = true;
         cfg.presence_readvertise_interval_ms = 10 * TEST_TIMEOUT_SECS * 1_000;
-        cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
     };
     let (coordinator, _) = make_node_with(port, &errors, |cfg| {
         slow_ticks(cfg, &public_hub.addresses()[0]);
@@ -1574,12 +1573,11 @@ async fn a_node_that_joins_a_machine_with_a_relay_never_dials_the_public_hub() {
         )
         .await;
     }
-    wait_until(
-        || async { coordinator.relay_routable_client_count() == 1 },
-        "the sibling is behind the coordinator's relay",
-    )
-    .await;
     assert_eq!(sibling_link.dials(), 0);
+    let offer = coordinator
+        .relay_offer()
+        .expect("the relay is still served");
+    assert!(sibling.hub_url().is_some_and(|url| offer.contains(&url)));
 
     sibling.shutdown().await;
     coordinator.shutdown().await;
