@@ -294,6 +294,36 @@ fn init_connect_vs_bind_eaddrinuse_claim_wait_and_idempotency() {
 }
 
 #[test]
+fn a_successor_that_cannot_bind_the_port_yet_tries_again() {
+    let host = host_with_now(1_700_000_000_000);
+    let mut node = MeshNode::new(&host, MeshNodeOptions::default()).expect("node");
+    node.set_peer_id(hex_id('2'));
+    node.set_transport_attached(true);
+    node.init().expect("init");
+    let dial = node.on_data_server_started(4123);
+    node.on_connect_to_coordinator_result(true);
+
+    let bind = vec![MeshEffect::BecomeCoordinator {
+        port: DEFAULT_COORDINATOR_PORT,
+    }];
+    let handed_over = node.handle_transport_event(
+        &host,
+        TransportEvent::BecomeCoordinator {
+            peer_list: Vec::new(),
+        },
+    );
+    assert_eq!(handed_over, bind);
+    node.on_become_coordinator_result(Err((
+        Some("EADDRINUSE"),
+        "listen EADDRINUSE: address already in use",
+    )))
+    .expect("the port is not released yet");
+
+    assert_eq!(node.rejoin_coordinator(false), dial);
+    assert_eq!(node.on_connect_to_coordinator_result(false), bind);
+}
+
+#[test]
 fn shutdown_keeps_exact_order_and_answers_pending_connections_shutting_down() {
     let host = host_with_now(1_700_000_000_000);
     let mut node = MeshNode::new(
