@@ -725,6 +725,8 @@ impl NativeMeshNode {
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
+                // Every node announces itself to its direct peers once in this interval.
+                machine_relay_wait: Duration::from_millis(config.presence_readvertise_interval_ms),
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
                 hub_reconnect_max_delay_ms: config.hub_reconnect_max_delay_ms,
                 hub_link_poll_interval_ms: config.hub_link_poll_interval_ms,
@@ -3182,6 +3184,31 @@ impl NativeMeshNode {
         self.readvertise(true).await;
     }
 
+    /// Tells a peer that has just connected of the relay this node serves, if it serves one, so that the peer need not wait for the next gossip pass.
+    async fn announce_relay_to(&self, session: &Session) {
+        let Some(relay_offer) = self.relay_offer().filter(|urls| !urls.is_empty()) else {
+            return;
+        };
+        let peer_pairs = {
+            let mut state = self.lock_state();
+            let host = state.host.clone();
+            let Ok(payloads) = state.node.build_gossip_payloads(
+                &host,
+                self.inner.config.agent_comms_version.clone(),
+                self.inner.config.cc_peer_version.clone(),
+                Some(relay_offer),
+            ) else {
+                return;
+            };
+            let Ok(pairs) = json_map_to_extension_pairs(&payloads.peer_extensions) else {
+                return;
+            };
+            pairs
+        };
+        // A session that has already ended has nobody to tell.
+        let _ = session.send_gossip_update(peer_pairs).await;
+    }
+
     /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
     async fn readvertise(&self, force: bool) {
         let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
@@ -3689,7 +3716,15 @@ impl NativeMeshNode {
         };
         let _ = session_slot.set(Arc::clone(&session));
         ready.notify_waiters();
-        self.spawn_session_watcher(session_id, peer_hex.clone(), session, events_rx);
+        self.spawn_session_watcher(
+            session_id,
+            peer_hex.clone(),
+            Arc::clone(&session),
+            events_rx,
+        );
+        if !accept.requires_approval {
+            self.announce_relay_to(&session).await;
+        }
 
         if !follow_up_effects.is_empty()
             && let Err(err) = self.execute_effects(follow_up_effects).await
@@ -3797,6 +3832,8 @@ impl NativeMeshNode {
                                 let _ = state.node.merge_local_gossip_advert(gossip_entry);
                             }
                         }
+                        // The peer may have announced a relay this node is waiting for.
+                        me.reconsider_hub();
                         if let Some(status) = presence_update {
                             let fx = {
                                 let mut state = me.lock_state();
