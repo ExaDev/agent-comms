@@ -8,7 +8,7 @@
 mod ports;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2128,6 +2128,68 @@ async fn hub_session_answers_a_frame_of_many_adverts_with_one_directory_pass() {
     assert_eq!(*passes.lock().unwrap(), vec![PEERS]);
 
     session.disconnect().await;
+    hub.stop().await;
+}
+
+/// The hub sends on what every other device announces, so there is nearly always something to read while a node shuts down.
+#[tokio::test]
+async fn a_hub_session_that_hears_gossip_during_shutdown_leaves_no_connection_open() {
+    let hub = start_public_hub().await;
+    let hub_url = hub.addresses().into_iter().next().expect("hub url");
+    let host = StdHost::new();
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let is_shutting_down = Arc::clone(&shutting_down);
+    let passes = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&passes);
+    let (wire_identity, own_device, _) = wire_id(&host);
+    let session = HubSession::new(HubSessionDeps {
+        own_device,
+        room_join_approval_timeout_ms: SHORT_REQUEST_TIMEOUT_MS,
+        wire_identity,
+        clock: Arc::new(SystemClock),
+        callbacks: Arc::new(Mutex::new(NativeMeshCallbacks::default())),
+        is_shutting_down: Arc::new(move || is_shutting_down.load(Ordering::SeqCst)),
+        advertised_addresses: Arc::new(Vec::new),
+        is_trusted: Arc::new(|_| false),
+        is_reachable: Arc::new(|_| false),
+        trusts_groups: Arc::new(|| false),
+        admit_directory: Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Vec::new() })
+        }),
+        on_revocations: Arc::new(|_| {}),
+        on_error: Arc::new(|_| {}),
+    });
+    session.connect(&hub_url).await.expect("connect");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let (id, _, _) = wire_id(&host);
+        let mut other = RawWsClient::connect(&hub_url).await;
+        let peers = vec![signed_advert(&*id).await];
+        other
+            .send_frame_cbor(&Frame::Gossip(GossipFrame { peers }))
+            .await;
+        others.push(other);
+        if !shutting_down.load(Ordering::SeqCst) {
+            wait_until(
+                || async { passes.load(Ordering::SeqCst) > 0 },
+                "the hub session hears another device",
+            )
+            .await;
+            shutting_down.store(true, Ordering::SeqCst);
+        }
+    }
+    wait_until(
+        || async { !session.is_connected() },
+        "the hub session ends on what it hears",
+    )
+    .await;
+    session.disconnect().await;
+    wait_until(
+        || async { hub.connection_count() == others.len() },
+        "only the other devices are connected to the hub",
+    )
+    .await;
     hub.stop().await;
 }
 
