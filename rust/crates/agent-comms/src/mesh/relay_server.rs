@@ -108,6 +108,8 @@ pub struct RelayServer {
     next_client_id: AtomicU64,
     clients: Arc<StdMutex<HashMap<u64, ActiveClientState>>>,
     uplink_gate: Arc<AsyncMutex<()>>,
+    /// How many uplinks this relay has had.
+    uplinks: AtomicU64,
     stopped: AtomicBool,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
 }
@@ -139,6 +141,7 @@ impl RelayServer {
             next_client_id: AtomicU64::new(1),
             clients: Arc::new(StdMutex::new(HashMap::new())),
             uplink_gate: Arc::new(AsyncMutex::new(())),
+            uplinks: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             accept_task: StdMutex::new(None),
         });
@@ -177,6 +180,7 @@ impl RelayServer {
     /// Takes the upstream hub connection as this relay's uplink, stripping adverts belonging to
     /// clients directly registered here so upstream echoes never displace local registrations.
     pub fn attach_uplink(&self, upstream: SharedRawConnection) -> UplinkFeed {
+        self.uplinks.fetch_add(1, Ordering::SeqCst);
         let clients = Arc::clone(&self.clients);
         let filter = Arc::new(move |frame: Frame| without_client_devices(&clients, frame));
         let uplink = create_uplink(upstream, Some(filter));
@@ -196,6 +200,10 @@ impl RelayServer {
 
     /// The `ws://host:port/` URLs this relay offers: loopback first, followed by external IPv4s
     /// when listening on `0.0.0.0`, or the single configured listen host otherwise.
+    ///
+    /// Each uplink changes the URLs. The upstream hub forgets the pairings of a connection that ends
+    /// and tells nobody, so a client that outlived the uplink still counts on routes that are gone.
+    /// A client moves to a changed URL with a new session, which holds none of them.
     #[must_use]
     pub fn addresses(&self) -> Vec<String> {
         let hosts = if self.host == ALL_INTERFACES_HOST {
@@ -205,13 +213,17 @@ impl RelayServer {
         } else {
             vec![self.host.clone()]
         };
+        let query = match self.uplinks.load(Ordering::SeqCst) {
+            0 => String::new(),
+            uplink => format!("?uplink={uplink}"),
+        };
         hosts
             .into_iter()
             .map(|h| {
                 if h.contains(':') && !h.starts_with('[') {
-                    format!("ws://[{h}]:{}/", self.port)
+                    format!("ws://[{h}]:{}/{query}", self.port)
                 } else {
-                    format!("ws://{h}:{}/", self.port)
+                    format!("ws://{h}:{}/{query}", self.port)
                 }
             })
             .collect()
