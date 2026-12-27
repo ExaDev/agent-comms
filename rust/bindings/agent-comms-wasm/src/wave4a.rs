@@ -27,7 +27,9 @@ use agent_comms_core::room_protocol::{
     plan_handle_room_read, plan_handle_room_send, room_state_map_from_room,
 };
 use agent_comms_core::room_router::{FRAME_VERB, extract_params_verb};
-use agent_comms_core::room_wire_extensions::{RoomStateExtension, parse_room_state_extension};
+use agent_comms_core::room_wire_extensions::{
+    INVITEE_IS_MEMBER_EXT_KEY, RoomStateExtension, parse_room_state_extension,
+};
 use agent_comms_core::send_outcome::SendOutcome;
 use agent_comms_core::wire_mesh_bridge::{
     FixedClock, VerifierIdentity, block_on_ready, token_data_from_cose_sign1,
@@ -1005,6 +1007,12 @@ pub fn wasm_build_room_invite_params(
         &Uint8Array::from(dev.0.as_slice()).into(),
     );
     prop_set(&params, "token", token);
+    let invitee_hex = device_id_to_hex(&dev);
+    prop_set(
+        &params,
+        INVITEE_IS_MEMBER_EXT_KEY,
+        &JsValue::from_bool(parsed_room.members.contains(&invitee_hex)),
+    );
     if let Some(rs) = state_map.get("room-state") {
         prop_set(&params, "room-state", &serde_to_js(rs)?);
     }
