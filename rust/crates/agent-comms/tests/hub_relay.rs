@@ -1585,6 +1585,61 @@ async fn a_node_that_joins_a_machine_with_a_relay_never_dials_the_public_hub() {
 }
 
 #[tokio::test]
+async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
+    let public_hub = start_public_hub().await;
+    let port = free_port().await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut machine = Vec::new();
+    for pid in 4701_u32..4706 {
+        let link = CuttableHubLink::to(public_hub.port()).await;
+        let (node, _) = make_node_with(port, &errors, |cfg| {
+            cfg.node_options.hub_url = Some(link.url.clone());
+        });
+        node.init().await.expect("init");
+        register_visible(&node, &format!("store-{pid}"), f64::from(pid)).await;
+        node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+            .await
+            .expect("trust");
+        wait_until(
+            || async { node.hub_is_connected() },
+            "the node has a hub session",
+        )
+        .await;
+        machine.push((node, link));
+    }
+    let dials = |machine: &[(NativeMeshNode, CuttableHubLink)]| -> Vec<usize> {
+        machine.iter().map(|(_, link)| link.dials()).collect()
+    };
+    assert_eq!(dials(&machine), vec![1, 0, 0, 0, 0]);
+
+    let (coordinator, _link) = machine.remove(0);
+    coordinator.shutdown().await;
+    wait_until(
+        || async {
+            machine.iter().any(|(node, _)| {
+                node.relay_offer().is_some_and(|offer| {
+                    machine.iter().all(|(other, link)| {
+                        other
+                            .hub_url()
+                            .is_some_and(|url| url == link.url || offer.contains(&url))
+                    })
+                }) && node.relay_served_connection_count() == machine.len() - 1
+            })
+        },
+        "the others are behind the relay of the new coordinator",
+    )
+    .await;
+    let mut dialled = dials(&machine);
+    dialled.sort_unstable();
+    assert_eq!(dialled, vec![0, 0, 0, 1]);
+
+    for (node, _) in &machine {
+        node.shutdown().await;
+    }
+    public_hub.stop().await;
+}
+
+#[tokio::test]
 async fn a_coordinator_that_wants_no_hub_session_offers_no_relay() {
     let public_hub = start_public_hub().await;
     let hub_url = public_hub.addresses()[0].clone();
