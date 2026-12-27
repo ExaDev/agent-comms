@@ -725,8 +725,8 @@ impl NativeMeshNode {
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
-                // Every node announces itself to its direct peers once in this interval.
-                machine_relay_wait: Duration::from_millis(config.presence_readvertise_interval_ms),
+                // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it.
+                machine_relay_wait: Duration::from_millis(config.hub_link_poll_interval_ms),
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
                 hub_reconnect_max_delay_ms: config.hub_reconnect_max_delay_ms,
                 hub_link_poll_interval_ms: config.hub_link_poll_interval_ms,
