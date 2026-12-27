@@ -101,6 +101,7 @@ pub struct MeshNode {
     pub options: MeshNodeOptions,
 
     initialised: bool,
+    port_join_finished: bool,
     shut_down: bool,
     transport_attached: bool,
     identity_attached: bool,
@@ -192,6 +193,7 @@ impl MeshNode {
             started_at,
             options,
             initialised: false,
+            port_join_finished: false,
             shut_down: false,
             transport_attached: false,
             identity_attached: false,
@@ -580,12 +582,27 @@ impl MeshNode {
         self.transport_data_port = data_port;
         let info = self.self_peer_info(data_port);
         self.peer_info.set(self.peer_id.clone(), info);
-        vec![MeshEffect::ConnectToCoordinator {
+        vec![self.connect_to_coordinator_effect()]
+    }
+
+    fn connect_to_coordinator_effect(&self) -> MeshEffect {
+        MeshEffect::ConnectToCoordinator {
             host: COORDINATOR_HOST.to_owned(),
             port: self.options.coordinator_port,
             peer_id: self.peer_id.clone(),
-            data_port,
-        }]
+            data_port: self.transport_data_port,
+        }
+    }
+
+    /// Dials the well-known port again when this node neither listens on it nor has a session with
+    /// whoever does, as `has_coordinator_connection` reports. A node without first contact has no
+    /// other way to find a mesh it missed at startup, or one that formed around a new listener.
+    pub fn rejoin_coordinator(&mut self, has_coordinator_connection: bool) -> Vec<MeshEffect> {
+        self.transport_has_coordinator_connection = has_coordinator_connection;
+        if !self.port_join_finished || self.shut_down || self.connected() {
+            return Vec::new();
+        }
+        vec![self.connect_to_coordinator_effect()]
     }
 
     /// Handles the outcome of attempting to connect to the well-known coordinator port.
@@ -612,14 +629,22 @@ impl MeshNode {
         match result {
             Ok(()) => {
                 self.transport_is_coordinator = true;
-                self.claim_while_alone(&mut effects)?;
+                self.claim_while_alone(
+                    plan_claim_while_alone(self.options.first_contact_port.is_some()),
+                    &mut effects,
+                )?;
             }
             Err((code, message)) => {
+                self.transport_is_coordinator = false;
                 match plan_join_bind_error(self.options.coordinator_port, code, message) {
                     JoinBindErrorPlan::Rethrow => return Err(message.to_owned()),
+                    // The first attempt reported this and started the wait for a claim; starting it
+                    // again would keep putting the claim off.
+                    JoinBindErrorPlan::ReportAndClaim { .. } if self.port_join_finished => {}
                     JoinBindErrorPlan::ReportAndClaim { message: formatted } => {
                         effects.push(MeshEffect::ReportError(formatted));
-                        self.claim_while_alone(&mut effects)?;
+                        // Something holds the port, so its mesh may yet be reached by dialling again.
+                        self.claim_while_alone(ClaimWhileAlonePlan::ClaimAfterWait, &mut effects)?;
                     }
                 }
             }
@@ -628,7 +653,11 @@ impl MeshNode {
         Ok(effects)
     }
 
-    fn finish_startup_after_port_join(&self) -> Vec<MeshEffect> {
+    /// Runs the last startup steps once, whichever attempt to join the port came first.
+    fn finish_startup_after_port_join(&mut self) -> Vec<MeshEffect> {
+        if std::mem::replace(&mut self.port_join_finished, true) {
+            return Vec::new();
+        }
         let mut effects = vec![MeshEffect::UnrefListeners];
         if let Some(port) = self.options.first_contact_port {
             effects.push(MeshEffect::StartFirstContact { port });
@@ -636,8 +665,12 @@ impl MeshNode {
         effects
     }
 
-    fn claim_while_alone(&mut self, effects: &mut Vec<MeshEffect>) -> Result<(), String> {
-        match plan_claim_while_alone(self.options.first_contact_port.is_some()) {
+    fn claim_while_alone(
+        &mut self,
+        plan: ClaimWhileAlonePlan,
+        effects: &mut Vec<MeshEffect>,
+    ) -> Result<(), String> {
+        match plan {
             ClaimWhileAlonePlan::ClaimNow => {
                 if let Some(frame) = self.coordinator_role.claim_if_vacant(&self.peer_id)? {
                     effects.push(MeshEffect::BroadcastCoordinatorClaim(frame));

@@ -136,6 +136,9 @@ const COORDINATOR_HOST: &str = "127.0.0.1";
 /// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.x and earlier) sends state only to whoever dials its data server.
 const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
+/// How long a node that belongs to no coordinator waits before it dials the well-known port again.
+/// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
+const COORDINATOR_REJOIN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Metadata describing where an incoming room-verb request arrived from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -351,6 +354,7 @@ pub(super) struct CoreState {
     mark_read_timers: HashMap<u64, AbortHandle>,
     stale_probe_timer: Option<AbortHandle>,
     gossip_timer: Option<AbortHandle>,
+    rejoin_timer: Option<AbortHandle>,
     /// The hub session last announced to, and what it was told.
     hub_announcement: (Weak<Session>, HubAnnouncement),
     first_contact: Option<FirstContact>,
@@ -453,6 +457,9 @@ impl Drop for CoreState {
         if let Some(abort) = self.gossip_timer.take() {
             abort.abort();
         }
+        if let Some(abort) = self.rejoin_timer.take() {
+            abort.abort();
+        }
         drop(self.first_contact.take());
     }
 }
@@ -525,6 +532,7 @@ impl NativeMeshNode {
             mark_read_timers: HashMap::new(),
             stale_probe_timer: None,
             gossip_timer: None,
+            rejoin_timer: None,
             hub_announcement: (Weak::new(), HubAnnouncement::default()),
             first_contact: None,
             next_pending_join_seq: 1,
@@ -759,7 +767,9 @@ impl NativeMeshNode {
             checker.start();
         }
         self.start_gossip_timer_if_enabled();
-        self.execute_effects(effects).await
+        self.execute_effects(effects).await?;
+        self.start_rejoin_timer();
+        Ok(())
     }
 
     /// Shuts down the mesh node cleanly, announcing agent offline status, handing off the
@@ -772,6 +782,9 @@ impl NativeMeshNode {
         let effects = {
             let mut state = self.lock_state();
             if let Some(abort) = state.gossip_timer.take() {
+                abort.abort();
+            }
+            if let Some(abort) = state.rejoin_timer.take() {
                 abort.abort();
             }
             if let Some((_, abort)) = state.claim_wait_timer.take() {
@@ -4310,6 +4323,34 @@ impl NativeMeshNode {
         let mut state = self.lock_state();
         if let Some(prev) = state.gossip_timer.replace(handle.abort_handle()) {
             prev.abort();
+        }
+    }
+
+    /// Keeps this node in the machine's mesh for as long as it runs: see
+    /// [`MeshNode::rejoin_coordinator`].
+    fn start_rejoin_timer(&self) {
+        let me = self.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(COORDINATOR_REJOIN_INTERVAL).await;
+                let effects = {
+                    let mut state = me.lock_state();
+                    if state.node.is_shut_down() {
+                        break;
+                    }
+                    let has_connection = state.coordinator_session_id.is_some();
+                    state.node.rejoin_coordinator(has_connection)
+                };
+                if let Err(err) = me.execute_effects(effects).await {
+                    me.emit_error(&err);
+                }
+            }
+        });
+        let mut state = self.lock_state();
+        if state.node.is_shut_down() {
+            handle.abort();
+        } else {
+            state.rejoin_timer = Some(handle.abort_handle());
         }
     }
 
