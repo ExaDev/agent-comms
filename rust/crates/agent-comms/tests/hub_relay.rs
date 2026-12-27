@@ -5,6 +5,7 @@
 //! membership-proof admission over hub gossip.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1307,6 +1308,251 @@ async fn relayed_store_behind_coordinator_and_remote_peer_communicate_with_own_i
     a2.shutdown().await;
     a1.shutdown().await;
     b1.shutdown().await;
+    public_hub.stop().await;
+}
+
+/// A way to the public hub that can be cut. A dial made while it is cut is counted and dropped.
+struct CuttableHubLink {
+    url: String,
+    dials: Arc<AtomicUsize>,
+    open: watch::Sender<bool>,
+}
+
+impl CuttableHubLink {
+    async fn to(hub_port: u16) -> Self {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (open, is_open) = watch::channel(true);
+        let counted = Arc::clone(&dials);
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut is_open = is_open.clone();
+                tokio::spawn(async move {
+                    if !*is_open.borrow_and_update() {
+                        return;
+                    }
+                    let Ok(mut outbound) = TcpStream::connect((LOOPBACK, hub_port)).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = is_open.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://{LOOPBACK}:{port}/"),
+            dials,
+            open,
+        }
+    }
+
+    fn dials(&self) -> usize {
+        self.dials.load(Ordering::SeqCst)
+    }
+
+    fn set_open(&self, open: bool) {
+        self.open.send_replace(open);
+    }
+}
+
+/// A node that answers `custom.echo` and reaches the public hub over `hub_url`.
+fn make_echo_node(coordinator_port: u16, hub_url: &str) -> (NativeMeshNode, String) {
+    let identity = generate_identity(&StdHost::new()).expect("generate_identity");
+    let hex = hex_encode_lower(&identity.device_id);
+    let mut cfg = NativeMeshConfig::new(identity);
+    cfg.node_options = MeshNodeOptions {
+        coordinator_port,
+        coordinator_claim_wait_ms: 150,
+        pending_connection_timeout_ms: 1_000,
+        hub_url: Some(hub_url.to_owned()),
+        ..MeshNodeOptions::default()
+    };
+    cfg.relay_listen_host = LOOPBACK.to_owned();
+    cfg.presence_readvertise_interval_ms = FAST_GOSSIP_INTERVAL_MS;
+    cfg.enable_gossip_interval = true;
+    cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
+    let mut callbacks = NativeMeshCallbacks::default();
+    callbacks.room_verb_handlers.insert(
+        "custom.echo".to_owned(),
+        Arc::new(TestEchoHandler {
+            observed_origin: Arc::new(Mutex::new(None)),
+        }),
+    );
+    let node = NativeMeshNode::new(cfg, callbacks).expect("NativeMeshNode::new");
+    (node, hex)
+}
+
+/// Whether `to` answers a request of `from`.
+async fn echoes(from: &NativeMeshNode, to: &str) -> bool {
+    let mut params = CanonicalMap::new();
+    let _ = params.insert("verb".to_owned(), CborValue::Text("custom.echo".to_owned()));
+    let _ = params.insert("echo".to_owned(), CborValue::Text("still there".to_owned()));
+    let outcome = from
+        .send_room_request(
+            to,
+            ManageCommand {
+                verb: CapabilityVerb("room:send".to_owned()),
+                params: ManageParams::Json(params),
+            },
+            CapabilityScope {
+                kind: "room".to_owned(),
+                path: None,
+            },
+            None,
+        )
+        .await;
+    matches!(outcome, ManageOutcome::Ok(_))
+}
+
+async fn start_public_hub() -> Arc<RelayServer> {
+    let (hub_id, _, _) = wire_id(&StdHost::new());
+    RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start public hub")
+}
+
+/// Cuts one machine off the public hub, the remote device too when `remote_is_cut`, and checks that only the machine's coordinator redials and that requests pass both ways afterwards.
+async fn a_hub_outage_is_waited_out_behind_the_machine_relay(remote_is_cut: bool) {
+    let public_hub = start_public_hub().await;
+    let coordinator_link = CuttableHubLink::to(public_hub.port()).await;
+    let sibling_link = CuttableHubLink::to(public_hub.port()).await;
+    let remote_link = CuttableHubLink::to(public_hub.port()).await;
+
+    let machine_port = free_port().await;
+    let (coordinator, _) = make_echo_node(machine_port, &coordinator_link.url);
+    let (second, second_id) = make_echo_node(machine_port, &sibling_link.url);
+    let (third, third_id) = make_echo_node(machine_port, &sibling_link.url);
+    let (remote, remote_id) = make_echo_node(free_port().await, &remote_link.url);
+
+    let machine = [
+        (&coordinator, "coordinator"),
+        (&second, "second"),
+        (&third, "third"),
+    ];
+    for (pid, (node, name)) in (4401_u32..).zip(machine) {
+        node.init().await.expect("init");
+        register_visible(node, name, f64::from(pid)).await;
+        node.add_trusted_gateway(&remote_id).await.expect("trust");
+    }
+    remote.init().await.expect("init remote");
+    register_visible(&remote, "remote", 4404.0).await;
+    for id in [&second_id, &third_id] {
+        remote.add_trusted_gateway(id).await.expect("remote trust");
+    }
+
+    wait_until(
+        || async {
+            coordinator.relay_routable_client_count() == 2
+                && public_hub.connection_count() == 2
+                && echoes(&second, &remote_id).await
+                && echoes(&remote, &second_id).await
+                && echoes(&remote, &third_id).await
+        },
+        "both siblings reach the remote device through the coordinator's relay",
+    )
+    .await;
+
+    let offer = coordinator.relay_offer();
+    let sibling_dials = sibling_link.dials();
+    let coordinator_dials = coordinator_link.dials();
+    coordinator_link.set_open(false);
+    sibling_link.set_open(false);
+    remote_link.set_open(!remote_is_cut);
+    wait_until(
+        || async { coordinator_link.dials() >= coordinator_dials + 2 },
+        "the coordinator redials the hub it lost",
+    )
+    .await;
+
+    assert!(!coordinator.hub_is_connected());
+    assert_eq!(coordinator.relay_offer(), offer, "the relay keeps serving");
+    assert_eq!(coordinator.relay_routable_client_count(), 2);
+    assert_eq!(
+        sibling_link.dials(),
+        sibling_dials,
+        "no sibling dials the hub"
+    );
+
+    for link in [&coordinator_link, &sibling_link, &remote_link] {
+        link.set_open(true);
+    }
+    wait_until(
+        || async {
+            echoes(&second, &remote_id).await
+                && echoes(&third, &remote_id).await
+                && echoes(&remote, &second_id).await
+                && echoes(&remote, &third_id).await
+        },
+        "requests pass both ways again once the hub is back",
+    )
+    .await;
+    assert_eq!(coordinator.relay_offer(), offer);
+    assert_eq!(sibling_link.dials(), sibling_dials);
+
+    for node in [&second, &third, &coordinator, &remote] {
+        node.shutdown().await;
+    }
+    public_hub.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_coordinator_redials_when_its_machine_loses_the_hub() {
+    a_hub_outage_is_waited_out_behind_the_machine_relay(false).await;
+}
+
+#[tokio::test]
+async fn only_the_coordinator_redials_when_every_machine_loses_the_hub() {
+    a_hub_outage_is_waited_out_behind_the_machine_relay(true).await;
+}
+
+#[tokio::test]
+async fn a_coordinator_that_wants_no_hub_session_offers_no_relay() {
+    let public_hub = start_public_hub().await;
+    let hub_url = public_hub.addresses()[0].clone();
+    let port = free_port().await;
+    let (coordinator, _) = make_echo_node(port, &hub_url);
+    let (sibling, _) = make_echo_node(port, &hub_url);
+    coordinator.init().await.expect("init coordinator");
+    register_visible(&coordinator, "coordinator", 4501.0).await;
+    sibling.init().await.expect("init sibling");
+    register_visible(&sibling, "sibling", 4502.0).await;
+    sibling
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust");
+
+    wait_until(
+        || async { sibling.hub_is_connected() && public_hub.connection_count() == 1 },
+        "the sibling reaches the public hub itself",
+    )
+    .await;
+    assert!(coordinator.holds_coordinator_role());
+    assert!(coordinator.relay_offer().is_none());
+
+    // Once it trusts a device the coordinator wants the hub, and the sibling moves behind it.
+    coordinator
+        .add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+        .await
+        .expect("trust");
+    wait_until(
+        || async {
+            coordinator.relay_routable_client_count() == 1 && public_hub.connection_count() == 1
+        },
+        "the sibling moves onto the coordinator's relay",
+    )
+    .await;
+
+    sibling.shutdown().await;
+    coordinator.shutdown().await;
     public_hub.stop().await;
 }
 
