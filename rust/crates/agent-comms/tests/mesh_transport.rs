@@ -335,6 +335,50 @@ async fn coordinator_crash_elects_lowest_device_id_and_graceful_handover_rebinds
     c.shutdown().await;
 }
 
+/// Nodes without first contact have only the well-known port to find each other by.
+#[tokio::test]
+async fn a_node_that_missed_the_coordinator_at_start_joins_it_later() {
+    let coord_port = free_port().await;
+    let blocker = TcpListener::bind(("127.0.0.1", coord_port))
+        .await
+        .expect("bind blocker");
+    let silent = tokio::spawn(async move {
+        while let Ok((stream, _)) = blocker.accept().await {
+            drop(stream);
+        }
+    });
+    let ev_late = Arc::new(RecordedEvents::default());
+    let ev_first = Arc::new(RecordedEvents::default());
+    let (late, id_late) = make_node(coord_port, &ev_late);
+    late.init().await.expect("init late");
+    assert!(!late.is_coordinator());
+    wait_until(|| late.holds_coordinator_role(), "a node alone claims").await;
+
+    silent.abort();
+    let _ = silent.await;
+    let (first, id_first) = make_node(coord_port, &ev_first);
+    first.init().await.expect("init first");
+
+    wait_until(
+        || {
+            let holder = first.coordinator_claim().map(|cl| cl.holder);
+            holder.is_some()
+                && holder == late.coordinator_claim().map(|cl| cl.holder)
+                && (first.is_coordinator() != late.is_coordinator())
+        },
+        "both nodes follow one holder",
+    )
+    .await;
+    assert_ne!(
+        first.holds_coordinator_role(),
+        late.holds_coordinator_role(),
+        "{id_first} and {id_late} both hold the role"
+    );
+
+    first.shutdown().await;
+    late.shutdown().await;
+}
+
 #[tokio::test]
 async fn retry_bind_on_addr_in_use_succeeds_when_port_releases_in_time() {
     let port = free_port().await;
