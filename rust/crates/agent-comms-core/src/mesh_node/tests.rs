@@ -252,6 +252,17 @@ fn init_connect_vs_bind_eaddrinuse_claim_wait_and_idempotency() {
     assert!(eaddr.contains(&MeshEffect::UnrefListeners));
     assert!(eaddr.contains(&MeshEffect::StartFirstContact { port: 19877 }));
 
+    // Until it belongs to a coordinator it dials the port again, and a port still in use changes nothing.
+    assert_eq!(node.rejoin_coordinator(false), started_fx);
+    assert!(
+        node.on_become_coordinator_result(Err((
+            Some("EADDRINUSE"),
+            "listen EADDRINUSE: address already in use",
+        )))
+        .expect("still in use")
+        .is_empty()
+    );
+
     // When claim wait fires alone, node claims coordinator role.
     let claim_fx = node.on_claim_wait_timer(1);
     assert!(node.holds_coordinator_role());
@@ -261,6 +272,18 @@ fn init_connect_vs_bind_eaddrinuse_claim_wait_and_idempotency() {
             .any(|fx| matches!(fx, MeshEffect::BroadcastCoordinatorClaim(_)))
     );
     assert!(claim_fx.contains(&MeshEffect::CoordinatorRoleChanged(true)));
+
+    // Holding the role is not being in a mesh, so it keeps dialling until it has a session or the port.
+    assert_eq!(node.rejoin_coordinator(false), started_fx);
+    assert!(node.on_connect_to_coordinator_result(true).is_empty());
+    assert!(node.rejoin_coordinator(true).is_empty());
+    assert_eq!(node.rejoin_coordinator(false), started_fx);
+    assert!(
+        node.on_become_coordinator_result(Ok(()))
+            .expect("bind")
+            .is_empty()
+    );
+    assert!(node.rejoin_coordinator(false).is_empty());
 
     // Non-EADDRINUSE error rethrows.
     let mut node2 = MeshNode::new(&host, MeshNodeOptions::default()).expect("node2");
