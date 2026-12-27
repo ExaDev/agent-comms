@@ -1356,3 +1356,224 @@ async fn a_fronted_session_is_admitted_by_a_machine_that_trusts_only_this_one() 
     far.shutdown().await;
     hub.stop().await;
 }
+
+/// Enough sessions that some have a lower and some a higher device id than the relay holder, since only the lower id of a pair dials.
+const FRONTED_SESSIONS: usize = 5;
+
+/// One machine whose coordinator serves the default front and holds an uplink to a public hub.
+struct FrontedMachine {
+    tmp: TempDirGuard,
+    hub: Arc<RelayServer>,
+    coord: NativeMeshNode,
+    front: agent_comms::cc_peer::DefaultCcPeerFrontHandle,
+}
+
+impl FrontedMachine {
+    async fn start(tag: &str) -> Self {
+        let tmp = TempDirGuard::new(tag);
+        for name in ["h", "s", "d", "coord-cwd"] {
+            std::fs::create_dir_all(tmp.path().join(name)).unwrap();
+        }
+        let text = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        let hub_identity = generate_identity(&StdHost::new()).expect("hub identity");
+        let hub = RelayServer::start(RelayServerOptions::new(
+            "127.0.0.1",
+            Arc::new(hub_identity.to_wire_mesh_identity().expect("hub key")),
+            Arc::new(|_| true),
+            Arc::new(|_| {}),
+        ))
+        .await
+        .expect("start hub");
+        let hub_url = hub.addresses()[0].clone();
+
+        let port = free_tcp_port();
+        let coord = create_bridge_mesh(
+            &IdentitySlot {
+                harness: "mcp".to_owned(),
+                cwd: text("coord-cwd"),
+                dir: None,
+                data_dir: Some(text("d")),
+                agent_session_id: None,
+                stream_id: None,
+            },
+            BridgeMeshOptions {
+                coordinator_port: Some(port),
+                hub_url: BridgeHubUrl::Custom(hub_url.clone()),
+                first_contact_port: BridgeFirstContactPort::Disabled,
+                // A session hears of the relay at the next of these ticks.
+                presence_readvertise_interval_ms: Some(300),
+                enable_version_check: false,
+                ..BridgeMeshOptions::default()
+            },
+        )
+        .expect("coordinator bridge")
+        .node
+        .clone();
+        coord.init().await.expect("init coordinator");
+        // A node without an agent, or on a machine that trusts nobody elsewhere, wants no hub session and so serves no relay.
+        coord
+            .register_agent(&RegisterAgentInput {
+                name: "coordinator".to_owned(),
+                harness: "mcp".to_owned(),
+                cwd: text("coord-cwd"),
+                pid: f64::from(std::process::id()),
+                visibility: Visibility::Visible,
+                tags: Vec::new(),
+            })
+            .await
+            .expect("register the coordinator's agent");
+        coord
+            .add_trusted_gateway_machine(&hex_encode_lower(&hub_identity.device_id))
+            .await
+            .expect("this machine trusts another");
+        wait_until(
+            || async { coord.holds_coordinator_role() && coord.relay_offer().is_some() },
+            "coordinator wins the role and serves its relay",
+        )
+        .await;
+        let front = wire_default_cc_peer_front(
+            &coord,
+            DefaultCcPeerFrontOptions {
+                coordinator_port: port,
+                hub_url: Some(hub_url),
+                poll_interval_ms: 80,
+                cc_peer_path_config: PathConfig {
+                    home_dir: Some(text("h")),
+                    socket_dir: Some(text("s")),
+                },
+                data_dir: Some(text("d")),
+                worker_exe: Some(worker_bin()),
+                peer: None,
+                peer_name: CC_PEER_FRONT_PEER_NAME.to_owned(),
+                alias_pool: None,
+                exclude_session: None,
+                on_error: None,
+            },
+        );
+        Self {
+            tmp,
+            hub,
+            coord,
+            front,
+        }
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.tmp.path().join(name).to_string_lossy().into_owned()
+    }
+
+    fn session(&self, folder: &str, name: &str) -> SimulatedClaudeSession {
+        std::fs::create_dir_all(self.tmp.path().join(folder)).unwrap();
+        SimulatedClaudeSession::start(
+            &self.text("h"),
+            &self.text("s"),
+            &self.text(folder),
+            Some(name),
+        )
+    }
+
+    /// Agent id of each session the coordinator lists as online, by session name.
+    fn online_agent_ids(&self) -> std::collections::BTreeMap<String, String> {
+        self.coord
+            .list_agents(self.coord.peer_id())
+            .into_iter()
+            .filter(|agent| {
+                agent.id != self.coord.peer_id()
+                    && agent.status != agent_comms_types::AgentStatus::Offline
+            })
+            .map(|agent| (agent.name, agent.id))
+            .collect()
+    }
+
+    /// Device id the identity file of `folder` holds.
+    fn folder_id(&self, folder: &str) -> String {
+        let slot = compute_front_slot(&self.text(folder), Some(&self.text("d")));
+        let identity = agent_comms_core::identity_store::load_identity_for_front(
+            &mut SlotStore::new(),
+            &StdHost::new(),
+            &slot,
+        )
+        .expect("folder identity");
+        hex_encode_lower(&identity.device_id)
+    }
+
+    /// Waits until each of `sessions` is an agent of its own that reaches the hub only through the coordinator's relay.
+    async fn settles_behind_one_uplink(&self, sessions: usize) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            let agents = self.online_agent_ids().len();
+            let relayed = self.coord.relay_routable_client_count();
+            let uplinks = self.hub.connection_count();
+            if (agents, relayed, uplinks) == (sessions, sessions, 1) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "want {sessions} agents, {sessions} relay clients and 1 hub connection, got {agents}, {relayed} and {uplinks}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn stop(self) {
+        self.front.stop().await;
+        self.coord.shutdown().await;
+        self.hub.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn fronted_sessions_in_folders_of_their_own_share_one_hub_connection() {
+    let machine = FrontedMachine::start("own").await;
+    let _sessions: Vec<_> = (0..FRONTED_SESSIONS)
+        .map(|i| machine.session(&format!("cwd-{i}"), &format!("claude-{i}")))
+        .collect();
+    machine.settles_behind_one_uplink(FRONTED_SESSIONS).await;
+    machine.stop().await;
+}
+
+#[tokio::test]
+async fn fronted_sessions_in_one_folder_are_separate_agents_and_share_one_hub_connection() {
+    let machine = FrontedMachine::start("same").await;
+    let _sessions: Vec<_> = (0..FRONTED_SESSIONS)
+        .map(|i| machine.session("cwd", &format!("claude-{i}")))
+        .collect();
+    machine.settles_behind_one_uplink(FRONTED_SESSIONS).await;
+
+    let ids: std::collections::BTreeSet<String> =
+        machine.online_agent_ids().into_values().collect();
+    assert_eq!(ids.len(), FRONTED_SESSIONS, "each session has its own id");
+    assert!(
+        ids.contains(&machine.folder_id("cwd")),
+        "one session keeps the identity the folder already had"
+    );
+    machine.stop().await;
+}
+
+#[tokio::test]
+async fn the_identity_of_a_folder_passes_to_the_oldest_session_left_in_it() {
+    let machine = FrontedMachine::start("pass").await;
+    let mut sessions = Vec::new();
+    for name in ["oldest", "middle", "newest"] {
+        sessions.push(machine.session("cwd", name));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    machine.settles_behind_one_uplink(3).await;
+    let folder_id = machine.folder_id("cwd");
+    let before = machine.online_agent_ids();
+    assert_eq!(before.get("oldest"), Some(&folder_id));
+
+    sessions.remove(0).stop();
+    wait_until(
+        || async { machine.online_agent_ids().get("middle") == Some(&folder_id) },
+        "the oldest session left takes the identity of the folder",
+    )
+    .await;
+    machine.settles_behind_one_uplink(2).await;
+    assert_eq!(
+        machine.online_agent_ids().get("newest"),
+        before.get("newest"),
+        "a session that is not next in line keeps its own identity"
+    );
+    machine.stop().await;
+}
