@@ -2,7 +2,10 @@
 //! establishment, state sync convergence, quarantine gate, listener policies,
 //! coordinator election & crash handover, dial dedup, and presence gossip dedup.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+#[path = "common/ports.rs"]
+mod ports;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +40,8 @@ use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageP
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::CanonicalMap;
+
+use ports::port_no_system_hands_out;
 
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -377,20 +382,6 @@ async fn a_node_that_missed_the_coordinator_at_start_joins_it_later() {
 
     first.shutdown().await;
     late.shutdown().await;
-}
-
-/// A free port below the ranges Linux, macOS and Windows give to a listener on port 0. A coordinator port from those could go to the data server of another mesh before the coordinator binds it, and the two meshes would then be one.
-fn port_no_system_hands_out() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const FIRST: u16 = 20_000;
-    const PORTS: u16 = 10_000;
-    let start = u16::try_from(std::process::id() % u32::from(PORTS)).expect("below PORTS");
-    loop {
-        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 /// The coordinator leaves right after the last node has joined it, when two survivors may not have heard of each other. Whether they have is up to timing, so several meshes try.

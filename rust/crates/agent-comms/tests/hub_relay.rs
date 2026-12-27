@@ -4,6 +4,9 @@
 //! exclusion, `RelayRole` + `NativeMeshNode` uplink/failover/forwarding, and principal
 //! membership-proof admission over hub gossip.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +52,8 @@ use wire_mesh_wire::transport::{
 };
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{Frame, decode_frame, encode_frame};
+
+use ports::port_no_system_hands_out;
 
 const TEST_TIMEOUT_SECS: u64 = 15;
 const SHORT_REQUEST_TIMEOUT_MS: u64 = 250;
@@ -934,7 +939,7 @@ async fn hub_link_excludes_failed_preferred_url_and_backs_off_then_recovers() {
 
     // Part B: Real NativeMeshNode against an unreachable port returns immediately from join_hub,
     // reports error, backs off, and recovers once a RelayServer comes up on that port.
-    let closed_port = free_port().await;
+    let closed_port = port_no_system_hands_out();
     let hub_url = format!("ws://127.0.0.1:{closed_port}/");
     let errs = Arc::new(Mutex::new(Vec::<String>::new()));
     let (node, _) = make_node_with(free_port().await, &errs, |cfg| {
