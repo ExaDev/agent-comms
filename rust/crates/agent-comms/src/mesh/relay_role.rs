@@ -643,6 +643,42 @@ mod tests {
     }
 
     #[test]
+    fn a_node_whose_machine_relay_failed_once_does_not_turn_to_the_public_hub() {
+        let relay = "ws://127.0.0.1:36937/".to_owned();
+        let coordinator = "11".repeat(32);
+        let advert = serde_json::json!({
+            agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY: [relay.clone()]
+        });
+        let wait = Duration::from_millis(20);
+        let role = RelayRole::new(RelayRoleDeps {
+            listen_host: "127.0.0.1".to_owned(),
+            own_device_hex: "00".repeat(32),
+            wire_identity: Arc::new(DummyIdentity::new()),
+            known_adverts: Arc::new(move || vec![(coordinator.clone(), advert.clone())]),
+            is_machine_local: Arc::new(|_| true),
+            is_reachable: Arc::new(|_| true),
+            readvertise: Arc::new(|| {}),
+            on_error: Arc::new(|_| {}),
+            local_networks: None,
+            machine_relay_wait: wait,
+            hub_reconnect_initial_delay_ms: 50,
+            hub_reconnect_max_delay_ms: 60_000,
+            hub_link_poll_interval_ms: 50,
+            relay_request_timeout_ms: 500,
+            relay_admission_timeout_ms: 500,
+        });
+        let public_hub = "wss://mesh.example.com/";
+        let failed = HashSet::from([relay]);
+        assert_eq!(role.select_url(public_hub, &failed), None);
+        std::thread::sleep(2 * wait);
+        // The coordinator still offers its relay.
+        assert_ne!(
+            role.select_url(public_hub, &failed).as_deref(),
+            Some(public_hub)
+        );
+    }
+
+    #[test]
     fn parses_linux_fib_trie_local_subnets() {
         let sample = "\
 Main:
