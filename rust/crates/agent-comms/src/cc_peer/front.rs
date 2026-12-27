@@ -22,8 +22,10 @@ use agent_comms_core::cc_peer_bridge::{
     select_sessions_to_front,
 };
 use agent_comms_core::host::Host as _;
+use agent_comms_core::identity::generate_identity;
 use agent_comms_core::identity_store::{SlotStore, load_identity_for_front, probe_slot_owner};
 use agent_comms_core::mesh_node::{DEFAULT_COORDINATOR_PORT, MeshNodeOptions};
+use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::tool::CommsContext;
 use agent_comms_types::{CommsAction, DeliveryEvent, RoomType, Visibility};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -102,7 +104,15 @@ struct FrontedSessionRecord {
     messaging_socket_path: String,
     agent_id: String,
     room_id: String,
+    /// Device id of the identity its folder's slot file holds, whether or not `node` runs with it.
+    folder_device_id: String,
     node: NativeMeshNode,
+}
+
+impl FrontedSessionRecord {
+    fn holds_folder_identity(&self) -> bool {
+        self.node.peer_id() == self.folder_device_id
+    }
 }
 
 struct FrontInner {
@@ -519,6 +529,8 @@ async fn poll_tick(inner: &Arc<FrontInner>) {
             selected_entries.push(entry.clone());
         }
     }
+    // Attach order decides which session of a folder runs with the folder's identity, so the oldest comes first whichever bridge serves the front.
+    selected_entries.sort_by_key(|entry| (entry.started_at, entry.pid));
 
     let roster_pids: HashSet<u32> = roster.iter().map(|e| e.pid).collect();
     let selected_pids: HashSet<u32> = selected_entries.iter().map(|e| e.pid).collect();
@@ -539,6 +551,9 @@ async fn poll_tick(inner: &Arc<FrontInner>) {
         detached
     };
     for rec in to_detach {
+        detach_fronted_record(inner, &rec).await;
+    }
+    for rec in take_heirs_of_folder_identities(inner, &selected_entries) {
         detach_fronted_record(inner, &rec).await;
     }
 
@@ -586,6 +601,31 @@ async fn poll_tick(inner: &Arc<FrontInner>) {
     }
 }
 
+/// Removes, for each folder whose identity no fronted session runs with, the first of `entries` that is fronted from it, so that this tick attaches that session again with the folder's identity.
+///
+/// Mail and grants addressed to the folder's identity would otherwise reach nobody while a session is still open there.
+fn take_heirs_of_folder_identities(
+    inner: &FrontInner,
+    entries: &[RegistryEntry],
+) -> Vec<Arc<FrontedSessionRecord>> {
+    let mut fronted = inner.fronted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held: HashSet<String> = fronted
+        .values()
+        .filter(|rec| rec.holds_folder_identity())
+        .map(|rec| rec.folder_device_id.clone())
+        .collect();
+    let mut heirs = Vec::new();
+    for entry in entries {
+        let is_heir = fronted
+            .get(&entry.pid)
+            .is_some_and(|rec| held.insert(rec.folder_device_id.clone()));
+        if is_heir && let Some(rec) = fronted.remove(&entry.pid) {
+            heirs.push(rec);
+        }
+    }
+    heirs
+}
+
 async fn attach_session(
     inner: &Arc<FrontInner>,
     entry: &RegistryEntry,
@@ -594,14 +634,27 @@ async fn attach_session(
     let slot = compute_front_slot(&entry.cwd, inner.options.data_dir.as_deref());
     let host = StdHost::new();
     let mut slot_store = SlotStore::new();
-    let identity =
+    let folder_identity =
         load_identity_for_front(&mut slot_store, &host, &slot).map_err(|e| e.to_string())?;
+    let folder_device_id = hex_encode_lower(&folder_identity.device_id);
+    let folder_identity_in_use = inner
+        .fronted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|rec| rec.node.peer_id() == folder_device_id);
+    // Two nodes with one device id are one peer to everybody else, so only one session of a folder can run with the folder's identity.
+    let identity = if folder_identity_in_use {
+        generate_identity(&host).map_err(|e| e.message)?
+    } else {
+        folder_identity
+    };
 
     let node_options = MeshNodeOptions {
         coordinator_port: inner.options.coordinator_port,
         hub_url: inner.options.hub_url.clone(),
         first_contact_port: None,
-        slot: Some(slot),
+        slot: Some(slot.clone()),
         ..MeshNodeOptions::default()
     };
 
@@ -627,7 +680,11 @@ async fn attach_session(
     };
 
     let node = NativeMeshNode::new(cfg, callbacks)?;
-    match attach_session_inner(inner, &node, entry, peer).await {
+    if folder_identity_in_use {
+        // The slot file's room and group tokens are bound to the folder's key and belong to the session that runs with it.
+        node.mark_slot_ephemeral(&slot)?;
+    }
+    match attach_session_inner(inner, &node, entry, peer, folder_device_id).await {
         Ok(record) => Ok(record),
         Err(err) => {
             node.shutdown().await;
@@ -641,6 +698,7 @@ async fn attach_session_inner(
     node: &NativeMeshNode,
     entry: &RegistryEntry,
     peer: &Arc<dyn CcPeerClientPort>,
+    folder_device_id: String,
 ) -> Result<Arc<FrontedSessionRecord>, String> {
     node.init().await?;
 
@@ -711,6 +769,7 @@ async fn attach_session_inner(
         messaging_socket_path: entry.messaging_socket_path.clone(),
         agent_id: agent.id,
         room_id: room_plan.room_id,
+        folder_device_id,
         node: node.clone(),
     }))
 }
