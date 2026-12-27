@@ -1,0 +1,45 @@
+name: Apple silicon
+
+# CI cross-builds the arm64 macOS binary on an Intel machine, which cannot run it, because an Apple silicon runner is not reliably available and a release needs every binary. Its tests therefore live here, on a schedule, where no pull request or release waits for a runner, and a failure is a work item.
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+# A run that is still waiting for a machine when the next is due gives way to it.
+concurrency:
+  group: apple-silicon-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: Native tests (darwin-arm64)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the machine is Apple silicon
+        run: test "$(uname -m)" = arm64
+      - name: Install the pinned toolchain and target
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: darwin-arm64-aarch64-apple-darwin
+      - name: Test native binary crate
+        working-directory: rust
+        run: cargo test --locked -p agent-comms --target "$TARGET"
+      - name: Build stripped release binary
+        working-directory: rust
+        run: cargo run --locked -p xtask -- build-bin "$TARGET"
