@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.7 - 2026-12-27
+#### Bug Fixes
+- (**cc-peer**) give each fronted session in one folder its own identity - (3b53f16) - *Mearman*
+
+- - -
+
 ## v11.4.6 - 2026-12-27
 #### Bug Fixes
 - (**rooms**) let the owner say whether an invited device is a member - (e077e58) - *Mearman*
