@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.3 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) use the session a pair already has when its peer takes the port - (adc62a6) - *Mearman*
+- (**mesh**) keep the port a handover won while a rejoin was binding it - (99b9a86) - *Mearman*
+- (**mesh**) keep dialling the coordinator until a node belongs to one - (384120c) - *Mearman*
+- (**mesh**) share state over approval-gated links and retry state dials - (142bf4e) - *Mearman*
+- (**mesh**) still dial peers that share state only when dialled - (2911b03) - *Mearman*
+- (**mesh**) keep approved sessions open through shutdown - (9e946eb) - *Mearman*
+- (**mesh**) hold one connection per pair of bridges - (1aec043) - *Mearman*
+
+- - -
+
 ## v11.4.2 - 2026-12-27
 #### Bug Fixes
 - (**hub**) keep waiting for a hub that just failed when woken - (895afa2) - *Mearman*
