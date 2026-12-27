@@ -29,6 +29,7 @@ use agent_comms_core::identity_store::IdentitySlot;
 use agent_comms_core::membership_proof::mint_membership_proof;
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
+use agent_comms_core::request_timeouts::ROOM_REQUEST_TIMEOUT_MS;
 use agent_comms_core::room_lifecycle::mint_room_member_grant;
 use agent_comms_core::room_router::FRAME_VERB;
 use agent_comms_types::{AgentStatus, DeliveryEvent, RoomType, Visibility};
@@ -1487,15 +1488,31 @@ async fn a_hub_outage_is_waited_out_behind_the_machine_relay(remote_is_cut: bool
     }
     wait_until(
         || async {
-            echoes(&second, &remote_id).await
-                && echoes(&third, &remote_id).await
-                && echoes(&remote, &second_id).await
-                && echoes(&remote, &third_id).await
+            let renewed = coordinator
+                .relay_offer()
+                .and_then(|urls| urls.first().cloned());
+            coordinator.hub_is_connected()
+                && renewed.is_some()
+                && renewed != offer.as_ref().and_then(|urls| urls.first().cloned())
+                && second.hub_url() == renewed
+                && third.hub_url() == renewed
         },
-        "requests pass both ways again once the hub is back",
+        "the siblings renew their sessions on the relay once the hub is back",
     )
     .await;
-    assert_eq!(coordinator.relay_offer(), offer);
+    let recovered_by = Instant::now() + 2 * Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
+    while !(echoes(&second, &remote_id).await
+        && echoes(&third, &remote_id).await
+        && echoes(&remote, &second_id).await
+        && echoes(&remote, &third_id).await)
+    {
+        // One request may be sent before the hub has the renewed adverts, and is lost.
+        assert!(
+            Instant::now() < recovered_by,
+            "requests pass both ways again"
+        );
+        tokio::time::sleep(Duration::from_millis(FAST_GOSSIP_INTERVAL_MS)).await;
+    }
     assert_eq!(sibling_link.dials(), sibling_dials);
 
     for node in [&second, &third, &coordinator, &remote] {
