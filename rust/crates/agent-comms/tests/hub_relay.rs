@@ -1574,7 +1574,11 @@ async fn a_node_that_joins_a_machine_with_a_relay_never_dials_the_public_hub() {
         )
         .await;
     }
-    assert_eq!(coordinator.relay_routable_client_count(), 1);
+    wait_until(
+        || async { coordinator.relay_routable_client_count() == 1 },
+        "the sibling is behind the coordinator's relay",
+    )
+    .await;
     assert_eq!(sibling_link.dials(), 0);
 
     sibling.shutdown().await;
