@@ -287,7 +287,10 @@ impl HubSession {
         Ok(())
     }
 
-    fn clear_session_if_current(&self, session: &Arc<Session>) {
+    /// Ends `session` and forgets it if it is still the current one.
+    ///
+    /// The event loop also stops while the hub's connection is up, when the node shuts down. A session that is dropped without being closed keeps its receive task, and with it the connection.
+    async fn end_session(&self, session: &Arc<Session>) {
         let cleared = {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if guard
@@ -303,6 +306,7 @@ impl HubSession {
             let _ = act.alive_tx.send(false);
             act.wire.detach_uplink();
         }
+        let _ = session.close().await;
     }
 
     fn spawn_event_loop(
@@ -371,7 +375,7 @@ impl HubSession {
                     | SessionEvent::Bulk { .. } => {}
                 }
             }
-            me.clear_session_if_current(&session);
+            me.end_session(&session).await;
         });
     }
 
