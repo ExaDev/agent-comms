@@ -1015,7 +1015,7 @@ impl NativeMeshNode {
 
     /// Stores the token of an invitation and tells the agent of it.
     ///
-    /// Only the room's owner invites to it, and says whether it has this device as a member. If it does not, this device is not in the room until it joins, whatever a record of the room says.
+    /// Only the room's owner invites to it, and says whether it has this device as a member. If it does not, this device is not in the room until it joins, whatever a record of the room says. If it does, a device that is in the room stays in it, and one that never joined is still only invited: nobody else decides that this device joins a room.
     async fn handle_room_invite(
         &self,
         request: wire_mesh_core::domain::IncomingManageRequest,
@@ -1048,10 +1048,10 @@ impl NativeMeshNode {
             inv_json.as_ref(),
         );
         let token_data = token_data_from_cose_sign1(&ri.token);
-        let holder = match ri.extra.get(&INVITEE_IS_MEMBER_EXT_KEY.to_owned()) {
-            Some(CborValue::Bool(true)) => TokenHolder::Member,
-            _ => TokenHolder::Invited,
-        };
+        let owner_has_it_as_member = matches!(
+            ri.extra.get(&INVITEE_IS_MEMBER_EXT_KEY.to_owned()),
+            Some(CborValue::Bool(true))
+        );
 
         let effects = {
             let mut state = self.lock_state();
@@ -1059,6 +1059,17 @@ impl NativeMeshNode {
                 return manage_error("shutting_down", None);
             }
             let host = state.host.clone();
+            let takes_part = takes_part_in_room(
+                self.peer_id(),
+                &room_path,
+                state.node.delivery.rooms.get(&room_path),
+                state.node.room_token_holder(&host, &room_path),
+            );
+            let holder = if owner_has_it_as_member && takes_part {
+                TokenHolder::Member
+            } else {
+                TokenHolder::Invited
+            };
             match state
                 .node
                 .store_room_token_detailed(&host, &room_path, &token_data, holder)

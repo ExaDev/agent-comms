@@ -1,5 +1,8 @@
 //! Who may speak in a room over a relay once somebody has been removed or has restarted, and what a sender is told whose account is trusted but not yet proven.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,16 +20,17 @@ use agent_comms_core::identity_store::{
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_path::dm_room_path;
+use agent_comms_core::room_wire_extensions::INVITEE_IS_MEMBER_EXT_KEY;
 use agent_comms_core::wire_mesh_bridge::cose_sign1_from_token_data;
 use agent_comms_types::{DeliveryEvent, MessageDelivery, RoomType, Visibility};
-use tokio::net::TcpListener;
+use ports::port_no_system_hands_out;
 use wire_mesh_core::domain::IncomingManageRequest;
 use wire_mesh_core::domain::room_path::device_id_from_hex;
 use wire_mesh_core::ports::Identity;
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::room_params::{RoomInvite, RoomSend};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::CanonicalMap;
+use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 const LOOPBACK: &str = "127.0.0.1";
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,11 +38,6 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const NOBODY: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 type Deliveries = Arc<Mutex<Vec<DeliveryEvent>>>;
-
-async fn free_port() -> u16 {
-    let listener = TcpListener::bind((LOOPBACK, 0)).await.expect("bind");
-    listener.local_addr().expect("address").port()
-}
 
 async fn wait_until(mut holds: impl FnMut() -> bool, what: &str) {
     let deadline = Instant::now() + TEST_TIMEOUT;
@@ -164,6 +163,31 @@ async fn speak(
     from.send_room_request(to, command, scope, token).await
 }
 
+/// Sends `to` an invitation with a token `owner` made for it, which says that the owner has it as a member.
+async fn invite_as_member(
+    from: &NativeMeshNode,
+    owner: &NativeMeshNode,
+    to: &str,
+    room: &str,
+) -> ManageOutcome {
+    let token = owner.mint_room_member_token(room, to).await.expect("token");
+    let mut extra = CanonicalMap::new();
+    let _ = extra.insert(INVITEE_IS_MEMBER_EXT_KEY.to_owned(), CborValue::Bool(true));
+    let command = ManageCommand {
+        verb: CapabilityVerb("room:member".to_owned()),
+        params: ManageParams::RoomInvite(RoomInvite {
+            invitee: device_id_from_hex(to).expect("device"),
+            token: cose_sign1_from_token_data(&token),
+            extra,
+        }),
+    };
+    let scope = CapabilityScope {
+        kind: "room".to_owned(),
+        path: Some(room.to_owned()),
+    };
+    from.send_room_request(to, command, scope, None).await
+}
+
 fn refusal(outcome: &ManageOutcome) -> Option<&str> {
     match outcome {
         ManageOutcome::Error(error) => Some(&error.code),
@@ -227,7 +251,7 @@ async fn invitation(data: &DataDir) -> Invitation {
     let (relay, url) = open_relay().await;
     let identity = load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &data.slot())
         .expect("owner identity");
-    let mut owner_config = config(&identity, &url, free_port().await);
+    let mut owner_config = config(&identity, &url, port_no_system_hands_out());
     owner_config.node_options.slot = Some(data.slot());
     let (owner, _) = start(
         owner_config.clone(),
@@ -244,7 +268,7 @@ async fn invitation(data: &DataDir) -> Invitation {
         "room.invite".to_owned(),
         Arc::new(KeepToken(Arc::clone(&kept))),
     );
-    let member_config = config(&member_identity, &url, free_port().await);
+    let member_config = config(&member_identity, &url, port_no_system_hands_out());
     let (member, _) = start(member_config, callbacks, "member").await;
     owner.add_trusted_gateway(&member_id).await.expect("trust");
     member.add_trusted_gateway(&owner_id).await.expect("trust");
@@ -362,13 +386,13 @@ async fn an_invitation_ends_with_its_room() {
 async fn an_unanswered_invitation_is_still_one_after_a_restart() {
     let (relay, url) = open_relay().await;
     let (owner_identity, owner_id) = new_identity();
-    let owner_config = config(&owner_identity, &url, free_port().await);
+    let owner_config = config(&owner_identity, &url, port_no_system_hands_out());
     let (owner, _) = start(owner_config, NativeMeshCallbacks::default(), "owner").await;
     let data = DataDir::new("unanswered");
     let identity = load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &data.slot())
         .expect("invited identity");
     let id = hex_encode_lower(&identity.device_id);
-    let mut invited_config = config(&identity, &url, free_port().await);
+    let mut invited_config = config(&identity, &url, port_no_system_hands_out());
     invited_config.node_options.slot = Some(data.slot());
     owner.add_trusted_gateway(&id).await.expect("trust");
     let room = owner
@@ -399,8 +423,16 @@ async fn an_unanswered_invitation_is_still_one_after_a_restart() {
         refusal(&outcome).map(str::to_owned)
     };
     let refused = Some("unauthorized".to_owned());
+    let listed_as_member = |node: &NativeMeshNode| {
+        node.list_rooms(&id)
+            .iter()
+            .any(|listed| listed.id == room && listed.members.contains(&id))
+    };
 
     let invited = wake().await;
+    let outcome = invite_as_member(&owner, &owner, &id, &room).await;
+    assert_eq!(refusal(&outcome), None, "an invitation from the owner");
+    assert_eq!(hears(9).await, refused, "a member only by the owner's word");
     let invite = || owner.invite_to_room(&room, &id, &owner_id);
     invite().await.expect("invite");
     assert_eq!(hears(1).await, refused, "invited");
@@ -422,8 +454,10 @@ async fn an_unanswered_invitation_is_still_one_after_a_restart() {
         .expect("kick");
     invite().await.expect("invite");
     assert_eq!(hears(6).await, refused, "removed, then invited again");
+    assert!(!listed_as_member(&invited), "removed, then invited again");
     join(&owner, &invited, &room).await;
     assert_eq!(hears(7).await, None, "joined again");
+    assert!(listed_as_member(&invited), "joined again");
     owner
         .kick_from_room(&room, &id, &owner_id)
         .await
@@ -459,7 +493,7 @@ async fn an_invitation_to_a_room_made_again_does_not_make_a_member() {
         load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &member_data.slot())
             .expect("member identity");
     let id = hex_encode_lower(&identity.device_id);
-    let mut member_config = config(&identity, &relay_url, free_port().await);
+    let mut member_config = config(&identity, &relay_url, port_no_system_hands_out());
     member_config.node_options.slot = Some(member_data.slot());
     let (member, _) = start(member_config, NativeMeshCallbacks::default(), "again").await;
     owner.add_trusted_gateway(&id).await.expect("trust");
@@ -494,25 +528,8 @@ async fn an_invitation_to_a_room_made_again_does_not_make_a_member() {
     join(&owner, &member, &room).await;
     assert!(is_member(), "joined");
 
-    // A token as an invitation brings it, passed on by somebody who is not the owner.
-    let held = owner
-        .mint_room_member_token(&room, &id)
-        .await
-        .expect("token");
-    let passed_on = ManageCommand {
-        verb: CapabilityVerb("room:member".to_owned()),
-        params: ManageParams::RoomInvite(RoomInvite {
-            invitee: device_id_from_hex(&id).expect("device"),
-            token: cose_sign1_from_token_data(&held),
-            extra: CanonicalMap::new(),
-        }),
-    };
-    let scope = CapabilityScope {
-        kind: "room".to_owned(),
-        path: Some(room.clone()),
-    };
     reach(&other, &id).await;
-    let outcome = other.send_room_request(&id, passed_on, scope, None).await;
+    let outcome = invite_as_member(&other, &owner, &id, &room).await;
     assert_eq!(refusal(&outcome), Some("unauthorized"));
     assert!(is_member(), "only the owner invites");
 
@@ -541,7 +558,7 @@ async fn an_invitation_to_a_room_made_again_does_not_make_a_member() {
 #[tokio::test]
 async fn joining_on_a_record_answers_the_invitation() {
     let (relay, url) = open_relay().await;
-    let machine = free_port().await;
+    let machine = port_no_system_hands_out();
     let (owner_identity, owner_id) = new_identity();
     let owner_config = config(&owner_identity, &url, machine);
     let (owner, _) = start(owner_config, NativeMeshCallbacks::default(), "owner").await;
@@ -590,10 +607,10 @@ async fn a_member_that_restarted_still_hears_its_room() {
         let (owner_identity, owner_id) = new_identity();
         let (sibling_identity, sibling_id) = new_identity();
         let (member_identity, member_id) = new_identity();
-        let machine = free_port().await;
+        let machine = port_no_system_hands_out();
         let quiet = NativeMeshCallbacks::default;
 
-        let owner_config = config(&owner_identity, &url, free_port().await);
+        let owner_config = config(&owner_identity, &url, port_no_system_hands_out());
         let (owner, _) = start(owner_config, quiet(), "owner").await;
         owner.add_trusted_gateway(&member_id).await.expect("trust");
         owner.add_trusted_gateway(&sibling_id).await.expect("trust");
@@ -677,11 +694,11 @@ async fn a_member_that_restarted_still_hears_its_room() {
 async fn a_sender_that_may_yet_be_vouched_for_is_told_to_try_again() {
     let (relay, url) = open_relay().await;
     let (sender_identity, sender_id) = new_identity();
-    let sender_config = config(&sender_identity, &url, free_port().await);
+    let sender_config = config(&sender_identity, &url, port_no_system_hands_out());
     let (sender, _) = start(sender_config, NativeMeshCallbacks::default(), "sender").await;
     for (trusts_an_account, expected) in [(true, "not_connected"), (false, "unauthorized")] {
         let (identity, id) = new_identity();
-        let receiver_config = config(&identity, &url, free_port().await);
+        let receiver_config = config(&identity, &url, port_no_system_hands_out());
         let (receiver, heard) =
             start(receiver_config, NativeMeshCallbacks::default(), "receiver").await;
         if trusts_an_account {
