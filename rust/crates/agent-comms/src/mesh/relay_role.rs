@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use agent_comms_core::gossip_directory::RELAY_OFFER_GOSSIP_KEY;
 use agent_comms_core::relay_selection::{
@@ -36,6 +37,8 @@ pub struct RelayRoleDeps {
     pub readvertise: NotifyFn,
     pub on_error: ErrorCallbackFn,
     pub local_networks: Option<LocalNetworksFn>,
+    /// How long a node waits to hear of its machine's relay before it dials another hub.
+    pub machine_relay_wait: Duration,
     pub hub_reconnect_initial_delay_ms: u64,
     pub hub_reconnect_max_delay_ms: u64,
     pub hub_link_poll_interval_ms: u64,
@@ -51,6 +54,8 @@ struct RelayRoleState {
     /// Whether the node's own session is up on the public hub.
     upstream: bool,
     stopped: bool,
+    /// Since when the node has wanted a hub session with no relay on offer from its own machine.
+    without_machine_relay_since: Option<Instant>,
     server: Option<Arc<RelayServer>>,
     hub_link: Option<Arc<HubLink>>,
     hub: Option<Arc<HubSession>>,
@@ -127,7 +132,8 @@ impl RelayRole {
         let should_connect: ShouldConnectFn = Arc::new(move || {
             let wanted = should_connect();
             wanted_role.set_hub_wanted(wanted);
-            wanted
+            let awaits_relay = wanted_role.awaits_machine_relay(wanted);
+            wanted && !awaits_relay
         });
 
         let connected_role = Arc::clone(self);
@@ -320,6 +326,27 @@ impl RelayRole {
             guard.hub_wanted = wanted;
         }
         self.spawn_reconcile();
+    }
+
+    /// Whether a node that wants a hub session should hold off dialling, since its machine's relay may only not have been announced to it yet.
+    ///
+    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again.
+    fn awaits_machine_relay(&self, wanted: bool) -> bool {
+        let offered = wanted
+            && self
+                .collect_offers()
+                .iter()
+                .any(|offer| offer.machine_local);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !wanted || offered || guard.eligible {
+            guard.without_machine_relay_since = None;
+            return false;
+        }
+        guard
+            .without_machine_relay_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            < self.deps.machine_relay_wait
     }
 
     fn collect_offers(&self) -> Vec<RelayOffer> {
@@ -581,6 +608,7 @@ mod tests {
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: Some(Arc::new(|| vec!["10.34.16.10/23".to_owned()])),
+            machine_relay_wait: Duration::ZERO,
             hub_reconnect_initial_delay_ms: 50,
             hub_reconnect_max_delay_ms: 500,
             hub_link_poll_interval_ms: 50,
