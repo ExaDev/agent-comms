@@ -146,6 +146,8 @@ pub enum DeliveryEvent {
         message: DmMessage,
     },
     RoomInvite {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         #[serde(rename = "roomDescription")]
         room_description: String,
@@ -156,23 +158,33 @@ pub enum DeliveryEvent {
         from_cwd: String,
     },
     MemberJoined {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         agent: String,
     },
     MemberLeft {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         agent: String,
     },
     RoomMembers {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         members: Vec<RoomMember>,
     },
     MemberStatus {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         agent: String,
         status: AgentStatus,
     },
     DeliveryStatus {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(rename = "messageId")]
         message_id: String,
         agent: String,
@@ -181,6 +193,8 @@ pub enum DeliveryEvent {
         room: Option<String>,
     },
     InviteDeclined {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         room: String,
         agent: String,
         #[serde(rename = "agentName")]
@@ -188,6 +202,8 @@ pub enum DeliveryEvent {
         reason: String,
     },
     NameChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         agent: String,
         #[serde(rename = "oldName")]
         old_name: String,

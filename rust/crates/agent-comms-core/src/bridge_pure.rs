@@ -347,9 +347,9 @@ pub fn format_delivery_event(event: &DeliveryEvent) -> String {
                 format!("{from_name} invited you to \"{room}\" — {room_description}")
             }
         }
-        DeliveryEvent::MemberJoined { room, agent } => format!("{agent} joined {room}"),
-        DeliveryEvent::MemberLeft { room, agent } => format!("{agent} left {room}"),
-        DeliveryEvent::RoomMembers { room, members } => {
+        DeliveryEvent::MemberJoined { room, agent, .. } => format!("{agent} joined {room}"),
+        DeliveryEvent::MemberLeft { room, agent, .. } => format!("{agent} left {room}"),
+        DeliveryEvent::RoomMembers { room, members, .. } => {
             let list: Vec<String> = members
                 .iter()
                 .map(|m| format!("{} ({})", m.name, format_agent_status(m.status)))
@@ -360,6 +360,7 @@ pub fn format_delivery_event(event: &DeliveryEvent) -> String {
             room,
             agent,
             status,
+            ..
         } => format!("{agent} is now {} in {room}", format_agent_status(*status)),
         DeliveryEvent::DeliveryStatus {
             message_id,

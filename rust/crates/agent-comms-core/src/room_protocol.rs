@@ -77,6 +77,7 @@ pub fn build_delivery_status_event(
     let msg_id = message_id?;
     let is_dm = matches!(parse_room_path(room_path), Ok(ParsedRoomPath::Dm { .. }));
     Some(DeliveryEvent::DeliveryStatus {
+        id: None,
         message_id: msg_id.to_owned(),
         agent: member_id.to_owned(),
         delivery,
@@ -412,8 +413,8 @@ pub fn plan_handle_room_notify(
         Ok(ParsedRoomPath::OwnerNamed { owner, .. }) if sender_id == Some(owner.as_str())
     );
     let accepted = match &event {
-        DeliveryEvent::MemberJoined { room, agent }
-        | DeliveryEvent::MemberLeft { room, agent }
+        DeliveryEvent::MemberJoined { room, agent, .. }
+        | DeliveryEvent::MemberLeft { room, agent, .. }
         | DeliveryEvent::MemberStatus { room, agent, .. } => {
             room == room_path && (from_owner || sender_id == Some(agent.as_str()))
         }
@@ -475,6 +476,7 @@ pub fn plan_handle_room_read(
         };
         let append_reader = !readers.iter().any(|r| r == handle_id) && seen_appended.insert(index);
         let event = DeliveryEvent::DeliveryStatus {
+            id: None,
             message_id,
             agent: handle_id.to_owned(),
             delivery: MessageDelivery::Read,
@@ -628,6 +630,7 @@ pub fn plan_handle_room_invite_event(
     let inviter_agent: Option<InviterAgentExtension> =
         raw_inviter_agent.and_then(parse_inviter_agent_extension);
     DeliveryEvent::RoomInvite {
+        id: None,
         room: room_path.to_owned(),
         room_description: room_state.map(|s| s.description).unwrap_or_default(),
         from: inviter_id.clone(),
@@ -684,6 +687,7 @@ pub fn plan_handle_room_leave(
             record_invited_leave: was_invited,
             notify_members: true,
             event: DeliveryEvent::MemberLeft {
+                id: None,
                 room: room_path.to_owned(),
                 agent: handle_id.to_owned(),
             },
@@ -694,6 +698,7 @@ pub fn plan_handle_room_leave(
         record_invited_leave: true,
         notify_members: false,
         event: DeliveryEvent::InviteDeclined {
+            id: None,
             room: room_path.to_owned(),
             agent: handle_id.to_owned(),
             agent_name: decliner_name.unwrap_or(handle_id).to_owned(),
@@ -883,6 +888,7 @@ mod tests {
         });
         let receipt = |agent: &str| {
             serde_json::to_value(DeliveryEvent::DeliveryStatus {
+                id: None,
                 message_id: "01".to_owned(),
                 agent: agent.to_owned(),
                 delivery: MessageDelivery::Read,

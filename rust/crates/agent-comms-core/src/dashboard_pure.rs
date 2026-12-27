@@ -327,16 +327,17 @@ pub fn delivery_event_to_message(
             content: message.content.clone(),
             timestamp: message.timestamp.clone(),
         }),
-        DeliveryEvent::MemberJoined { room, agent } => Some(DisplayMessage::System {
+        DeliveryEvent::MemberJoined { room, agent, .. } => Some(DisplayMessage::System {
             text: format!("{agent} joined {room}"),
         }),
-        DeliveryEvent::MemberLeft { room, agent } => Some(DisplayMessage::System {
+        DeliveryEvent::MemberLeft { room, agent, .. } => Some(DisplayMessage::System {
             text: format!("{agent} left {room}"),
         }),
         DeliveryEvent::MemberStatus {
             room,
             agent,
             status,
+            ..
         } => Some(DisplayMessage::Status {
             text: format!("{agent} is now {} in {room}", status_word(*status)),
         }),
@@ -361,7 +362,7 @@ pub fn delivery_event_to_message(
             };
             Some(DisplayMessage::Status { text })
         }
-        DeliveryEvent::RoomMembers { room, members } => {
+        DeliveryEvent::RoomMembers { room, members, .. } => {
             if current_room != Some(room.as_str()) {
                 return None;
             }

@@ -669,6 +669,7 @@ mod tests {
         assert_eq!(
             format_cc_peer_delivery(
                 &DeliveryEvent::MemberJoined {
+                    id: None,
                     room: "owner/room".to_owned(),
                     agent: "someone".to_owned(),
                 },
@@ -764,6 +765,7 @@ mod tests {
         );
         assert_eq!(
             reply_target_for_event(&DeliveryEvent::MemberJoined {
+                id: None,
                 room: "owner/other".to_owned(),
                 agent: DEV_A.to_owned(),
             }),

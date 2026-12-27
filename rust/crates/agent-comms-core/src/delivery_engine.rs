@@ -136,14 +136,39 @@ pub fn append_delivery_queue(queue: &mut Vec<DeliveryEvent>, event: DeliveryEven
 /// offered again: ten full queues' worth.
 const HANDED_OVER_MEMORY: usize = 10 * MAX_QUEUED_DELIVERIES_PER_AGENT;
 
-/// Whether two arrivals of an equal `event` are necessarily one occurrence. Join and connection
-/// requests, invites and statuses carry no id of their own, so an equal one can be a new one.
-const fn has_own_id(event: &DeliveryEvent) -> bool {
+/// Assign once before queueing and encoding, so retries carry the same occurrence ID.
+fn assign_occurrence_id(event: &mut DeliveryEvent, host: &dyn crate::host::Host) {
+    let id = match event {
+        DeliveryEvent::RoomInvite { id, .. }
+        | DeliveryEvent::MemberJoined { id, .. }
+        | DeliveryEvent::MemberLeft { id, .. }
+        | DeliveryEvent::RoomMembers { id, .. }
+        | DeliveryEvent::MemberStatus { id, .. }
+        | DeliveryEvent::DeliveryStatus { id, .. }
+        | DeliveryEvent::InviteDeclined { id, .. }
+        | DeliveryEvent::NameChanged { id, .. } => id,
+        _ => return,
+    };
+    if id.is_none() {
+        *id = crate::nanoid::nanoid(host, crate::nanoid::DEFAULT_NANOID_SIZE).ok();
+    }
+}
+
+/// An equal legacy event without its own ID can be a new occurrence.
+fn has_own_id(event: &DeliveryEvent) -> bool {
     matches!(
         event,
         DeliveryEvent::RoomMessage { .. }
             | DeliveryEvent::Dm { .. }
             | DeliveryEvent::CapabilityRequest { .. }
+            | DeliveryEvent::RoomInvite { id: Some(_), .. }
+            | DeliveryEvent::MemberJoined { id: Some(_), .. }
+            | DeliveryEvent::MemberLeft { id: Some(_), .. }
+            | DeliveryEvent::RoomMembers { id: Some(_), .. }
+            | DeliveryEvent::MemberStatus { id: Some(_), .. }
+            | DeliveryEvent::DeliveryStatus { id: Some(_), .. }
+            | DeliveryEvent::InviteDeclined { id: Some(_), .. }
+            | DeliveryEvent::NameChanged { id: Some(_), .. }
     )
 }
 
@@ -502,6 +527,7 @@ pub fn plan_notify_rooms_of_status(
     let mut plans = Vec::new();
     for (room_id, members) in subscribed_rooms {
         let event = DeliveryEvent::MemberStatus {
+            id: None,
             room: room_id.clone(),
             agent: agent_id.to_owned(),
             status,
@@ -526,6 +552,7 @@ pub fn plan_notify_rooms_of_name_change(
     subscribed_rooms: &[(String, Vec<String>)],
 ) -> Result<Vec<DeliverToMemberPlan>, CommsError> {
     let event = DeliveryEvent::NameChanged {
+        id: None,
         agent: agent_id.to_owned(),
         old_name: old_name.to_owned(),
         new_name: new_name.to_owned(),
@@ -589,6 +616,7 @@ pub fn plan_emit_delivery_status(
 ) -> Option<DeliverToMemberPlan> {
     let (room_path, sender_id) = location?;
     let event = DeliveryEvent::DeliveryStatus {
+        id: None,
         message_id: message_id.to_owned(),
         agent: agent_id.to_owned(),
         delivery,
@@ -1398,9 +1426,10 @@ impl DeliveryEngineCore {
         &mut self,
         member_id: &str,
         room_path: &str,
-        event: DeliveryEvent,
+        mut event: DeliveryEvent,
         env: &DeliveryTokenEnv<'_>,
     ) -> Vec<DeliveryEffect> {
+        assign_occurrence_id(&mut event, env.host);
         self.queue_delivery(member_id, event.clone());
         match plan_deliver_to_member(&self.peer_id, member_id, room_path, event) {
             DeliverToMemberPlan::Local { agent_id, event } => {
@@ -1461,6 +1490,7 @@ impl DeliveryEngineCore {
         let mut fx = Vec::new();
         for room_id in rooms {
             let event = DeliveryEvent::MemberStatus {
+                id: None,
                 room: room_id.clone(),
                 agent: agent_id.to_owned(),
                 status,
@@ -1485,6 +1515,7 @@ impl DeliveryEngineCore {
             return Vec::new();
         };
         let event = DeliveryEvent::NameChanged {
+            id: None,
             agent: agent_id.to_owned(),
             old_name: old_name.to_owned(),
             new_name: new_name.to_owned(),
@@ -1516,6 +1547,7 @@ impl DeliveryEngineCore {
             return Vec::new();
         };
         let event = DeliveryEvent::DeliveryStatus {
+            id: None,
             message_id: message_id.to_owned(),
             agent: agent_id.to_owned(),
             delivery,
@@ -1724,6 +1756,46 @@ mod tests {
     }
 
     #[test]
+    fn room_notify_distinguishes_retries_from_new_equal_statuses() {
+        let host = crate::host::MemoryHost::new("/home/test", "box", 1);
+        let env = DeliveryTokenEnv {
+            slot_store: &SlotStore::default(),
+            host: &host,
+            slot: &IdentitySlot::from_env(&host, "codex", "/work"),
+        };
+        let room = format!("{}/general", peer_a());
+        let mut sender = DeliveryEngineCore::new(peer_b());
+        let status = DeliveryEvent::MemberStatus {
+            id: None,
+            room: room.clone(),
+            agent: peer_b(),
+            status: AgentStatus::Idle,
+        };
+        for _ in 0..2 {
+            sender.deliver_to_member(&peer_a(), &room, status.clone(), &env);
+        }
+        let queued = sender.delivery_queues.get(&peer_a()).unwrap();
+        let mut core = DeliveryEngineCore::new(peer_a());
+        core.has_on_delivery = true;
+        for (index, expected) in [(0, true), (0, false), (1, true)] {
+            let event = crate::room_protocol::plan_handle_room_notify(
+                Some(&peer_b()),
+                &room,
+                &serde_json::to_value(&queued[index]).unwrap(),
+            )
+            .unwrap();
+            core.queue_delivery(&peer_a(), event.clone());
+            let effects = core.fire_local_delivery(&peer_a(), &event, 0);
+            assert_eq!(
+                effects
+                    .iter()
+                    .any(|fx| matches!(fx, DeliveryEffect::DeliverLocally { .. })),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn a_consumed_event_stays_consumed_until_it_is_delivered_anew() {
         let mut core = DeliveryEngineCore::new(peer_a());
         let host = crate::host::MemoryHost::new("/home/test", "box", 1);
@@ -1773,6 +1845,7 @@ mod tests {
         }
         core.has_on_delivery = false;
         let status = DeliveryEvent::MemberJoined {
+            id: None,
             room: "lounge".to_owned(),
             agent: peer_b(),
         };
@@ -1787,6 +1860,7 @@ mod tests {
             append_delivery_queue(
                 &mut queue,
                 DeliveryEvent::MemberJoined {
+                    id: None,
                     room: "lounge".to_owned(),
                     agent: n.to_string(),
                 },
@@ -1804,6 +1878,7 @@ mod tests {
             core.queue_delivery(
                 &peer_b(),
                 DeliveryEvent::MemberLeft {
+                    id: None,
                     room: format!("r{i}"),
                     agent: peer_b(),
                 },
@@ -1815,6 +1890,7 @@ mod tests {
 
         for i in 0..=MAX_LOCAL_DELIVERY_DEDUP_KEYS {
             let ev = DeliveryEvent::MemberLeft {
+                id: None,
                 room: format!("k{i}"),
                 agent: peer_a(),
             };
@@ -1830,6 +1906,7 @@ mod tests {
             core.fire_local_delivery(
                 &peer_a(),
                 &DeliveryEvent::MemberLeft {
+                    id: None,
                     room: "k1".to_owned(),
                     agent: peer_a()
                 },
@@ -1842,6 +1919,7 @@ mod tests {
                 .fire_local_delivery(
                     &peer_a(),
                     &DeliveryEvent::MemberLeft {
+                        id: None,
                         room: "k0".to_owned(),
                         agent: peer_a()
                     },
@@ -1899,10 +1977,12 @@ mod tests {
                 peer_a(),
                 vec![
                     DeliveryEvent::MemberJoined {
+                        id: None,
                         room: "room-inv".to_owned(),
                         agent: peer_b(),
                     },
                     DeliveryEvent::RoomInvite {
+                        id: None,
                         room: "room-inv".to_owned(),
                         room_description: String::new(),
                         from: peer_b(),
