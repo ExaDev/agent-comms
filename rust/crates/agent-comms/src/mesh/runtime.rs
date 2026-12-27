@@ -133,7 +133,7 @@ use super::room_wire::{
 use super::ws_dial;
 
 const COORDINATOR_HOST: &str = "127.0.0.1";
-/// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.x and earlier) sends state only to whoever dials its data server.
+/// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.2 and earlier) sends state only to whoever dials its data server.
 const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 /// How long a node that belongs to no coordinator waits before it dials the well-known port again.
