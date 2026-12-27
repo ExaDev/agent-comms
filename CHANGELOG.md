@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.6 - 2026-12-27
+#### Bug Fixes
+- (**rooms**) let the owner say whether an invited device is a member - (e077e58) - *Mearman*
+- (**rooms**) count no new invitation as an old membership - (1a25f02) - *Mearman*
+- (**rooms**) take reports of members only from the owner or the agent - (5f36b11) - *Mearman*
+- (**rooms**) keep an unanswered invitation apart from a membership - (8e9d929) - *Mearman*
+- (**wasm**) say in an invitation whether the invitee is a member - (7c3f567) - *Mearman*
+- keep a device invited until it joins, whatever the invitation says - (1a4f7b9) - *Mearman*
+- list a room as joined only when the device is in it - (c3cba45) - *Mearman*
+
+- - -
+
 ## v11.4.5 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) leave a pair one session when dials cross in a handover - (ce6b598) - *Mearman*
