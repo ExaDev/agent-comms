@@ -380,6 +380,58 @@ async fn a_node_that_missed_the_coordinator_at_start_joins_it_later() {
 }
 
 #[tokio::test]
+async fn survivors_of_a_handover_join_the_new_listener_once() {
+    let coord_port = free_port().await;
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let events = Arc::new(RecordedEvents::default());
+        let (node, _) = make_node_with(coord_port, &events, |config| {
+            config.coordinator_rejoin_interval_ms = 50;
+        });
+        node.init().await.expect("init");
+        nodes.push(node);
+    }
+    nodes.remove(0).shutdown().await;
+
+    wait_until(
+        || {
+            nodes.iter().filter(|n| n.is_coordinator()).count() == 1
+                && nodes
+                    .iter()
+                    .all(|n| n.is_coordinator() != n.has_coordinator_connection())
+        },
+        "one survivor listens and the others have a session with it",
+    )
+    .await;
+
+    // A node that kept joining would bring a new state sync with every interval.
+    let syncs = || -> Vec<u64> {
+        nodes
+            .iter()
+            .map(NativeMeshNode::state_sync_applied_count)
+            .collect()
+    };
+    let mut last = syncs();
+    let mut since = Instant::now();
+    wait_until(
+        || {
+            let now = syncs();
+            if now != last {
+                last = now;
+                since = Instant::now();
+            }
+            since.elapsed() >= Duration::from_secs(1)
+        },
+        "joining settles",
+    )
+    .await;
+
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn retry_bind_on_addr_in_use_succeeds_when_port_releases_in_time() {
     let port = free_port().await;
     let blocker = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind blocker");

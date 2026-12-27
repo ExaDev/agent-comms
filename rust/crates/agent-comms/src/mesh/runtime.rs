@@ -138,7 +138,7 @@ const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 /// How long a node that belongs to no coordinator waits before it dials the well-known port again.
 /// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
-const COORDINATOR_REJOIN_INTERVAL: Duration = Duration::from_secs(2);
+const COORDINATOR_REJOIN_INTERVAL_MS: u64 = 2_000;
 
 /// Metadata describing where an incoming room-verb request arrived from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +197,8 @@ pub struct NativeMeshConfig {
     /// How often an unchanged advert is announced to the hub again.
     pub hub_heartbeat_interval_ms: u64,
     pub enable_gossip_interval: bool,
+    /// How often a node that belongs to no coordinator dials the well-known port again.
+    pub coordinator_rejoin_interval_ms: u64,
     pub agent_comms_version: String,
     pub cc_peer_version: Option<String>,
     pub relay_listen_host: String,
@@ -226,6 +228,7 @@ impl NativeMeshConfig {
             presence_readvertise_interval_ms: PRESENCE_READVERTISE_INTERVAL_MS,
             hub_heartbeat_interval_ms: HUB_HEARTBEAT_INTERVAL_MS,
             enable_gossip_interval: true,
+            coordinator_rejoin_interval_ms: COORDINATOR_REJOIN_INTERVAL_MS,
             agent_comms_version: crate::OWN_PACKAGE_VERSION.to_owned(),
             cc_peer_version: None,
             relay_listen_host: ALL_INTERFACES_HOST.to_owned(),
@@ -4330,9 +4333,10 @@ impl NativeMeshNode {
     /// [`MeshNode::rejoin_coordinator`].
     fn start_rejoin_timer(&self) {
         let me = self.clone();
+        let interval = Duration::from_millis(self.inner.config.coordinator_rejoin_interval_ms);
         let handle = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(COORDINATOR_REJOIN_INTERVAL).await;
+                tokio::time::sleep(interval).await;
                 let effects = {
                     let mut state = me.lock_state();
                     if state.node.is_shut_down() {
@@ -4409,6 +4413,11 @@ impl NativeMeshNode {
                             let mut state = self.lock_state();
                             match &bind_res {
                                 Ok(()) => state.node.on_become_coordinator_result(Ok(()))?,
+                                // A handover and a rejoin can bind at once: the port the loser
+                                // finds in use is then this node's own.
+                                Err((true, _)) if state.listeners.default_listener_id.is_some() => {
+                                    state.node.on_become_coordinator_result(Ok(()))?
+                                }
                                 Err((is_in_use, msg)) => {
                                     let code = is_in_use.then_some("EADDRINUSE");
                                     state
