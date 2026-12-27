@@ -379,8 +379,19 @@ async fn a_node_that_missed_the_coordinator_at_start_joins_it_later() {
     late.shutdown().await;
 }
 
+/// The coordinator leaves right after the last node has joined it, when two survivors may not have heard of each other. Whether they have is up to timing, so several meshes try.
 #[tokio::test]
 async fn survivors_of_a_handover_join_the_new_listener_once() {
+    let mut meshes = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        meshes.spawn(survivors_join_the_new_listener_once());
+    }
+    while let Some(mesh) = meshes.join_next().await {
+        mesh.expect("mesh");
+    }
+}
+
+async fn survivors_join_the_new_listener_once() {
     let coord_port = free_port().await;
     let mut nodes = Vec::new();
     for _ in 0..4 {
