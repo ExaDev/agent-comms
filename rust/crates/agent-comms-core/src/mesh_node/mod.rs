@@ -49,9 +49,9 @@ use crate::group_proofs::{GroupAdvertFields, GroupProofsCore};
 use crate::host::Host;
 use crate::identity_store::{
     CapabilityTokenData, IdentitySlot, IdentityStoreError, SlotStore, TokenHolder,
-    delete_issued_room_grant_sync, delete_room_token_sync, deserialize_token, holds_member_token,
-    load_issued_room_grant as load_slot_issued_room_grant, load_room_tokens,
-    save_issued_room_grant_sync, save_room_token_sync, serialize_token,
+    answer_room_invite_sync, delete_issued_room_grant_sync, delete_room_token_sync,
+    deserialize_token, holds_member_token, load_issued_room_grant as load_slot_issued_room_grant,
+    load_room_tokens, save_issued_room_grant_sync, save_room_token_sync, serialize_token,
 };
 use crate::lan_web_uis::{LanWebUiEntry, LanWebUis};
 use crate::mesh_store_shared::COORDINATOR_HOST;
@@ -1909,6 +1909,17 @@ impl MeshNode {
     pub fn holds_member_token(&self, host: &dyn Host, room_path: &str) -> bool {
         holds_member_token(&self.slot_store, host, self.effective_slot(), room_path)
             .unwrap_or(false)
+    }
+
+    /// Notes that this node has joined the room at `room_path`, so that the token its invitation brought, if it was invited, is a member's.
+    ///
+    /// # Errors
+    ///
+    /// Propagates slot storage errors.
+    pub fn answer_room_invite(&mut self, host: &dyn Host, room_path: &str) -> Result<(), String> {
+        let slot = self.effective_slot().clone();
+        answer_room_invite_sync(&mut self.slot_store, host, &slot, room_path)
+            .map_err(|e| e.to_string())
     }
 
     /// Loads and deserialises the stored `room:member` capability token for `room_path`, if any.

@@ -81,14 +81,22 @@ const ROOM_VERBS: [&str; 8] = [
     ACCOUNT_JOIN_VERB,
 ];
 
-/// Whether this device is in the room at `room_path`, by its records or by a token it holds as a member.
-fn is_member(state: &CoreState, room_path: &str) -> bool {
-    takes_part_in_room(
-        &state.node.peer_id,
-        room_path,
-        state.node.delivery.rooms.get(room_path),
-        state.node.holds_member_token(&state.host, room_path),
-    )
+/// What this device is to the room at `room_path` once it stores `offered`, the token of an invitation.
+///
+/// Another invitation to a room it is in leaves it there. The owner has one grant on record for each member and ends it when it removes the member or the room, so only a token of the grant this device is a member by is such an invitation. After a removal the old token is still here, and the invitation brings another grant.
+fn holder_once_invited(state: &CoreState, room_path: &str, offered: &CoseSign1) -> TokenHolder {
+    let grant = |token: &CoseSign1| token.decode_claims().ok().map(|claims| claims.token_id);
+    let member_by = state
+        .node
+        .holds_member_token(&state.host, room_path)
+        .then(|| state.node.load_room_token(&state.host, room_path))
+        .flatten()
+        .and_then(|held| grant(&cose_sign1_from_token_data(&held)));
+    if member_by.is_some() && member_by == grant(offered) {
+        TokenHolder::Member
+    } else {
+        TokenHolder::Invited
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -467,7 +475,13 @@ impl NativeMeshNode {
     /// Whether this device is in the room at `room_path`, or has asked to be and waits for the answer.
     fn takes_part_in(&self, room_path: &str) -> bool {
         let state = self.lock_state();
-        state.joining_rooms.contains(room_path) || is_member(&state, room_path)
+        state.joining_rooms.contains(room_path)
+            || takes_part_in_room(
+                self.peer_id(),
+                room_path,
+                state.node.delivery.rooms.get(room_path),
+                state.node.holds_member_token(&state.host, room_path),
+            )
     }
 
     /// The id to issue `bearer_hex` a token for the room under, which is the one it already has when it
@@ -1042,12 +1056,7 @@ impl NativeMeshNode {
                 return manage_error("shutting_down", None);
             }
             let host = state.host.clone();
-            // Another invitation to a room it is in leaves it there. One that waits for the answer to its own request is not in yet.
-            let holder = if is_member(&state, &room_path) {
-                TokenHolder::Member
-            } else {
-                TokenHolder::Invited
-            };
+            let holder = holder_once_invited(&state, &room_path, &ri.token);
             match state
                 .node
                 .store_room_token_detailed(&host, &room_path, &token_data, holder)

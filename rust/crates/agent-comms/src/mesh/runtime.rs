@@ -2243,6 +2243,12 @@ impl NativeMeshNode {
                     room_id,
                     record_invited_leave,
                 } => {
+                    if agent_id == self.inner.peer_id {
+                        state
+                            .node
+                            .answer_room_invite(&host, &room_id)
+                            .map_err(|msg| CommsError::new(msg, CODE_MINT_FAILED))?;
+                    }
                     let (room, effects) = state.node.join_room_local(
                         &host,
                         &room_id,

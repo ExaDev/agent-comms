@@ -11,7 +11,9 @@ use agent_comms::mesh::{
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::{PeerIdentity, generate_identity};
-use agent_comms_core::identity_store::{IdentitySlot, SlotStore, load_or_create_identity};
+use agent_comms_core::identity_store::{
+    IdentitySlot, SlotStore, holds_member_token, load_or_create_identity,
+};
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_path::dm_room_path;
@@ -413,6 +415,59 @@ async fn an_unanswered_invitation_is_still_one_after_a_restart() {
     assert_eq!(hears(4).await, None, "joined, then restarted");
     invite().await.expect("invite");
     assert_eq!(hears(5).await, None, "a member invited again");
+    owner
+        .kick_from_room(&room, &id, &owner_id)
+        .await
+        .expect("kick");
+    invited.shutdown().await;
+
+    let invited = wake().await;
+    invite().await.expect("invite");
+    assert_eq!(hears(6).await, refused, "removed, then invited again");
+
+    invited.shutdown().await;
+    owner.shutdown().await;
+    relay.stop().await;
+}
+
+/// A device that has the owner's record of a public room joins it on that record, without asking the owner.
+#[tokio::test]
+async fn joining_on_a_record_answers_the_invitation() {
+    let (relay, url) = open_relay().await;
+    let machine = free_port().await;
+    let (owner_identity, owner_id) = new_identity();
+    let owner_config = config(&owner_identity, &url, machine);
+    let (owner, _) = start(owner_config, NativeMeshCallbacks::default(), "owner").await;
+    let room = owner
+        .create_room("general", RoomType::Public, &owner_id, "")
+        .await
+        .expect("room")
+        .id;
+    let data = DataDir::new("on-record");
+    let identity = load_or_create_identity(&mut SlotStore::new(), &StdHost::new(), &data.slot())
+        .expect("invited identity");
+    let id = hex_encode_lower(&identity.device_id);
+    let mut invited_config = config(&identity, &url, machine);
+    invited_config.node_options.slot = Some(data.slot());
+    let quiet = NativeMeshCallbacks::default();
+    let (invited, _) = start(invited_config, quiet, "invited").await;
+    wait_until(
+        || sees(&owner, &id) && invited.get_room(&room).is_some(),
+        "the owner's record arrives",
+    )
+    .await;
+
+    // What a restarted process would read.
+    let is_member = || {
+        holds_member_token(&SlotStore::new(), &StdHost::new(), &data.slot(), &room).expect("slot")
+    };
+    owner
+        .invite_to_room(&room, &id, &owner_id)
+        .await
+        .expect("invite");
+    assert!(!is_member(), "invited");
+    invited.join_room(&room, &id).await.expect("join");
+    assert!(is_member(), "joined");
 
     invited.shutdown().await;
     owner.shutdown().await;
