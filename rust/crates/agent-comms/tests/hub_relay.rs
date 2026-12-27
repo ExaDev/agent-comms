@@ -869,7 +869,7 @@ async fn hub_link_woken_while_backing_off_dials_only_a_hub_that_has_not_failed()
     let selected = Arc::clone(&offered);
     let link = HubLink::new(HubLinkOptions {
         hub: Arc::clone(&fake) as Arc<dyn HubLinkSession>,
-        select_url: Arc::new(move |_| selected.lock().unwrap().clone()),
+        select_url: Arc::new(move |_| Some(selected.lock().unwrap().clone())),
         should_connect: Arc::new(|| true),
         on_connected: Arc::new(|_| {}),
         on_disconnected: Arc::new(|| {}),
@@ -910,11 +910,11 @@ async fn hub_link_excludes_failed_preferred_url_and_backs_off_then_recovers() {
     let link = HubLink::new(HubLinkOptions {
         hub: Arc::clone(&fake) as Arc<dyn HubLinkSession>,
         select_url: Arc::new(move |excluded| {
-            if excluded.contains(&bad_clone) {
+            Some(if excluded.contains(&bad_clone) {
                 pub_clone.clone()
             } else {
                 bad_clone.clone()
-            }
+            })
         }),
         should_connect: Arc::new(|| true),
         on_connected: Arc::new(move |u| {
