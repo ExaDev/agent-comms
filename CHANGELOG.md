@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.8 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) announce the machine's relay on every session that opens - (8c5de79) - *Mearman*
+- (**mesh**) wait for the machine's relay no longer than it takes to start - (058fbaa) - *Mearman*
+- (**mesh**) wait for the machine's relay before dialling the public hub - (7e33a66) - *Mearman*
+- (**mesh**) close the hub session of a node that shuts down while it hears gossip - (c5fb9be) - *Mearman*
+
+- - -
+
 ## v11.4.7 - 2026-12-27
 #### Bug Fixes
 - (**cc-peer**) give each fronted session in one folder its own identity - (3b53f16) - *Mearman*
