@@ -2,7 +2,7 @@
 //! establishment, state sync convergence, quarantine gate, listener policies,
 //! coordinator election & crash handover, dial dedup, and presence gossip dedup.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -379,6 +379,20 @@ async fn a_node_that_missed_the_coordinator_at_start_joins_it_later() {
     late.shutdown().await;
 }
 
+/// A free port below the ranges Linux, macOS and Windows give to a listener on port 0. A coordinator port from those could go to the data server of another mesh before the coordinator binds it, and the two meshes would then be one.
+fn port_no_system_hands_out() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const FIRST: u16 = 20_000;
+    const PORTS: u16 = 10_000;
+    let start = u16::try_from(std::process::id() % u32::from(PORTS)).expect("below PORTS");
+    loop {
+        let port = FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// The coordinator leaves right after the last node has joined it, when two survivors may not have heard of each other. Whether they have is up to timing, so several meshes try.
 #[tokio::test]
 async fn survivors_of_a_handover_join_the_new_listener_once() {
@@ -392,7 +406,7 @@ async fn survivors_of_a_handover_join_the_new_listener_once() {
 }
 
 async fn survivors_join_the_new_listener_once() {
-    let coord_port = free_port().await;
+    let coord_port = port_no_system_hands_out();
     let mut nodes = Vec::new();
     for _ in 0..4 {
         let events = Arc::new(RecordedEvents::default());
@@ -440,6 +454,7 @@ async fn survivors_join_the_new_listener_once() {
         let sessions = node.sessions_per_peer();
         assert_eq!(sessions.len(), nodes.len() - 1, "{sessions:?}");
         assert!(sessions.values().all(|held| *held == 1), "{sessions:?}");
+        assert!(node.is_coordinator() != node.has_coordinator_connection());
     }
 
     for node in nodes {
