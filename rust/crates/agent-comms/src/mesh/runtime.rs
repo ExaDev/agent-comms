@@ -135,6 +135,8 @@ use super::ws_dial;
 const COORDINATOR_HOST: &str = "127.0.0.1";
 /// Set in the reply to a `peer_list` frame by a node that sends its state on every session it opens. A node without it (11.4.2 and earlier) sends state only to whoever dials its data server.
 const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
+/// Set in the reply to an introduction by a node that still counts the peer as present when one of their two sessions closes. A node without it takes the peer for gone, so its sessions are left alone.
+const KEEPS_PEER_KEY: &str = "keepsPeerWithAnotherSession";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 /// How long a node that belongs to no coordinator waits before it dials the well-known port again.
 /// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
@@ -338,6 +340,8 @@ pub(super) struct CoreState {
     election_sessions: ElectionSessionsState,
     election_sending_guards: HashSet<u64>,
     coordinator_session_id: Option<u64>,
+    /// The session this node opened by dialling the well-known port, once its peer has admitted it with [`KEEPS_PEER_KEY`].
+    port_session_id: Option<u64>,
     coordinator_device_hex: Option<String>,
     listeners: ListenerRegistry,
     data_listener: Option<Box<dyn ListenGuard>>,
@@ -361,6 +365,21 @@ pub(super) struct CoreState {
     /// The hub session last announced to, and what it was told.
     hub_announcement: (Weak<Session>, HubAnnouncement),
     first_contact: Option<FirstContact>,
+}
+
+impl CoreState {
+    /// A session to `peer_hex` besides `session_id` that carries all that one does.
+    fn other_session_to(&self, peer_hex: &str, session_id: u64) -> Option<(u64, Arc<Session>)> {
+        self.all_sessions
+            .iter()
+            .find(|(id, record)| {
+                **id != session_id
+                    && record.peer_id == peer_hex
+                    && record.approved
+                    && record.shares_state
+            })
+            .map(|(id, record)| (*id, Arc::clone(&record.session)))
+    }
 }
 
 /// Settled outcome of an issued account invite.
@@ -524,6 +543,7 @@ impl NativeMeshNode {
             election_sessions: ElectionSessionsState::new(),
             election_sending_guards: HashSet::new(),
             coordinator_session_id: None,
+            port_session_id: None,
             coordinator_device_hex: None,
             listeners: ListenerRegistry::default(),
             data_listener: None,
@@ -3661,13 +3681,14 @@ impl NativeMeshNode {
         };
         let _ = session_slot.set(Arc::clone(&session));
         ready.notify_waiters();
-        self.spawn_session_watcher(session_id, peer_hex, session, events_rx);
+        self.spawn_session_watcher(session_id, peer_hex.clone(), session, events_rx);
 
         if !follow_up_effects.is_empty()
             && let Err(err) = self.execute_effects(follow_up_effects).await
         {
             self.emit_error(&err);
         }
+        self.close_crossed_port_session(&peer_hex).await;
     }
 
     async fn open_session_for_outbound(
@@ -3856,19 +3877,28 @@ impl NativeMeshNode {
                 state.all_sessions.remove(&session_id);
                 state.election_sessions.delete(session_id);
                 state.election_sending_guards.remove(&session_id);
+                let other = state.other_session_to(&peer_hex, session_id);
                 if state.coordinator_session_id == Some(session_id) {
-                    state.coordinator_session_id = None;
+                    state.coordinator_session_id = other.as_ref().map(|(id, _)| *id);
                 }
                 if matches!(state.data_dials.get(&peer_hex), Some(DialState::Session(id)) if *id == session_id)
                 {
                     state.data_dials.remove(&peer_hex);
                 }
+                if state.port_session_id == Some(session_id) {
+                    state.port_session_id = None;
+                }
                 let was_tracked = state
                     .peer_sessions
                     .get(&peer_hex)
                     .is_some_and(|(sid, _)| *sid == session_id);
+                // The peer is still there while another session to it is.
+                let peer_left = was_tracked && other.is_none();
                 if was_tracked {
-                    state.peer_sessions.remove(&peer_hex);
+                    match other {
+                        Some(other) => state.peer_sessions.insert(peer_hex.clone(), other),
+                        None => state.peer_sessions.remove(&peer_hex),
+                    };
                 }
                 if !state
                     .all_sessions
@@ -3892,7 +3922,7 @@ impl NativeMeshNode {
                 }
 
                 let shut_down = state.node.is_shut_down();
-                let fx = if was_tracked && !shut_down {
+                let fx = if peer_left && !shut_down {
                     let host = state.host.clone();
                     state.node.handle_transport_event(
                         &host,
@@ -3962,6 +3992,58 @@ impl NativeMeshNode {
         Ok(())
     }
 
+    /// Introduces this node to the port holder over a session they already share. The holder answers with the peers it knows and tells them about this one: the previous holder may have left before two of the survivors had heard of each other.
+    async fn introduce_over(&self, session: &Session) {
+        let data_port = self.lock_state().data_port;
+        let Ok(cmd) = build_frame_command(&MeshMessage::Introduce {
+            peer_id: self.inner.peer_id.clone(),
+            data_port: f64::from(data_port),
+        }) else {
+            return;
+        };
+        let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
+        let _ = session
+            .send_manage_request(cmd, frame_scope(), None, Some(deadline))
+            .await;
+    }
+
+    /// Leaves a pair with one session when a data dial, by either side, crossed this node's dial of the well-known port. Only the side that dialled the port closes one, and only that session, so the two sides never close one each.
+    async fn close_crossed_port_session(&self, peer_hex: &str) {
+        let (crossed, kept) = {
+            let mut state = self.lock_state();
+            let Some(port_session_id) = state.port_session_id else {
+                return;
+            };
+            if state.dial_for_state.contains(peer_hex) {
+                return;
+            }
+            let Some(crossed) = state
+                .all_sessions
+                .get(&port_session_id)
+                .filter(|record| record.peer_id == peer_hex)
+                .map(|record| Arc::clone(&record.session))
+            else {
+                return;
+            };
+            let Some((kept_id, kept)) = state.other_session_to(peer_hex, port_session_id) else {
+                return;
+            };
+            state.port_session_id = None;
+            if state.coordinator_session_id == Some(port_session_id) {
+                state.coordinator_session_id = Some(kept_id);
+            }
+            if let Some(tracked) = state.peer_sessions.get_mut(peer_hex)
+                && tracked.0 == port_session_id
+            {
+                *tracked = (kept_id, Arc::clone(&kept));
+            }
+            (crossed, kept)
+        };
+        let _ = crossed.close().await;
+        // What the holder was sending over the closed session may be lost, the list of peers with it.
+        self.introduce_over(&kept).await;
+    }
+
     async fn try_connect_to_coordinator(
         &self,
         host: &str,
@@ -3996,17 +4078,7 @@ impl NativeMeshNode {
         if let Some((_, session)) = shared {
             let mut conn = connection;
             let _ = conn.close().await;
-            // The holder tells every peer it knows about this one. The previous holder may have left before two of the survivors had heard of each other.
-            let introduction = MeshMessage::Introduce {
-                peer_id,
-                data_port: f64::from(data_port),
-            };
-            if let Ok(cmd) = build_frame_command(&introduction) {
-                let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
-                let _ = session
-                    .send_manage_request(cmd, frame_scope(), None, Some(deadline))
-                    .await;
-            }
+            self.introduce_over(&session).await;
             return true;
         }
         let Ok(Some((session_id, session, _gate, events_rx, ready, session_slot))) =
@@ -4076,7 +4148,7 @@ impl NativeMeshNode {
         let intro_res = session
             .send_manage_request(cmd, frame_scope(), None, Some(deadline))
             .await;
-        if !matches!(intro_res, Ok(ManageOutcome::Ok(_))) {
+        let Ok(ManageOutcome::Ok(admitted)) = intro_res else {
             let _ = session.close().await;
             let mut state = self.lock_state();
             if state.coordinator_session_id == Some(session_id) {
@@ -4088,7 +4160,8 @@ impl NativeMeshNode {
                 state.coordinator_device_hex = None;
             }
             return false;
-        }
+        };
+        let keeps_peer = admitted.extra.get(&KEEPS_PEER_KEY.to_owned()).is_some();
 
         let Some(enrolled_effects) = ({
             let mut state = self.lock_state();
@@ -4100,6 +4173,9 @@ impl NativeMeshNode {
                 }
                 None
             } else {
+                if keeps_peer {
+                    state.port_session_id = Some(session_id);
+                }
                 state
                     .peer_sessions
                     .entry(coord_hex.clone())
@@ -4110,7 +4186,7 @@ impl NativeMeshNode {
                     effects.extend(state.node.handle_transport_event(
                         &host_ref,
                         TransportEvent::ElectionSessionEnrolled {
-                            connection_id: coord_hex,
+                            connection_id: coord_hex.clone(),
                         },
                     ));
                 }
@@ -4126,6 +4202,7 @@ impl NativeMeshNode {
         {
             self.emit_error(&err);
         }
+        self.close_crossed_port_session(&coord_hex).await;
         true
     }
 
@@ -4238,13 +4315,14 @@ impl NativeMeshNode {
         };
         let _ = session_slot.set(Arc::clone(&session));
         ready.notify_waiters();
-        self.spawn_session_watcher(session_id, actual_hex, session, events_rx);
+        self.spawn_session_watcher(session_id, actual_hex.clone(), session, events_rx);
 
         if !follow_up.is_empty()
             && let Err(err) = self.execute_effects(follow_up).await
         {
             self.emit_error(&err);
         }
+        self.close_crossed_port_session(&actual_hex).await;
     }
 
     async fn finish_failed_data_dial(&self, peer: &PeerInfo) {
@@ -5013,9 +5091,9 @@ impl ManageRequestHandler for SessionRequestHandler {
                 if let Err(err) = self.node.execute_effects(fx).await {
                     self.node.emit_error(&err);
                 }
-                ManageOutcome::Ok(ManageOk {
-                    extra: CanonicalMap::new(),
-                })
+                let mut extra = CanonicalMap::new();
+                let _ = extra.insert(KEEPS_PEER_KEY.to_owned(), CborValue::Bool(true));
+                ManageOutcome::Ok(ManageOk { extra })
             }
             QuarantineDecision::HoldForApproval {
                 data_port,
