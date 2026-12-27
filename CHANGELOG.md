@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.9 - 2026-12-27
+#### Bug Fixes
+- (**mesh**) wait for the next relay when the machine's relay has just failed - (4274084) - *Mearman*
+
+- - -
+
 ## v11.4.8 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) announce the machine's relay on every session that opens - (8c5de79) - *Mearman*
