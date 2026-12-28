@@ -900,6 +900,8 @@ fn multi_node_exchange_coordination_failover_stale_probe_and_gossip_admission() 
             },
         ));
     }
+    assert!(!nodes[&id2].awaits_coordinator());
+    assert!(nodes[&id3].awaits_coordinator());
     for effect in failover_fx {
         if let MeshEffect::BroadcastCoordinatorClaim(frame) = effect {
             let _ = nodes.get_mut(&id3).unwrap().handle_transport_event(
@@ -911,6 +913,7 @@ fn multi_node_exchange_coordination_failover_stale_probe_and_gossip_admission() 
             );
         }
     }
+    assert!(!nodes[&id3].awaits_coordinator());
     assert!(nodes[&id2].holds_coordinator_role());
     assert!(!nodes[&id3].holds_coordinator_role());
     assert!(nodes[&id2].coordinator_claim().expect("claim").term >= 1);

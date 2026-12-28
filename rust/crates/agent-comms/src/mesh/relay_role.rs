@@ -21,6 +21,7 @@ use super::hub_session::{HubSession, HubSessionLinkAdapter};
 use super::relay_server::{RelayServer, RelayServerOptions};
 
 pub type KnownAdvertsFn = Arc<dyn Fn() -> Vec<(String, Value)> + Send + Sync>;
+pub type ConditionFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type PeerPredicateFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type NotifyFn = Arc<dyn Fn() + Send + Sync>;
 pub type ErrorCallbackFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -34,10 +35,12 @@ pub struct RelayRoleDeps {
     pub known_adverts: KnownAdvertsFn,
     pub is_machine_local: PeerPredicateFn,
     pub is_reachable: PeerPredicateFn,
+    /// Whether this node's machine has no coordinator the node can reach, as while the next one is elected.
+    pub awaits_coordinator: ConditionFn,
     pub readvertise: NotifyFn,
     pub on_error: ErrorCallbackFn,
     pub local_networks: Option<LocalNetworksFn>,
-    /// How long a node waits to hear of its machine's relay before it dials another hub.
+    /// How long a node that has a coordinator waits to hear of its relay before it dials another hub.
     pub machine_relay_wait: Duration,
     pub hub_reconnect_initial_delay_ms: u64,
     pub hub_reconnect_max_delay_ms: u64,
@@ -347,8 +350,12 @@ impl RelayRole {
 
     /// Whether a node without a relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
     ///
-    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again.
+    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again. The wait therefore starts once there is a coordinator, however long its election takes.
     fn awaits_machine_relay(&self) -> bool {
+        if (self.deps.awaits_coordinator)() {
+            self.stop_awaiting_machine_relay();
+            return true;
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -621,6 +628,7 @@ mod tests {
             known_adverts: Arc::new(move || vec![(peer_hex.clone(), offer_val.clone())]),
             is_machine_local: Arc::new(|_| false),
             is_reachable: Arc::new(|_| true),
+            awaits_coordinator: Arc::new(|| false),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: Some(Arc::new(|| vec!["10.34.16.10/23".to_owned()])),
@@ -673,6 +681,7 @@ mod tests {
             known_adverts: Arc::new(move || adverts.clone()),
             is_machine_local: Arc::new(|_| true),
             is_reachable: Arc::new(|_| true),
+            awaits_coordinator: Arc::new(|| false),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: None,
@@ -706,6 +715,36 @@ mod tests {
                 std::thread::sleep(2 * wait);
             }
         }
+    }
+
+    #[test]
+    fn a_node_without_a_coordinator_waits_for_one_before_it_turns_to_the_public_hub() {
+        let public_hub = "wss://mesh.example.com/";
+        let wait = Duration::from_millis(20);
+        let electing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let role = {
+            let electing = Arc::clone(&electing);
+            let mut role = node_offered(Vec::new(), wait);
+            Arc::get_mut(&mut role)
+                .expect("nobody else holds the role")
+                .deps
+                .awaits_coordinator =
+                Arc::new(move || electing.load(std::sync::atomic::Ordering::SeqCst));
+            role
+        };
+        let select = || role.select_url(public_hub, &HashSet::new());
+        for _ in 0..2 {
+            assert_eq!(select(), None);
+            std::thread::sleep(2 * wait);
+        }
+        electing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            select(),
+            None,
+            "the new coordinator has time to start its relay"
+        );
+        std::thread::sleep(2 * wait);
+        assert_eq!(select().as_deref(), Some(public_hub));
     }
 
     #[test]
