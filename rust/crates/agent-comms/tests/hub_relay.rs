@@ -1644,61 +1644,78 @@ async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
 async fn a_node_that_joins_through_another_than_the_coordinator_never_dials_the_public_hub() {
     const JOINERS: u32 = 6;
     let public_hub = start_public_hub().await;
-    let coordinator_link = CuttableHubLink::to(public_hub.port()).await;
-    let other_link = CuttableHubLink::to(public_hub.port()).await;
     let errors = Arc::new(Mutex::new(Vec::new()));
-    let (role_port, joining_port) = (free_port().await, free_port().await);
-    // A node gives up waiting for a relay before it would claim the role itself, as with the default times.
-    let as_in_use = |cfg: &mut NativeMeshConfig, link: &CuttableHubLink| {
-        cfg.node_options.hub_url = Some(link.url.clone());
-        cfg.node_options.coordinator_claim_wait_ms = 1_500;
-        cfg.hub_link_poll_interval_ms = 500;
-        cfg.enable_gossip_interval = true;
-    };
-    let start = async |node: &NativeMeshNode, name: &str, pid: u32| {
+    let start = async |port: u16, name: &str, pid: u32| {
+        let link = CuttableHubLink::to(public_hub.port()).await;
+        let (node, _) = make_node_with(port, &errors, |cfg| {
+            cfg.node_options.hub_url = Some(link.url.clone());
+            cfg.node_options.coordinator_claim_wait_ms = 15_000;
+            cfg.enable_gossip_interval = true;
+        });
         node.init().await.expect("init");
-        register_visible(node, name, f64::from(pid)).await;
+        register_visible(&node, name, f64::from(pid)).await;
         node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
             .await
             .expect("trust");
+        (node, link)
     };
-    let (coordinator, _) =
-        make_node_with(role_port, &errors, |cfg| as_in_use(cfg, &coordinator_link));
-    start(&coordinator, "coordinator", 4901).await;
-    wait_until(
-        || async { coordinator.relay_offer().is_some() && coordinator.hub_is_connected() },
-        "the coordinator serves its relay",
-    )
-    .await;
-    let (port_holder, _) = make_node_with(role_port, &errors, |cfg| as_in_use(cfg, &other_link));
-    start(&port_holder, "port-holder", 4902).await;
-    port_holder
-        .become_coordinator_for_test(LOOPBACK, joining_port)
-        .await
-        .expect("hold the port");
+    // Which of the two that are left gets the port is a race, so this is repeated until it is not the one with the role.
+    let (port, coordinator, port_holder) = loop {
+        let port = free_port().await;
+        let (first, _first_link) = start(port, "first", 4901).await;
+        let left = [
+            start(port, "second", 4902).await.0,
+            start(port, "third", 4903).await.0,
+        ];
+        wait_until(
+            || async { left.iter().all(NativeMeshNode::hub_is_connected) },
+            "two nodes are behind the relay of the first",
+        )
+        .await;
+        first.shutdown().await;
+        wait_until(
+            || async {
+                left.iter().any(NativeMeshNode::is_coordinator)
+                    && left.iter().any(|node| node.relay_offer().is_some())
+            },
+            "one of the two holds the port and one the role",
+        )
+        .await;
+        let [second, third] = left;
+        match (second.is_coordinator(), second.holds_coordinator_role()) {
+            (false, true) => break (port, second, third),
+            (true, false) => break (port, third, second),
+            _ => {
+                second.shutdown().await;
+                third.shutdown().await;
+            }
+        }
+    };
 
     let mut joiners = Vec::new();
-    for pid in 4903..4903 + JOINERS {
-        let (node, _) = make_node_with(joining_port, &errors, |cfg| as_in_use(cfg, &other_link));
-        start(&node, &format!("joiner-{pid}"), pid).await;
-        joiners.push(node);
+    for pid in 4904..4904 + JOINERS {
+        joiners.push(start(port, &format!("joiner-{pid}"), pid).await);
     }
     wait_until(
         || async {
             let offer = coordinator.relay_offer().unwrap_or_default();
             joiners
                 .iter()
-                .all(|node| node.hub_url().is_some_and(|url| offer.contains(&url)))
+                .all(|(node, _)| node.hub_url().is_some_and(|url| offer.contains(&url)))
         },
         "the nodes that joined are behind the coordinator's relay",
     )
     .await;
-    assert!(joiners.iter().all(|node| !node.holds_coordinator_role()));
-    assert_eq!(other_link.dials(), 0, "{:?}", errors.lock().unwrap());
+    for (node, link) in &joiners {
+        assert!(!node.holds_coordinator_role());
+        assert_eq!(link.dials(), 0, "{:?}", errors.lock().unwrap());
+    }
 
-    for node in joiners.iter().chain([&port_holder, &coordinator]) {
+    for (node, _) in &joiners {
         node.shutdown().await;
     }
+    port_holder.shutdown().await;
+    coordinator.shutdown().await;
     public_hub.stop().await;
 }
 
