@@ -231,6 +231,31 @@ pub struct NativeMeshConfig {
     pub version_checker: Option<Arc<VersionDriftChecker>>,
 }
 
+/// How long a node waits for its machine before it dials the public hub itself.
+struct RelayWaits {
+    /// For a coordinator nobody has told it of.
+    election: Duration,
+    /// For a session to a coordinator it has been told of.
+    known_coordinator: Duration,
+    /// For the relay of a coordinator it has a session to.
+    machine_relay: Duration,
+}
+
+impl RelayWaits {
+    const fn of(config: &NativeMeshConfig) -> Self {
+        let claim_wait_ms = config.node_options.coordinator_claim_wait_ms;
+        let poll_ms = config.hub_link_poll_interval_ms;
+        Self {
+            // Another node may claim the role only at the end of the claim wait, and that claim still has to arrive.
+            election: Duration::from_millis(claim_wait_ms + 2 * poll_ms),
+            // The coordinator may only be slow to dial this node, as on an overloaded machine. If it is gone, the first claim to follow it may be made after one claim wait and the next after twice as long.
+            known_coordinator: Duration::from_millis(3 * claim_wait_ms + 2 * poll_ms),
+            // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it. Its announcement may take as long to arrive as a claim.
+            machine_relay: Duration::from_millis(claim_wait_ms + poll_ms),
+        }
+    }
+}
+
 impl NativeMeshConfig {
     /// Creates a [`NativeMeshConfig`] with default mesh options, 20 s gossip cadence,
     /// and standard hub/relay timeouts.
@@ -751,6 +776,7 @@ impl NativeMeshNode {
                 })
             };
 
+            let relay_waits = RelayWaits::of(&config);
             let relay = RelayRole::new(RelayRoleDeps {
                 listen_host: config.relay_listen_host.clone(),
                 own_device_hex: peer_id.clone(),
@@ -763,18 +789,9 @@ impl NativeMeshNode {
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
-                // Another node may claim the role only at the end of this wait, and that claim still has to arrive.
-                election_wait: Duration::from_millis(
-                    config.node_options.coordinator_claim_wait_ms
-                        + 2 * config.hub_link_poll_interval_ms,
-                ),
-                // The coordinator may only be slow to dial this node, as on an overloaded machine. If it is gone, the first claim to follow it may be made after one wait and the next after twice as long.
-                known_coordinator_wait: Duration::from_millis(
-                    3 * config.node_options.coordinator_claim_wait_ms
-                        + 2 * config.hub_link_poll_interval_ms,
-                ),
-                // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it.
-                machine_relay_wait: Duration::from_millis(config.hub_link_poll_interval_ms),
+                election_wait: relay_waits.election,
+                known_coordinator_wait: relay_waits.known_coordinator,
+                machine_relay_wait: relay_waits.machine_relay,
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
                 hub_reconnect_max_delay_ms: config.hub_reconnect_max_delay_ms,
                 hub_link_poll_interval_ms: config.hub_link_poll_interval_ms,
@@ -6456,6 +6473,20 @@ mod advert_send_tests {
         assert!(received.try_recv().is_err());
         release.notify_one();
         assert_eq!(received.recv().await, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod relay_waits_tests {
+    use agent_comms_core::identity::generate_identity;
+
+    use super::*;
+
+    #[test]
+    fn a_node_waits_for_the_relay_as_long_as_its_coordinator_tries_to_announce_it() {
+        let config = NativeMeshConfig::new(generate_identity(&StdHost::new()).expect("identity"));
+        let next_poll = Duration::from_millis(config.hub_link_poll_interval_ms);
+        assert!(RelayWaits::of(&config).machine_relay >= next_poll + STUCK_SEND_LIMIT);
     }
 }
 

@@ -133,12 +133,26 @@ fn ps_lstart(pid: u32) -> String {
     trimmed
 }
 
-async fn wait_until<F, Fut>(mut cond: F, description: &str)
+/// How long a step may take that waits for no timer of its own.
+const STEP_LIMIT: Duration = Duration::from_secs(12);
+
+/// How long a node with default timings waits for the relay of its machine's coordinator before it dials the public hub: the coordinator's next poll and the time its announcement may take.
+const MACHINE_RELAY_WAIT: Duration = Duration::from_secs(20);
+
+async fn wait_until<F, Fut>(cond: F, description: &str)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    wait_until_within(STEP_LIMIT, cond, description).await;
+}
+
+async fn wait_until_within<F, Fut>(limit: Duration, mut cond: F, description: &str)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + limit;
     loop {
         if cond().await {
             return;
@@ -1340,7 +1354,9 @@ async fn a_fronted_session_is_admitted_by_a_machine_that_trusts_only_this_one() 
         Some("claude-fronted"),
     );
 
-    wait_until(
+    // The coordinator here has no hub and so never offers the session a relay.
+    wait_until_within(
+        MACHINE_RELAY_WAIT + STEP_LIMIT,
         || async {
             far.node
                 .list_agents(far.node.peer_id())
