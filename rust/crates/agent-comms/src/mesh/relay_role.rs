@@ -37,11 +37,15 @@ pub struct RelayRoleDeps {
     pub is_reachable: PeerPredicateFn,
     /// Whether this node's machine has no coordinator the node can reach, as while the next one is elected.
     pub awaits_coordinator: ConditionFn,
+    /// Whether a peer has told this node of a coordinator of its machine, reachable or not.
+    pub knows_of_coordinator: ConditionFn,
     pub readvertise: NotifyFn,
     pub on_error: ErrorCallbackFn,
     pub local_networks: Option<LocalNetworksFn>,
     /// How long a node waits at most for its machine to have a coordinator.
     pub election_wait: Duration,
+    /// The same for a node that has been told of a coordinator and only waits for a session to it.
+    pub known_coordinator_wait: Duration,
     /// How long a node that has a coordinator waits to hear of its relay before it dials another hub.
     pub machine_relay_wait: Duration,
     pub hub_reconnect_initial_delay_ms: u64,
@@ -61,6 +65,8 @@ struct RelayRoleState {
     stopped: bool,
     /// Since when the node has wanted a hub session with no coordinator it can reach.
     without_coordinator_since: Option<Instant>,
+    /// Whether the node has been told of a coordinator since then. What it was told may be forgotten before the wait is over.
+    told_of_coordinator: bool,
     /// Since when the node has wanted a hub session with no relay on offer from its own machine.
     without_machine_relay_since: Option<Instant>,
     server: Option<Arc<RelayServer>>,
@@ -69,6 +75,13 @@ struct RelayRoleState {
 }
 
 impl RelayRoleState {
+    /// Ends every wait of a node for its machine, so that the next one starts anew.
+    const fn stop_waiting(&mut self) {
+        self.without_coordinator_since = None;
+        self.told_of_coordinator = false;
+        self.without_machine_relay_since = None;
+    }
+
     /// A node that wants no hub session never gets an uplink, so the clients of its relay would
     /// reach nobody beyond this machine.
     const fn wants_server(&self) -> bool {
@@ -347,27 +360,34 @@ impl RelayRole {
                 return;
             }
             guard.hub_wanted = wanted;
-            guard.without_coordinator_since = None;
-            guard.without_machine_relay_since = None;
+            guard.stop_waiting();
         }
         self.spawn_reconcile();
     }
 
     /// Whether a node without a relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
     ///
-    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again. The wait therefore starts once there is a coordinator, for whose election the node waits too, but not without end: nothing says that every node hears of one.
+    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again. The wait therefore starts once there is a coordinator, for whose election the node waits too, but not without end: nothing says that every node hears of one. A node that was told of one waits longer, since that one may only be slow to dial it.
     fn awaits_machine_relay(&self) -> bool {
         let awaits_coordinator = (self.deps.awaits_coordinator)();
+        let knows_of_coordinator = (self.deps.knows_of_coordinator)();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if awaits_coordinator {
             guard.without_machine_relay_since = None;
+            guard.told_of_coordinator |= knows_of_coordinator;
+            let wait = if guard.told_of_coordinator {
+                self.deps.known_coordinator_wait
+            } else {
+                self.deps.election_wait
+            };
             return guard
                 .without_coordinator_since
                 .get_or_insert_with(Instant::now)
                 .elapsed()
-                < self.deps.election_wait;
+                < wait;
         }
         guard.without_coordinator_since = None;
+        guard.told_of_coordinator = false;
         guard
             .without_machine_relay_since
             .get_or_insert_with(Instant::now)
@@ -377,8 +397,7 @@ impl RelayRole {
 
     fn stop_awaiting_machine_relay(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.without_coordinator_since = None;
-        guard.without_machine_relay_since = None;
+        guard.stop_waiting();
     }
 
     fn collect_offers(&self) -> Vec<RelayOffer> {
@@ -638,7 +657,9 @@ mod tests {
             is_machine_local: Arc::new(|_| false),
             is_reachable: Arc::new(|_| true),
             awaits_coordinator: Arc::new(|| false),
+            knows_of_coordinator: Arc::new(|| false),
             election_wait: Duration::from_secs(60),
+            known_coordinator_wait: Duration::from_secs(60),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: Some(Arc::new(|| vec!["10.34.16.10/23".to_owned()])),
@@ -692,7 +713,9 @@ mod tests {
             is_machine_local: Arc::new(|_| true),
             is_reachable: Arc::new(|_| true),
             awaits_coordinator: Arc::new(|| false),
+            knows_of_coordinator: Arc::new(|| false),
             election_wait: Duration::from_secs(60),
+            known_coordinator_wait: Duration::from_secs(60),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: None,
@@ -776,6 +799,32 @@ mod tests {
                 Some(public_hub)
             );
         }
+    }
+
+    #[test]
+    fn a_node_told_of_a_coordinator_waits_longer_for_it_but_not_without_end() {
+        let public_hub = "wss://mesh.example.com/";
+        let known_coordinator_wait = Duration::from_millis(500);
+        // Peers tell of the coordinator once, and what they told is forgotten while the wait goes on.
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut role = node_offered(Vec::new(), Duration::ZERO);
+        let deps = &mut Arc::get_mut(&mut role)
+            .expect("nobody else holds the role")
+            .deps;
+        deps.awaits_coordinator = Arc::new(|| true);
+        deps.knows_of_coordinator = {
+            let told = Arc::clone(&told);
+            Arc::new(move || told.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        deps.election_wait = Duration::ZERO;
+        deps.known_coordinator_wait = known_coordinator_wait;
+        let select = || role.select_url(public_hub, &HashSet::new());
+
+        assert_eq!(select(), None);
+        told.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(select(), None);
+        std::thread::sleep(known_coordinator_wait);
+        assert_eq!(select().as_deref(), Some(public_hub));
     }
 
     #[test]

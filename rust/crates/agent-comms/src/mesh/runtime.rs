@@ -724,6 +724,13 @@ impl NativeMeshNode {
                     })
                 })
             };
+            let relay_knows_of_coordinator = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade()
+                        .is_some_and(|i| lock_state_inner(&i).node.knows_of_coordinator())
+                })
+            };
             let relay_readvertise = {
                 let w = weak.clone();
                 Arc::new(move || {
@@ -752,12 +759,18 @@ impl NativeMeshNode {
                 is_machine_local: relay_local,
                 is_reachable: relay_reachable,
                 awaits_coordinator: relay_awaits_coordinator,
+                knows_of_coordinator: relay_knows_of_coordinator,
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
                 // Another node may claim the role only at the end of this wait, and that claim still has to arrive.
                 election_wait: Duration::from_millis(
                     config.node_options.coordinator_claim_wait_ms
+                        + 2 * config.hub_link_poll_interval_ms,
+                ),
+                // The coordinator may only be slow to dial this node, as on an overloaded machine. If it is gone, the first claim to follow it may be made after one wait and the next after twice as long.
+                known_coordinator_wait: Duration::from_millis(
+                    3 * config.node_options.coordinator_claim_wait_ms
                         + 2 * config.hub_link_poll_interval_ms,
                 ),
                 // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it.

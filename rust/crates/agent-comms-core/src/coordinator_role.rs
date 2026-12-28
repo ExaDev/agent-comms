@@ -194,6 +194,12 @@ impl CoordinatorRoleState {
         })
     }
 
+    /// Whether a claim has been accepted, or is set aside until its holder has a session here.
+    #[must_use]
+    pub fn knows_of_coordinator(&self) -> bool {
+        self.current().is_some() || !self.pending.is_empty()
+    }
+
     /// Computes whether this side is currently the self-elected incumbent and not stopped.
     #[must_use]
     pub fn desired_holding(&self) -> bool {
@@ -631,6 +637,33 @@ mod tests {
         let plan1 = role.announce_to_begin(&kept_holder, &peers_with_one);
         assert_eq!(plan1.released.len(), 1);
         assert_eq!(plan1.released[0].frame.term, 5);
+    }
+
+    #[test]
+    fn a_claim_set_aside_tells_of_a_coordinator_until_it_expires() {
+        let (self_id, sender, holder) = (hex('5'), hex('7'), hex('1'));
+        let peers = HashSet::from([sender.clone()]);
+        let mut role = CoordinatorRoleState::new(15_000);
+        assert!(!role.knows_of_coordinator());
+
+        let HandleClaimPlan::SetAside {
+            schedule_pending_id: Some(pending_id),
+            ..
+        } = role
+            .handle_claim(&self_id, &sender, frame(&holder, 0), &peers)
+            .expect("evaluated")
+        else {
+            panic!("the holder has no session here");
+        };
+        assert_eq!(role.current(), None);
+        assert!(role.knows_of_coordinator());
+        role.expire_pending(pending_id);
+        assert!(!role.knows_of_coordinator());
+
+        let _ = role
+            .handle_claim(&self_id, &holder, frame(&holder, 0), &peers)
+            .expect("evaluated");
+        assert!(role.knows_of_coordinator());
     }
 
     #[test]
