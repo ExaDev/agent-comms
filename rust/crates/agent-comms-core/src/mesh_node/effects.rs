@@ -214,6 +214,10 @@ pub enum TransportEvent {
     ElectionSessionEnrolled {
         connection_id: String,
     },
+    /// The only session to a peer has ended before the peer was known to be connected.
+    ElectionSessionLost {
+        connection_id: String,
+    },
     PresenceAdvert {
         connection_id: String,
         status: AgentStatus,

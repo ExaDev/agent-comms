@@ -495,6 +495,14 @@ impl CoordinatorRoleState {
         Ok(true)
     }
 
+    /// Starts the wait for another coordinator if `peer_id` is the current one, without claiming the role now even if nobody else is there to claim it.
+    pub fn wait_for_takeover_from(&mut self, peer_id: &str) -> Option<ClaimWaitSchedule> {
+        if self.stopped || self.current()?.holder != peer_id {
+            return None;
+        }
+        Some(self.start_claim_wait())
+    }
+
     /// Whether no coordinator is known, or the known one is another node this side has no election session to.
     #[must_use]
     pub fn incumbent_unreachable(

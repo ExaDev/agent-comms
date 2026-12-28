@@ -271,6 +271,9 @@ impl MeshNode {
             TransportEvent::ElectionSessionEnrolled { connection_id } => {
                 self.on_election_session_enrolled(host, &connection_id, &mut effects);
             }
+            TransportEvent::ElectionSessionLost { connection_id } => {
+                self.on_election_session_lost(&connection_id, &mut effects);
+            }
             TransportEvent::PresenceAdvert {
                 connection_id,
                 status,
@@ -611,6 +614,18 @@ impl MeshNode {
                 self.sync_holding_transition(effects);
             }
             Err(err) => effects.push(MeshEffect::ReportError(err)),
+        }
+    }
+
+    /// Stops counting on a peer whose session failed. The peer itself may be well, so its role is not claimed at once as after a departure, but only if no session to it is made in the time a takeover is waited for.
+    fn on_election_session_lost(&mut self, connection_id: &str, effects: &mut Vec<MeshEffect>) {
+        self.election_peers.remove(connection_id);
+        if let Some(schedule) = self.coordinator_role.wait_for_takeover_from(connection_id) {
+            self.claim_wait_timer_gen = Some(schedule.generation);
+            effects.push(MeshEffect::ScheduleClaimWaitTimer {
+                generation: schedule.generation,
+                wait_ms: schedule.wait_ms,
+            });
         }
     }
 

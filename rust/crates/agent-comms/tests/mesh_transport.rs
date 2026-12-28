@@ -1372,7 +1372,7 @@ impl ManageRequestHandler for CoordinatorThatHangsUp {
     }
 }
 
-/// Otherwise the node takes the coordinator it never got to know for one it can still reach, and neither claims the role nor finds another.
+/// The coordinator may be well and only slow to answer, so the node does not take the role from it at once. It does not take it for one it can still reach either, or it would never have a coordinator again.
 #[tokio::test]
 async fn a_node_whose_introduction_fails_does_not_go_on_counting_on_that_coordinator() {
     let coord_port = free_port().await;
@@ -1415,7 +1415,10 @@ async fn a_node_whose_introduction_fails_does_not_go_on_counting_on_that_coordin
         .expect("listen");
 
     let events = Arc::new(RecordedEvents::default());
-    let (node, node_id) = make_node(coord_port, &events);
+    let claim_wait = Duration::from_millis(1_500);
+    let (node, node_id) = make_node_with(coord_port, &events, |cfg| {
+        cfg.node_options.coordinator_claim_wait_ms = claim_wait.as_millis() as u64;
+    });
     let starting = {
         let node = node.clone();
         tokio::spawn(async move { node.init().await })
@@ -1426,7 +1429,12 @@ async fn a_node_whose_introduction_fails_does_not_go_on_counting_on_that_coordin
     )
     .await;
     drop(listening);
+    let hung_up_at = Instant::now();
     starting.await.expect("init task").expect("init");
+    while hung_up_at.elapsed() < claim_wait / 2 {
+        assert!(!node.holds_coordinator_role());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 
     wait_until(
         || node.holds_coordinator_role(),
