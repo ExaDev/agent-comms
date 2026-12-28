@@ -69,7 +69,8 @@ use agent_comms_core::user_identity::{UserIdentityOptions, read_account_contents
 use super::cbor_json::{cbor_to_json, json_to_cbor};
 use super::runtime::{
     AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler,
-    PEER_SEND_WAIT, RuntimeInner, SessionRequestContext, finish_or_leave, push_delivery_effect,
+    PEER_SEND_WAIT, RuntimeInner, STUCK_SEND_LIMIT, SessionRequestContext, finish_or_leave,
+    push_delivery_effect,
 };
 
 const ROOM_VERBS: [&str; 8] = [
@@ -1604,7 +1605,11 @@ impl NativeMeshNode {
         for session in sessions {
             let entries = entries.clone();
             sends.spawn(async move {
-                let _ = session.send_revocation_announce(entries).await;
+                let _ = tokio::time::timeout(
+                    STUCK_SEND_LIMIT,
+                    session.send_revocation_announce(entries),
+                )
+                .await;
             });
         }
         finish_or_leave(sends, PEER_SEND_WAIT).await;
