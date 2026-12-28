@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.11 - 2026-12-28
+#### Bug Fixes
+- (**mesh**) never let an older advert arrive after a newer one - (88934f9) - *Mearman*
+- (**mesh**) let a shutdown end in spite of a peer that has stopped reading - (1cfe780) - *Mearman*
+- (**mesh**) send to every peer at the same time - (cad7849) - *Mearman*
+- (**mesh**) do not claim the role over an introduction that failed - (b8029f6) - *Mearman*
+- (**mesh**) hear of the machine's relay in spite of a failed or stuck session - (bfb57fa) - *Mearman*
+- (**mesh**) wait for a coordinator before counting the wait for its relay - (a6d6dc5) - *Mearman*
+
+- - -
+
 ## v11.4.10 - 2026-12-27
 #### Bug Fixes
 - (**mesh**) try a machine's other relay before one that has failed - (a7c162d) - *Mearman*
