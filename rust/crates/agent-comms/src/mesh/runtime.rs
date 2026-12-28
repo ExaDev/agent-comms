@@ -695,6 +695,13 @@ impl NativeMeshNode {
                     })
                 })
             };
+            let relay_awaits_coordinator = {
+                let w = weak.clone();
+                Arc::new(move || {
+                    w.upgrade()
+                        .is_some_and(|i| lock_state_inner(&i).node.awaits_coordinator())
+                })
+            };
             let relay_readvertise = {
                 let w = weak.clone();
                 Arc::new(move || {
@@ -722,6 +729,7 @@ impl NativeMeshNode {
                 known_adverts: relay_adverts,
                 is_machine_local: relay_local,
                 is_reachable: relay_reachable,
+                awaits_coordinator: relay_awaits_coordinator,
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,

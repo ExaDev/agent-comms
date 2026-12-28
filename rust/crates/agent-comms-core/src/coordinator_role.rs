@@ -495,7 +495,13 @@ impl CoordinatorRoleState {
         Ok(true)
     }
 
-    fn incumbent_unreachable(&self, own_peer_id: &str, election_peers: &HashSet<String>) -> bool {
+    /// Whether no coordinator is known, or the known one is another node this side has no election session to.
+    #[must_use]
+    pub fn incumbent_unreachable(
+        &self,
+        own_peer_id: &str,
+        election_peers: &HashSet<String>,
+    ) -> bool {
         let Some(claim) = self.current() else {
             return true;
         };

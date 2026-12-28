@@ -412,6 +412,13 @@ impl MeshNode {
         is_coordinator || has_coordinator_connection
     }
 
+    /// Whether this machine has no coordinator that this node can reach, as while the next one is elected.
+    #[must_use]
+    pub fn awaits_coordinator(&self) -> bool {
+        self.coordinator_role
+            .incumbent_unreachable(&self.peer_id, &self.election_peers)
+    }
+
     /// Whether this node holds the elected coordinator role.
     #[must_use]
     pub const fn holds_coordinator_role(&self) -> bool {
