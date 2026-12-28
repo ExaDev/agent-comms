@@ -1639,6 +1639,69 @@ async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
     public_hub.stop().await;
 }
 
+/// After a coordinator has left, one node can hold the role and another the well-known port. A node that starts then meets the second first.
+#[tokio::test]
+async fn a_node_that_joins_through_another_than_the_coordinator_never_dials_the_public_hub() {
+    const JOINERS: u32 = 6;
+    let public_hub = start_public_hub().await;
+    let coordinator_link = CuttableHubLink::to(public_hub.port()).await;
+    let other_link = CuttableHubLink::to(public_hub.port()).await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let (role_port, joining_port) = (free_port().await, free_port().await);
+    // A node gives up waiting for a relay before it would claim the role itself, as with the default times.
+    let as_in_use = |cfg: &mut NativeMeshConfig, link: &CuttableHubLink| {
+        cfg.node_options.hub_url = Some(link.url.clone());
+        cfg.node_options.coordinator_claim_wait_ms = 1_500;
+        cfg.hub_link_poll_interval_ms = 500;
+        cfg.enable_gossip_interval = true;
+    };
+    let start = async |node: &NativeMeshNode, name: &str, pid: u32| {
+        node.init().await.expect("init");
+        register_visible(node, name, f64::from(pid)).await;
+        node.add_trusted_gateway(REMOTE_PLACEHOLDER_HEX)
+            .await
+            .expect("trust");
+    };
+    let (coordinator, _) =
+        make_node_with(role_port, &errors, |cfg| as_in_use(cfg, &coordinator_link));
+    start(&coordinator, "coordinator", 4901).await;
+    wait_until(
+        || async { coordinator.relay_offer().is_some() && coordinator.hub_is_connected() },
+        "the coordinator serves its relay",
+    )
+    .await;
+    let (port_holder, _) = make_node_with(role_port, &errors, |cfg| as_in_use(cfg, &other_link));
+    start(&port_holder, "port-holder", 4902).await;
+    port_holder
+        .become_coordinator_for_test(LOOPBACK, joining_port)
+        .await
+        .expect("hold the port");
+
+    let mut joiners = Vec::new();
+    for pid in 4903..4903 + JOINERS {
+        let (node, _) = make_node_with(joining_port, &errors, |cfg| as_in_use(cfg, &other_link));
+        start(&node, &format!("joiner-{pid}"), pid).await;
+        joiners.push(node);
+    }
+    wait_until(
+        || async {
+            let offer = coordinator.relay_offer().unwrap_or_default();
+            joiners
+                .iter()
+                .all(|node| node.hub_url().is_some_and(|url| offer.contains(&url)))
+        },
+        "the nodes that joined are behind the coordinator's relay",
+    )
+    .await;
+    assert!(joiners.iter().all(|node| !node.holds_coordinator_role()));
+    assert_eq!(other_link.dials(), 0, "{:?}", errors.lock().unwrap());
+
+    for node in joiners.iter().chain([&port_holder, &coordinator]) {
+        node.shutdown().await;
+    }
+    public_hub.stop().await;
+}
+
 /// A hub that is replaced in stages drops its clients several times in a row.
 #[tokio::test]
 async fn only_the_coordinator_dials_a_hub_that_drops_it_again_and_again() {
