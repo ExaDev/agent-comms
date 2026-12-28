@@ -142,6 +142,12 @@ const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 /// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
 const COORDINATOR_REJOIN_INTERVAL_MS: u64 = 2_000;
 
+/// How long a gossip pass waits for its adverts to be sent before it goes on without the slow ones.
+const ADVERT_SEND_WAIT: Duration = Duration::from_secs(1);
+
+/// How many adverts may wait to be sent on one session: one that may be out of date, and the one that replaces it.
+const ADVERTS_IN_FLIGHT_PER_SESSION: usize = 2;
+
 /// Metadata describing where an incoming room-verb request arrived from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomRequestOrigin {
@@ -352,6 +358,8 @@ pub(super) struct CoreState {
     /// The rooms this device has asked to join and has no answer for yet. The owner counts it as a
     /// member before the answer arrives, so a message can come first.
     pub(super) joining_rooms: HashSet<String>,
+    /// How many adverts are being sent on each session that has any.
+    adverts_in_flight: HashMap<u64, usize>,
     pub(super) pending_room_requests: PendingRoomRequestQueue<ManageParams>,
     draining_sessions: HashMap<u64, Arc<Notify>>,
     claim_wait_timer: Option<(u64, AbortHandle)>,
@@ -559,6 +567,7 @@ impl NativeMeshNode {
             next_pending_join_seq: 1,
             pending_join_resolvers: HashMap::new(),
             joining_rooms: HashSet::new(),
+            adverts_in_flight: HashMap::new(),
             pending_room_requests: PendingRoomRequestQueue::new(),
         };
 
@@ -698,8 +707,15 @@ impl NativeMeshNode {
             let relay_awaits_coordinator = {
                 let w = weak.clone();
                 Arc::new(move || {
-                    w.upgrade()
-                        .is_some_and(|i| lock_state_inner(&i).node.awaits_coordinator())
+                    w.upgrade().is_some_and(|i| {
+                        let state = lock_state_inner(&i);
+                        // An offer counts as this machine's only by the session to its coordinator, so the coordinator has to be one there is a session to.
+                        state.node.awaits_coordinator()
+                            || state.node.coordinator_claim().is_some_and(|claim| {
+                                claim.holder != i.peer_id
+                                    && !state.election_sessions.has_peer(&claim.holder)
+                            })
+                    })
                 })
             };
             let relay_readvertise = {
@@ -733,6 +749,7 @@ impl NativeMeshNode {
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
+                election_wait: Duration::from_millis(config.node_options.coordinator_claim_wait_ms),
                 // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it.
                 machine_relay_wait: Duration::from_millis(config.hub_link_poll_interval_ms),
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
@@ -3219,6 +3236,46 @@ impl NativeMeshNode {
         let _ = session.send_gossip_update(peer_pairs).await;
     }
 
+    /// Sends the advert to every session at once, and waits for that no longer than [`ADVERT_SEND_WAIT`].
+    ///
+    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to finish, since stopping it could leave half a frame on the connection.
+    async fn send_advert_to_peers(
+        &self,
+        sessions: Vec<(u64, Arc<Session>)>,
+        extensions: Vec<(String, CborValue)>,
+    ) {
+        let mut sends = tokio::task::JoinSet::new();
+        for (session_id, session) in sessions {
+            {
+                let mut state = self.lock_state();
+                let waiting = state.adverts_in_flight.entry(session_id).or_insert(0);
+                if *waiting >= ADVERTS_IN_FLIGHT_PER_SESSION {
+                    continue;
+                }
+                *waiting += 1;
+            }
+            let me = self.clone();
+            let extensions = extensions.clone();
+            sends.spawn(async move {
+                let _ = session.send_gossip_update(extensions).await;
+                let mut state = me.lock_state();
+                if let Some(waiting) = state.adverts_in_flight.get_mut(&session_id) {
+                    *waiting -= 1;
+                    if *waiting == 0 {
+                        state.adverts_in_flight.remove(&session_id);
+                    }
+                }
+            });
+        }
+        let all_sent = async { while sends.join_next().await.is_some() {} };
+        if tokio::time::timeout(ADVERT_SEND_WAIT, all_sent)
+            .await
+            .is_err()
+        {
+            sends.detach_all();
+        }
+    }
+
     /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
     async fn readvertise(&self, force: bool) {
         let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
@@ -3239,16 +3296,14 @@ impl NativeMeshNode {
             let hub_pairs = payloads
                 .hub_extensions
                 .and_then(|m| json_map_to_extension_pairs(&m).ok().map(|pairs| (m, pairs)));
-            let sessions: Vec<Arc<Session>> = state
+            let sessions: Vec<(u64, Arc<Session>)> = state
                 .all_sessions
-                .values()
-                .map(|r| Arc::clone(&r.session))
+                .iter()
+                .map(|(id, r)| (*id, Arc::clone(&r.session)))
                 .collect();
             (sessions, peer_pairs, hub_pairs)
         };
-        for session in sessions {
-            let _ = session.send_gossip_update(peer_pairs.clone()).await;
-        }
+        self.send_advert_to_peers(sessions, peer_pairs).await;
         if let Some((extensions, pairs)) = hub_pairs
             && let Some(hub_session) = self.inner.hub.current_session()
         {
@@ -3923,6 +3978,8 @@ impl NativeMeshNode {
                 let mut state = me.lock_state();
                 let notify = state.draining_sessions.remove(&session_id);
                 state.all_sessions.remove(&session_id);
+                // A session takes part in the election before the peer has answered its introduction, and is tracked only after.
+                let was_enrolled = state.election_sessions.is_enrolled(session_id);
                 state.election_sessions.delete(session_id);
                 state.election_sending_guards.remove(&session_id);
                 let other = state.other_session_to(&peer_hex, session_id);
@@ -3941,7 +3998,7 @@ impl NativeMeshNode {
                     .get(&peer_hex)
                     .is_some_and(|(sid, _)| *sid == session_id);
                 // The peer is still there while another session to it is.
-                let peer_left = was_tracked && other.is_none();
+                let peer_left = (was_tracked || was_enrolled) && other.is_none();
                 if was_tracked {
                     match other {
                         Some(other) => state.peer_sessions.insert(peer_hex.clone(), other),

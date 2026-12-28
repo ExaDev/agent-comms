@@ -40,6 +40,8 @@ pub struct RelayRoleDeps {
     pub readvertise: NotifyFn,
     pub on_error: ErrorCallbackFn,
     pub local_networks: Option<LocalNetworksFn>,
+    /// How long a node waits at most for its machine to have a coordinator.
+    pub election_wait: Duration,
     /// How long a node that has a coordinator waits to hear of its relay before it dials another hub.
     pub machine_relay_wait: Duration,
     pub hub_reconnect_initial_delay_ms: u64,
@@ -57,6 +59,8 @@ struct RelayRoleState {
     /// Whether the node's own session is up on the public hub.
     upstream: bool,
     stopped: bool,
+    /// Since when the node has wanted a hub session with no coordinator it can reach.
+    without_coordinator_since: Option<Instant>,
     /// Since when the node has wanted a hub session with no relay on offer from its own machine.
     without_machine_relay_since: Option<Instant>,
     server: Option<Arc<RelayServer>>,
@@ -343,6 +347,7 @@ impl RelayRole {
                 return;
             }
             guard.hub_wanted = wanted;
+            guard.without_coordinator_since = None;
             guard.without_machine_relay_since = None;
         }
         self.spawn_reconcile();
@@ -350,15 +355,20 @@ impl RelayRole {
 
     /// Whether a node without a relay on its own machine should hold off dialling another hub, since the relay may only not have been announced to it yet.
     ///
-    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again. The wait therefore starts once there is a coordinator, however long its election takes.
+    /// A machine's coordinator starts its relay some time after it takes the role, and every other node there would dial the public hub in between, only to leave it again. The wait therefore starts once there is a coordinator, for whose election the node waits too, but not without end: nothing says that every node hears of one.
     fn awaits_machine_relay(&self) -> bool {
-        if (self.deps.awaits_coordinator)() {
-            self.stop_awaiting_machine_relay();
-            return true;
+        let awaits_coordinator = (self.deps.awaits_coordinator)();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if awaits_coordinator {
+            guard.without_machine_relay_since = None;
+            return guard
+                .without_coordinator_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < self.deps.election_wait;
         }
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        guard.without_coordinator_since = None;
+        guard
             .without_machine_relay_since
             .get_or_insert_with(Instant::now)
             .elapsed()
@@ -366,10 +376,9 @@ impl RelayRole {
     }
 
     fn stop_awaiting_machine_relay(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .without_machine_relay_since = None;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.without_coordinator_since = None;
+        guard.without_machine_relay_since = None;
     }
 
     fn collect_offers(&self) -> Vec<RelayOffer> {
@@ -629,6 +638,7 @@ mod tests {
             is_machine_local: Arc::new(|_| false),
             is_reachable: Arc::new(|_| true),
             awaits_coordinator: Arc::new(|| false),
+            election_wait: Duration::from_secs(60),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: Some(Arc::new(|| vec!["10.34.16.10/23".to_owned()])),
@@ -682,6 +692,7 @@ mod tests {
             is_machine_local: Arc::new(|_| true),
             is_reachable: Arc::new(|_| true),
             awaits_coordinator: Arc::new(|| false),
+            election_wait: Duration::from_secs(60),
             readvertise: Arc::new(|| {}),
             on_error: Arc::new(|_| {}),
             local_networks: None,
@@ -745,6 +756,26 @@ mod tests {
         );
         std::thread::sleep(2 * wait);
         assert_eq!(select().as_deref(), Some(public_hub));
+    }
+
+    #[test]
+    fn a_node_that_never_hears_of_a_coordinator_turns_to_the_public_hub_in_the_end() {
+        let public_hub = "wss://mesh.example.com/";
+        let wait = Duration::from_millis(20);
+        let mut role = node_offered(Vec::new(), Duration::ZERO);
+        let deps = &mut Arc::get_mut(&mut role)
+            .expect("nobody else holds the role")
+            .deps;
+        deps.awaits_coordinator = Arc::new(|| true);
+        deps.election_wait = wait;
+        assert_eq!(role.select_url(public_hub, &HashSet::new()), None);
+        std::thread::sleep(2 * wait);
+        for _ in 0..2 {
+            assert_eq!(
+                role.select_url(public_hub, &HashSet::new()).as_deref(),
+                Some(public_hub)
+            );
+        }
     }
 
     #[test]
