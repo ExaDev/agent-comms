@@ -4809,7 +4809,7 @@ impl NativeMeshNode {
                     } => {
                         let me = self.clone();
                         if await_after_transport_shutdown {
-                            // The farewell is on its way to everybody by then, and only the answers of the slow ones are missing.
+                            // By then the farewell is on its way to every peer that still reads, and only answers are missing.
                             let _ = tokio::time::timeout(
                                 FAREWELL_WAIT,
                                 me.broadcast_mesh_message(&message),
