@@ -1594,6 +1594,8 @@ async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
         let link = CuttableHubLink::to(public_hub.port()).await;
         let (node, _) = make_node_with(port, &errors, |cfg| {
             cfg.node_options.hub_url = Some(link.url.clone());
+            // On a slow machine the others would claim the role too after a shorter wait, and each that does dials the hub.
+            cfg.node_options.coordinator_claim_wait_ms = 15_000;
         });
         node.init().await.expect("init");
         register_visible(&node, &format!("store-{pid}"), f64::from(pid)).await;
@@ -1612,6 +1614,19 @@ async fn only_the_new_coordinator_dials_the_public_hub_when_one_leaves() {
     };
     assert_eq!(dials(&machine), vec![1, 0, 0, 0, 0]);
 
+    // Which node takes the role next is decided among those that know each other.
+    wait_until(
+        || async {
+            machine.iter().all(|(node, _)| {
+                let known = node.sessions_per_peer();
+                machine.iter().all(|(other, _)| {
+                    known.contains_key(other.peer_id()) || other.peer_id() == node.peer_id()
+                })
+            })
+        },
+        "every node has a session to every other",
+    )
+    .await;
     let (coordinator, _link) = machine.remove(0);
     coordinator.shutdown().await;
     wait_until(
