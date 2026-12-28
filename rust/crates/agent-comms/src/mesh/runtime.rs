@@ -749,7 +749,11 @@ impl NativeMeshNode {
                 readvertise: relay_readvertise,
                 on_error: relay_error,
                 local_networks: None,
-                election_wait: Duration::from_millis(config.node_options.coordinator_claim_wait_ms),
+                // Another node may claim the role only at the end of this wait, and that claim still has to arrive.
+                election_wait: Duration::from_millis(
+                    config.node_options.coordinator_claim_wait_ms
+                        + 2 * config.hub_link_poll_interval_ms,
+                ),
                 // A coordinator finds at its next poll at the latest that it wants a hub session, and then starts its relay and announces it.
                 machine_relay_wait: Duration::from_millis(config.hub_link_poll_interval_ms),
                 hub_reconnect_initial_delay_ms: config.hub_reconnect_initial_delay_ms,
@@ -3238,7 +3242,7 @@ impl NativeMeshNode {
 
     /// Sends the advert to every session at once, and waits for that no longer than [`ADVERT_SEND_WAIT`].
     ///
-    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to finish, since stopping it could leave half a frame on the connection.
+    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to finish, so that a peer which is only slow still gets the advert.
     async fn send_advert_to_peers(
         &self,
         sessions: Vec<(u64, Arc<Session>)>,
@@ -3254,17 +3258,14 @@ impl NativeMeshNode {
                 }
                 *waiting += 1;
             }
-            let me = self.clone();
+            let in_flight = AdvertInFlight {
+                node: self.clone(),
+                session_id,
+            };
             let extensions = extensions.clone();
             sends.spawn(async move {
+                let _in_flight = in_flight;
                 let _ = session.send_gossip_update(extensions).await;
-                let mut state = me.lock_state();
-                if let Some(waiting) = state.adverts_in_flight.get_mut(&session_id) {
-                    *waiting -= 1;
-                    if *waiting == 0 {
-                        state.adverts_in_flight.remove(&session_id);
-                    }
-                }
             });
         }
         finish_or_leave(sends, ADVERT_SEND_WAIT).await;
@@ -3992,7 +3993,8 @@ impl NativeMeshNode {
                     .get(&peer_hex)
                     .is_some_and(|(sid, _)| *sid == session_id);
                 // The peer is still there while another session to it is.
-                let peer_left = (was_tracked || was_enrolled) && other.is_none();
+                let peer_left = was_tracked && other.is_none();
+                let never_arrived = was_enrolled && !was_tracked && other.is_none();
                 if was_tracked {
                     match other {
                         Some(other) => state.peer_sessions.insert(peer_hex.clone(), other),
@@ -4026,6 +4028,14 @@ impl NativeMeshNode {
                     state.node.handle_transport_event(
                         &host,
                         TransportEvent::PeerDisconnected {
+                            connection_id: peer_hex.clone(),
+                        },
+                    )
+                } else if never_arrived && !shut_down {
+                    let host = state.host.clone();
+                    state.node.handle_transport_event(
+                        &host,
+                        TransportEvent::ElectionSessionLost {
                             connection_id: peer_hex.clone(),
                         },
                     )
@@ -6327,6 +6337,24 @@ impl ToolHost for NativeToolHost {
         {
             Ok(res) => res,
             Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+/// Counts one advert as being sent on a session until it is dropped, whether the send has ended or was stopped.
+struct AdvertInFlight {
+    node: NativeMeshNode,
+    session_id: u64,
+}
+
+impl Drop for AdvertInFlight {
+    fn drop(&mut self) {
+        let mut state = self.node.lock_state();
+        if let Some(waiting) = state.adverts_in_flight.get_mut(&self.session_id) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                state.adverts_in_flight.remove(&self.session_id);
+            }
         }
     }
 }
