@@ -142,8 +142,8 @@ const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
 /// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
 const COORDINATOR_REJOIN_INTERVAL_MS: u64 = 2_000;
 
-/// How long a gossip pass waits for its adverts to be sent before it goes on without the slow ones.
-const ADVERT_SEND_WAIT: Duration = Duration::from_secs(1);
+/// How long a message for every peer, which none has to answer, waits to be sent before its sender goes on without the slow ones.
+pub(super) const PEER_SEND_WAIT: Duration = Duration::from_secs(1);
 
 /// How many adverts may wait to be sent on one session: one that may be out of date, and the one that replaces it.
 const ADVERTS_IN_FLIGHT_PER_SESSION: usize = 2;
@@ -3011,7 +3011,9 @@ impl NativeMeshNode {
         }
     }
 
-    /// Broadcasts one opaque `MeshMessage` across every tracked peer session.
+    /// Broadcasts one opaque `MeshMessage` across every tracked peer session, and returns once each has answered or run out of time.
+    ///
+    /// Every peer is sent it at the same time: a node that joins is reached by the coordinator only once this message has told the coordinator of it, which must not wait for the peers that are slow to answer.
     pub async fn broadcast_mesh_message(&self, message: &MeshMessage) {
         let sessions: Vec<Arc<Session>> = {
             let state = self.lock_state();
@@ -3025,11 +3027,16 @@ impl NativeMeshNode {
             return;
         };
         let deadline = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
+        let mut sends = tokio::task::JoinSet::new();
         for session in sessions {
-            let _ = session
-                .send_manage_request(cmd.clone(), frame_scope(), None, Some(deadline))
-                .await;
+            let cmd = cmd.clone();
+            sends.spawn(async move {
+                let _ = session
+                    .send_manage_request(cmd, frame_scope(), None, Some(deadline))
+                    .await;
+            });
         }
+        while sends.join_next().await.is_some() {}
     }
 
     /// Sends a manage/room request to `member_id` directly if connected, or through the
@@ -3240,7 +3247,7 @@ impl NativeMeshNode {
         let _ = session.send_gossip_update(peer_pairs).await;
     }
 
-    /// Sends the advert to every session at once, and waits for that no longer than [`ADVERT_SEND_WAIT`].
+    /// Sends the advert to every session at once, and waits for that no longer than [`PEER_SEND_WAIT`].
     ///
     /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to finish, so that a peer which is only slow still gets the advert.
     async fn send_advert_to_peers(
@@ -3268,7 +3275,7 @@ impl NativeMeshNode {
                 let _ = session.send_gossip_update(extensions).await;
             });
         }
-        finish_or_leave(sends, ADVERT_SEND_WAIT).await;
+        finish_or_leave(sends, PEER_SEND_WAIT).await;
     }
 
     /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
@@ -6360,7 +6367,7 @@ impl Drop for AdvertInFlight {
 }
 
 /// Waits for `tasks` no longer than `limit`, and leaves those that are not done by then running.
-async fn finish_or_leave(mut tasks: tokio::task::JoinSet<()>, limit: Duration) {
+pub(super) async fn finish_or_leave(mut tasks: tokio::task::JoinSet<()>, limit: Duration) {
     let all_done = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(limit, all_done).await.is_err() {
         tasks.detach_all();
