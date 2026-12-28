@@ -138,6 +138,15 @@ const SHARES_STATE_KEY: &str = "sharesStateOnConnect";
 /// Set in the reply to an introduction by a node that still counts the peer as present when one of their two sessions closes. A node without it takes the peer for gone, so its sessions are left alone.
 const KEEPS_PEER_KEY: &str = "keepsPeerWithAnotherSession";
 const DRAIN_CLOSE_TIMEOUT_MS: u64 = 500;
+
+/// How long a node that shuts down waits for all its sessions to close.
+const SESSIONS_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a node that shuts down waits for its peers to answer that it is leaving. Whoever ended it may not wait much longer, and the role still has to be handed over.
+const FAREWELL_WAIT: Duration = Duration::from_secs(3);
+
+/// After what time a message that no peer answers is given up if it still waits to be sent: the time an answer may take to any other.
+pub(super) const STUCK_SEND_LIMIT: Duration = Duration::from_millis(ROOM_REQUEST_TIMEOUT_MS as u64);
 /// How long a node that belongs to no coordinator waits before it dials the well-known port again.
 /// It is well inside the wait before a claim, so a node that missed one dial joins without claiming.
 const COORDINATOR_REJOIN_INTERVAL_MS: u64 = 2_000;
@@ -899,6 +908,12 @@ impl NativeMeshNode {
     #[must_use]
     pub fn has_coordinator_connection(&self) -> bool {
         self.lock_state().coordinator_session_id.is_some()
+    }
+
+    /// How many adverts this node is still sending to its direct peers.
+    #[must_use]
+    pub fn adverts_waiting(&self) -> usize {
+        self.lock_state().adverts_in_flight.values().sum()
     }
 
     /// How many sessions this node currently holds open to each peer, keyed by the peer's device id in hex. Every session is one established connection, so this is the node's connection count broken down by the peer at the far end.
@@ -3249,7 +3264,7 @@ impl NativeMeshNode {
 
     /// Sends the advert to every session at once, and waits for that no longer than [`PEER_SEND_WAIT`].
     ///
-    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to finish, so that a peer which is only slow still gets the advert.
+    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to go on, so that a peer which is only slow still gets the advert, but not for good, since the session cannot be closed before it ends.
     async fn send_advert_to_peers(
         &self,
         sessions: Vec<(u64, Arc<Session>)>,
@@ -3272,7 +3287,9 @@ impl NativeMeshNode {
             let extensions = extensions.clone();
             sends.spawn(async move {
                 let _in_flight = in_flight;
-                let _ = session.send_gossip_update(extensions).await;
+                let _ =
+                    tokio::time::timeout(STUCK_SEND_LIMIT, session.send_gossip_update(extensions))
+                        .await;
             });
         }
         finish_or_leave(sends, PEER_SEND_WAIT).await;
@@ -4750,17 +4767,24 @@ impl NativeMeshNode {
                             state.coordinator_device_hex = None;
                             (draining, to_close)
                         };
+                        let mut closes = tokio::task::JoinSet::new();
                         for session in to_close {
-                            let _ = session.close().await;
+                            closes.spawn(async move {
+                                let _ = session.close().await;
+                            });
                         }
                         for (notify, session) in draining {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(DRAIN_CLOSE_TIMEOUT_MS),
-                                notify.notified(),
-                            )
-                            .await;
-                            let _ = session.close().await;
+                            closes.spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(DRAIN_CLOSE_TIMEOUT_MS),
+                                    notify.notified(),
+                                )
+                                .await;
+                                let _ = session.close().await;
+                            });
                         }
+                        // A session closes only once a send that is waiting on it has ended, which takes as long as its peer does not read.
+                        finish_or_leave(closes, SESSIONS_CLOSE_WAIT).await;
                     }
                     MeshEffect::AwaitCloseListeners => {
                         tokio::task::yield_now().await;
@@ -4792,7 +4816,12 @@ impl NativeMeshNode {
                     } => {
                         let me = self.clone();
                         if await_after_transport_shutdown {
-                            me.broadcast_mesh_message(&message).await;
+                            // The farewell is on its way to everybody by then, and only the answers of the slow ones are missing.
+                            let _ = tokio::time::timeout(
+                                FAREWELL_WAIT,
+                                me.broadcast_mesh_message(&message),
+                            )
+                            .await;
                         } else {
                             let guard = InflightOutboundGuard::new(&self.inner);
                             tokio::spawn(async move {

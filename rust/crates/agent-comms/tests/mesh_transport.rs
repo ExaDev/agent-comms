@@ -1447,6 +1447,54 @@ async fn peers_that_do_not_answer_keep_a_broadcast_from_nobody() {
     holder.shutdown().await;
 }
 
+/// A send to a peer that reads nothing waits once its queue and the connection are full, and holds on to the session meanwhile.
+#[tokio::test]
+async fn a_node_shuts_down_in_spite_of_a_peer_that_has_stopped_reading() {
+    const ADVERT_BYTES: usize = 200_000;
+    const ADVERTS: usize = 400;
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, _) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
+    // The working directory is part of the advert, and makes it as long as the test needs.
+    holder
+        .register_agent(&RegisterAgentInput {
+            name: "holder".to_owned(),
+            harness: "rust".to_owned(),
+            cwd: format!("/tmp/{}", "x".repeat(ADVERT_BYTES)),
+            pid: f64::from(std::process::id()),
+            visibility: Visibility::Visible,
+            tags: Vec::new(),
+        })
+        .await
+        .expect("register holder");
+    let mut connection = TlsTransport::new(TlsIdentity::generate_p256())
+        .connect(&format!("127.0.0.1:{coord_port}"))
+        .await
+        .expect("raw connect");
+    // Taken so that the connection stays open, and never read.
+    let _unread = connection.receive().expect("the frames of the holder");
+    wait_until(
+        || !holder.sessions_per_peer().is_empty(),
+        "the holder has a session to the peer",
+    )
+    .await;
+    for _ in 0..ADVERTS {
+        holder.trigger_gossip_readvertise().await;
+        if holder.adverts_waiting() > 1 {
+            break;
+        }
+    }
+    assert!(
+        holder.adverts_waiting() > 1,
+        "the connection never filled up"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), holder.shutdown())
+        .await
+        .expect("the shutdown ends");
+}
+
 /// A coordinator that ends every session on the introduction, before it has answered it.
 struct CoordinatorThatHangsUp {
     session: Arc<OnceLock<Arc<Session>>>,
