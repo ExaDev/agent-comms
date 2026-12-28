@@ -1348,6 +1348,105 @@ async fn a_frame_arriving_during_shutdown_does_not_cost_the_handover() {
     .await;
 }
 
+/// A peer that notes the state updates it is sent, and answers them only if `answers` is set.
+struct UpdatedPeer {
+    answers: bool,
+    updated: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for UpdatedPeer {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        let command = manage_command_to_json(&request.command);
+        let method = command
+            .pointer("/params/message/method")
+            .and_then(serde_json::Value::as_str);
+        if method == Some("state_update") {
+            self.updated.store(true, Ordering::SeqCst);
+            if !self.answers {
+                std::future::pending::<()>().await;
+            }
+        }
+        ManageOutcome::Ok(ManageOk {
+            extra: CanonicalMap::new(),
+        })
+    }
+}
+
+/// A peer is given 15 seconds to answer, and one that has to wait for several such peers hears of a change, or of a node that joined, only after a multiple of that.
+#[tokio::test]
+async fn peers_that_do_not_answer_keep_a_broadcast_from_nobody() {
+    let coord_port = free_port().await;
+    let events = Arc::new(RecordedEvents::default());
+    let (holder, _) = make_node(coord_port, &events);
+    holder.init().await.expect("init holder");
+
+    let mut peers = Vec::new();
+    for answers in [false, false, false, false, true] {
+        let identity = generate_identity(&StdHost::new()).expect("identity");
+        let tls = TlsTransport::new(
+            TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
+        );
+        let connection = tls
+            .connect(&format!("127.0.0.1:{coord_port}"))
+            .await
+            .expect("raw connect");
+        let updated = Arc::new(AtomicBool::new(false));
+        let registry = HandlerRegistry::new().fallback(Arc::new(UpdatedPeer {
+            answers,
+            updated: Arc::clone(&updated),
+        }));
+        let session = Session::accept(connection, [DOMAIN.to_owned()], registry)
+            .await
+            .expect("raw session");
+        let introduced = session
+            .0
+            .send_manage_request(
+                build_frame_command(&MeshMessage::Introduce {
+                    peer_id: hex_encode_lower(&identity.device_id),
+                    data_port: 1.0,
+                })
+                .expect("introduce frame"),
+                frame_scope(),
+                None,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .expect("introduce outcome");
+        assert!(matches!(introduced, ManageOutcome::Ok(_)));
+        peers.push((session, updated));
+    }
+    for (_, updated) in &peers {
+        updated.store(false, Ordering::SeqCst);
+    }
+
+    let broadcast = {
+        let holder = holder.clone();
+        tokio::spawn(async move {
+            holder
+                .broadcast_mesh_message(&MeshMessage::StateUpdate {
+                    patch: MeshStatePatch::AgentOffline {
+                        agent_id: "11".repeat(32),
+                    },
+                })
+                .await;
+        })
+    };
+    // Shorter than the time one peer has to answer.
+    wait_until(
+        || {
+            peers
+                .iter()
+                .all(|(_, updated)| updated.load(Ordering::SeqCst))
+        },
+        "every peer is sent the update",
+    )
+    .await;
+    broadcast.abort();
+    drop(peers);
+    holder.shutdown().await;
+}
+
 /// A coordinator that ends every session on the introduction, before it has answered it.
 struct CoordinatorThatHangsUp {
     session: Arc<OnceLock<Arc<Session>>>,
