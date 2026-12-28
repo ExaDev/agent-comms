@@ -68,8 +68,8 @@ use agent_comms_core::user_identity::{UserIdentityOptions, read_account_contents
 
 use super::cbor_json::{cbor_to_json, json_to_cbor};
 use super::runtime::{
-    AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler, RuntimeInner,
-    SessionRequestContext, push_delivery_effect,
+    AccountInviteOutcome, NativeMeshCallbacks, NativeMeshNode, NativeRoomVerbHandler,
+    PEER_SEND_WAIT, RuntimeInner, SessionRequestContext, finish_or_leave, push_delivery_effect,
 };
 
 const ROOM_VERBS: [&str; 8] = [
@@ -1599,9 +1599,15 @@ impl NativeMeshNode {
                 .map(|(_, s)| Arc::clone(s))
                 .collect()
         };
+        // A peer that has stopped reading must not keep a revocation from the others.
+        let mut sends = tokio::task::JoinSet::new();
         for session in sessions {
-            let _ = session.send_revocation_announce(entries.clone()).await;
+            let entries = entries.clone();
+            sends.spawn(async move {
+                let _ = session.send_revocation_announce(entries).await;
+            });
         }
+        finish_or_leave(sends, PEER_SEND_WAIT).await;
         if let Some(hub_session) = self.inner.hub.current_session() {
             let _ = hub_session.send_revocation_announce(entries).await;
         }
