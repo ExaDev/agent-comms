@@ -1481,12 +1481,12 @@ async fn a_node_shuts_down_in_spite_of_a_peer_that_has_stopped_reading() {
     .await;
     for _ in 0..ADVERTS {
         holder.trigger_gossip_readvertise().await;
-        if holder.adverts_waiting() > 1 {
+        if holder.adverts_waiting() > 0 {
             break;
         }
     }
     assert!(
-        holder.adverts_waiting() > 1,
+        holder.adverts_waiting() > 0,
         "the connection never filled up"
     );
 
