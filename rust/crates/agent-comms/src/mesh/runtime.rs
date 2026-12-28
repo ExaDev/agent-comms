@@ -154,9 +154,6 @@ const COORDINATOR_REJOIN_INTERVAL_MS: u64 = 2_000;
 /// How long a message for every peer, which none has to answer, waits to be sent before its sender goes on without the slow ones.
 pub(super) const PEER_SEND_WAIT: Duration = Duration::from_secs(1);
 
-/// How many adverts may wait to be sent on one session: one that may be out of date, and the one that replaces it.
-const ADVERTS_IN_FLIGHT_PER_SESSION: usize = 2;
-
 /// Metadata describing where an incoming room-verb request arrived from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomRequestOrigin {
@@ -367,8 +364,8 @@ pub(super) struct CoreState {
     /// The rooms this device has asked to join and has no answer for yet. The owner counts it as a
     /// member before the answer arrives, so a message can come first.
     pub(super) joining_rooms: HashSet<String>,
-    /// How many adverts are being sent on each session that has any.
-    adverts_in_flight: HashMap<u64, usize>,
+    /// The sessions an advert is being sent on, each with the advert to send after it, if there is a newer one.
+    next_adverts: HashMap<u64, Option<AdvertExtensions>>,
     pub(super) pending_room_requests: PendingRoomRequestQueue<ManageParams>,
     draining_sessions: HashMap<u64, Arc<Notify>>,
     claim_wait_timer: Option<(u64, AbortHandle)>,
@@ -576,7 +573,7 @@ impl NativeMeshNode {
             next_pending_join_seq: 1,
             pending_join_resolvers: HashMap::new(),
             joining_rooms: HashSet::new(),
-            adverts_in_flight: HashMap::new(),
+            next_adverts: HashMap::new(),
             pending_room_requests: PendingRoomRequestQueue::new(),
         };
 
@@ -910,10 +907,11 @@ impl NativeMeshNode {
         self.lock_state().coordinator_session_id.is_some()
     }
 
-    /// How many adverts this node is still sending to its direct peers.
+    /// To how many direct peers an advert waits to be sent until the one before it is.
     #[must_use]
     pub fn adverts_waiting(&self) -> usize {
-        self.lock_state().adverts_in_flight.values().sum()
+        let state = self.lock_state();
+        state.next_adverts.values().flatten().count()
     }
 
     /// How many sessions this node currently holds open to each peer, keyed by the peer's device id in hex. Every session is one established connection, so this is the node's connection count broken down by the peer at the far end.
@@ -3238,58 +3236,75 @@ impl NativeMeshNode {
     /// Tells the peer of a session that has just opened of the relay this node serves, if it serves one.
     ///
     /// Every session opens with an advert that names no relay and takes the place of the one the peer holds, so without this the peer would know of no relay until the next gossip pass, whether or not another session had told it of one.
-    async fn announce_relay_to(&self, session: &Session) {
-        let Some(relay_offer) = self.relay_offer().filter(|urls| !urls.is_empty()) else {
+    async fn announce_relay_to(&self, session_id: u64, session: &Arc<Session>) {
+        if self.relay_offer().is_none_or(|urls| urls.is_empty()) {
+            return;
+        }
+        let Some((to_send, _)) = self.queue_adverts(Some((session_id, session))) else {
             return;
         };
-        let peer_pairs = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            let Ok(payloads) = state.node.build_gossip_payloads(
+        self.send_queued_adverts(to_send).await;
+    }
+
+    /// Has the present advert sent on `only`, or on every session to a direct peer, and returns the sessions no advert is being sent on yet, with what the hub is to be told.
+    ///
+    /// The advert is made and queued in one step, and one that waits is replaced, since a peer takes the advert it is sent last for the newest: an older one that arrived after it would hide the relay again.
+    fn queue_adverts(&self, only: Option<(u64, &Arc<Session>)>) -> Option<QueuedAdverts> {
+        let mut state = self.lock_state();
+        let host = state.host.clone();
+        let relay_offer = self.relay_offer().filter(|urls| !urls.is_empty());
+        let payloads = state
+            .node
+            .build_gossip_payloads(
                 &host,
                 self.inner.config.agent_comms_version.clone(),
                 self.inner.config.cc_peer_version.clone(),
-                Some(relay_offer),
-            ) else {
-                return;
-            };
-            let Ok(pairs) = json_map_to_extension_pairs(&payloads.peer_extensions) else {
-                return;
-            };
-            pairs
+                relay_offer,
+            )
+            .ok()?;
+        let peer_pairs = json_map_to_extension_pairs(&payloads.peer_extensions).ok()?;
+        let hub_pairs = payloads
+            .hub_extensions
+            .and_then(|m| json_map_to_extension_pairs(&m).ok().map(|pairs| (m, pairs)));
+        let sessions: Vec<(u64, Arc<Session>)> = match only {
+            Some((id, session)) => vec![(id, Arc::clone(session))],
+            None => state
+                .all_sessions
+                .iter()
+                .map(|(id, record)| (*id, Arc::clone(&record.session)))
+                .collect(),
         };
-        // A session that has already ended has nobody to tell.
-        let _ = session.send_gossip_update(peer_pairs).await;
+        let to_send = sessions
+            .into_iter()
+            .filter(|(id, _)| {
+                state
+                    .next_adverts
+                    .insert(*id, Some(peer_pairs.clone()))
+                    .is_none()
+            })
+            .collect();
+        Some((to_send, hub_pairs))
     }
 
-    /// Sends the advert to every session at once, and waits for that no longer than [`PEER_SEND_WAIT`].
+    /// Sends what is queued for every session of `to_send` at the same time, and waits for that no longer than [`PEER_SEND_WAIT`].
     ///
-    /// A peer that has stopped reading holds up only its own advert, and has at most [`ADVERTS_IN_FLIGHT_PER_SESSION`] of them waiting. A send that has begun is left to go on, so that a peer which is only slow still gets the advert, but not for good, since the session cannot be closed before it ends.
-    async fn send_advert_to_peers(
-        &self,
-        sessions: Vec<(u64, Arc<Session>)>,
-        extensions: Vec<(String, CborValue)>,
-    ) {
+    /// A peer that has stopped reading holds up only its own adverts. A send that has begun is left to go on, so that a peer which is only slow still gets it, but not for good, since the session cannot be closed before it ends.
+    async fn send_queued_adverts(&self, to_send: Vec<(u64, Arc<Session>)>) {
         let mut sends = tokio::task::JoinSet::new();
-        for (session_id, session) in sessions {
-            {
-                let mut state = self.lock_state();
-                let waiting = state.adverts_in_flight.entry(session_id).or_insert(0);
-                if *waiting >= ADVERTS_IN_FLIGHT_PER_SESSION {
-                    continue;
-                }
-                *waiting += 1;
-            }
-            let in_flight = AdvertInFlight {
+        for (session_id, session) in to_send {
+            let mut sender = AdvertSender {
                 node: self.clone(),
                 session_id,
+                finished: false,
             };
-            let extensions = extensions.clone();
             sends.spawn(async move {
-                let _in_flight = in_flight;
-                let _ =
-                    tokio::time::timeout(STUCK_SEND_LIMIT, session.send_gossip_update(extensions))
-                        .await;
+                while let Some(extensions) = sender.next_advert() {
+                    let _ = tokio::time::timeout(
+                        STUCK_SEND_LIMIT,
+                        session.send_gossip_update(extensions),
+                    )
+                    .await;
+                }
             });
         }
         finish_or_leave(sends, PEER_SEND_WAIT).await;
@@ -3297,32 +3312,10 @@ impl NativeMeshNode {
 
     /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
     async fn readvertise(&self, force: bool) {
-        let relay_offer = self.relay_offer().filter(|v| !v.is_empty());
-        let (sessions, peer_pairs, hub_pairs) = {
-            let mut state = self.lock_state();
-            let host = state.host.clone();
-            let Ok(payloads) = state.node.build_gossip_payloads(
-                &host,
-                self.inner.config.agent_comms_version.clone(),
-                self.inner.config.cc_peer_version.clone(),
-                relay_offer,
-            ) else {
-                return;
-            };
-            let Ok(peer_pairs) = json_map_to_extension_pairs(&payloads.peer_extensions) else {
-                return;
-            };
-            let hub_pairs = payloads
-                .hub_extensions
-                .and_then(|m| json_map_to_extension_pairs(&m).ok().map(|pairs| (m, pairs)));
-            let sessions: Vec<(u64, Arc<Session>)> = state
-                .all_sessions
-                .iter()
-                .map(|(id, r)| (*id, Arc::clone(&r.session)))
-                .collect();
-            (sessions, peer_pairs, hub_pairs)
+        let Some((to_send, hub_pairs)) = self.queue_adverts(None) else {
+            return;
         };
-        self.send_advert_to_peers(sessions, peer_pairs).await;
+        self.send_queued_adverts(to_send).await;
         if let Some((extensions, pairs)) = hub_pairs
             && let Some(hub_session) = self.inner.hub.current_session()
         {
@@ -3884,7 +3877,7 @@ impl NativeMeshNode {
     ) {
         let me = self.clone();
         tokio::spawn(async move {
-            me.announce_relay_to(&session).await;
+            me.announce_relay_to(session_id, &session).await;
             let mut reported_presence: Option<AgentStatus> = None;
             while let Some(ev) = events_rx.recv().await {
                 match ev {
@@ -6377,20 +6370,42 @@ impl ToolHost for NativeToolHost {
     }
 }
 
-/// Counts one advert as being sent on a session until it is dropped, whether the send has ended or was stopped.
-struct AdvertInFlight {
+type AdvertExtensions = Vec<(String, CborValue)>;
+
+/// The sessions on which sending has to begin, and the extensions of the advert for the hub, as they are compared and as they are sent.
+type QueuedAdverts = (
+    Vec<(u64, Arc<Session>)>,
+    Option<(serde_json::Map<String, Value>, AdvertExtensions)>,
+);
+
+/// The one task that sends adverts on a session, for as long as there are any.
+struct AdvertSender {
     node: NativeMeshNode,
     session_id: u64,
+    finished: bool,
 }
 
-impl Drop for AdvertInFlight {
-    fn drop(&mut self) {
+impl AdvertSender {
+    /// Takes the advert to send next. Without one the session is given up in the same step, so that whoever queues the next one starts a new sender.
+    fn next_advert(&mut self) -> Option<AdvertExtensions> {
         let mut state = self.node.lock_state();
-        if let Some(waiting) = state.adverts_in_flight.get_mut(&self.session_id) {
-            *waiting -= 1;
-            if *waiting == 0 {
-                state.adverts_in_flight.remove(&self.session_id);
-            }
+        let next = state
+            .next_adverts
+            .get_mut(&self.session_id)
+            .and_then(Option::take);
+        if next.is_none() {
+            state.next_adverts.remove(&self.session_id);
+            self.finished = true;
+        }
+        next
+    }
+}
+
+impl Drop for AdvertSender {
+    /// Gives the session up when the sender was stopped in the middle.
+    fn drop(&mut self) {
+        if !self.finished {
+            self.node.lock_state().next_adverts.remove(&self.session_id);
         }
     }
 }
