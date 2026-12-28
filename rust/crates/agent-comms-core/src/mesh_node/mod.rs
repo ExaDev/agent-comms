@@ -419,6 +419,12 @@ impl MeshNode {
             .incumbent_unreachable(&self.peer_id, &self.election_peers)
     }
 
+    /// Whether a peer has told this node of a coordinator, also of one it has no session to yet.
+    #[must_use]
+    pub fn knows_of_coordinator(&self) -> bool {
+        self.coordinator_role.knows_of_coordinator()
+    }
+
     /// Whether this node holds the elected coordinator role.
     #[must_use]
     pub const fn holds_coordinator_role(&self) -> bool {
