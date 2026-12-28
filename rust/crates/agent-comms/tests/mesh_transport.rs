@@ -1348,6 +1348,98 @@ async fn a_frame_arriving_during_shutdown_does_not_cost_the_handover() {
     .await;
 }
 
+/// A coordinator that ends every session on the introduction, before it has answered it.
+struct CoordinatorThatHangsUp {
+    session: Arc<OnceLock<Arc<Session>>>,
+    hung_up: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for CoordinatorThatHangsUp {
+    async fn handle(&self, _request: IncomingManageRequest) -> ManageOutcome {
+        // Its claim was sent before, and has arrived by now.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = self
+            .session
+            .get()
+            .expect("the session is set before it is used")
+            .close()
+            .await;
+        self.hung_up.store(true, Ordering::SeqCst);
+        ManageOutcome::Ok(ManageOk {
+            extra: CanonicalMap::new(),
+        })
+    }
+}
+
+/// Otherwise the node takes the coordinator it never got to know for one it can still reach, and neither claims the role nor finds another.
+#[tokio::test]
+async fn a_node_whose_introduction_fails_does_not_go_on_counting_on_that_coordinator() {
+    let coord_port = free_port().await;
+    let identity = generate_identity(&StdHost::new()).expect("identity");
+    let tls = TlsTransport::new(
+        TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
+    );
+    let coordinator = wire_mesh_wire::identity::DeviceId(identity.device_id);
+    let hung_up = Arc::new(AtomicBool::new(false));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let on_connection = {
+        let hung_up = Arc::clone(&hung_up);
+        Arc::new(move |connection: Box<dyn Connection>| {
+            let hung_up = Arc::clone(&hung_up);
+            let sessions = Arc::clone(&sessions);
+            tokio::spawn(async move {
+                let slot = Arc::new(OnceLock::new());
+                let registry = HandlerRegistry::new().fallback(Arc::new(CoordinatorThatHangsUp {
+                    session: Arc::clone(&slot),
+                    hung_up,
+                }));
+                let (session, events) = Session::accept(connection, [DOMAIN.to_owned()], registry)
+                    .await
+                    .expect("coordinator session");
+                let session = Arc::clone(slot.get_or_init(|| Arc::new(session)));
+                let _ = session
+                    .send_coordinator_claim(CoordinatorFrame {
+                        term: 1,
+                        coordinator,
+                        capacity_hint: None,
+                    })
+                    .await;
+                sessions.lock().unwrap().push((session, events));
+            });
+        })
+    };
+    let listening = tls
+        .listen(&format!("127.0.0.1:{coord_port}"), on_connection)
+        .await
+        .expect("listen");
+
+    let events = Arc::new(RecordedEvents::default());
+    let (node, node_id) = make_node(coord_port, &events);
+    let starting = {
+        let node = node.clone();
+        tokio::spawn(async move { node.init().await })
+    };
+    wait_until(
+        || hung_up.load(Ordering::SeqCst),
+        "the coordinator hangs up",
+    )
+    .await;
+    drop(listening);
+    starting.await.expect("init task").expect("init");
+
+    wait_until(
+        || node.holds_coordinator_role(),
+        "the node takes the role itself",
+    )
+    .await;
+    assert_eq!(
+        node.coordinator_claim().map(|claim| claim.holder),
+        Some(node_id)
+    );
+    node.shutdown().await;
+}
+
 /// A peer that answers every frame with a bare `Ok`, as a node that only shares its state with whoever dials it does.
 struct BareReplyPeer;
 

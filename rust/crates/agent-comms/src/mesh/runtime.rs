@@ -3267,13 +3267,7 @@ impl NativeMeshNode {
                 }
             });
         }
-        let all_sent = async { while sends.join_next().await.is_some() {} };
-        if tokio::time::timeout(ADVERT_SEND_WAIT, all_sent)
-            .await
-            .is_err()
-        {
-            sends.detach_all();
-        }
+        finish_or_leave(sends, ADVERT_SEND_WAIT).await;
     }
 
     /// One gossip re-advertisement pass: every peer session, and the hub session when it has something to hear or `force` says so.
@@ -6334,6 +6328,42 @@ impl ToolHost for NativeToolHost {
             Ok(res) => res,
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+/// Waits for `tasks` no longer than `limit`, and leaves those that are not done by then running.
+async fn finish_or_leave(mut tasks: tokio::task::JoinSet<()>, limit: Duration) {
+    let all_done = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(limit, all_done).await.is_err() {
+        tasks.detach_all();
+    }
+}
+
+#[cfg(test)]
+mod advert_send_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_send_that_is_stuck_neither_holds_up_the_others_nor_is_cut_off() {
+        let release = Arc::new(Notify::new());
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let mut sends = tokio::task::JoinSet::new();
+        for number in 0..3 {
+            let (release, sent) = (Arc::clone(&release), sent.clone());
+            sends.spawn(async move {
+                if number == 0 {
+                    release.notified().await;
+                }
+                sent.send(number).expect("the test still listens");
+            });
+        }
+        finish_or_leave(sends, Duration::from_millis(100)).await;
+        let mut done = [received.try_recv(), received.try_recv()].map(Result::ok);
+        done.sort_unstable();
+        assert_eq!(done, [Some(1), Some(2)]);
+        assert!(received.try_recv().is_err());
+        release.notify_one();
+        assert_eq!(received.recv().await, Some(0));
     }
 }
 
