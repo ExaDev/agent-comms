@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v12.0.0 - 2026-12-29
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**mesh**) upgrade the wire-mesh transport - (a82d267) - *Mearman*
+#### Bug Fixes
+- (**build**) allow native clock and log wrappers for rustix - (5dd511f) - *Mearman*
+- (**build**) allow the pinned Fabric dependency source - (72030a0) - *Mearman*
+- (**deps**) pick up the wire-mesh Rust floor fix - (c872fb6) - *Mearman*
+- (**mesh**) preserve session behaviour on the new wire-mesh pin - (ccdaf51) - *Mearman*
+
+- - -
+
 ## v11.4.12 - 2026-12-29
 #### Bug Fixes
 - (**mesh**) give a busy coordinator time to announce its relay - (9844c85) - *Mearman*
