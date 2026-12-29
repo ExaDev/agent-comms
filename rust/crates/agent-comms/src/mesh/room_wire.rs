@@ -124,7 +124,7 @@ struct WeakRoomVerbHandler {
 impl NativeRoomVerbHandler for WeakRoomVerbHandler {
     async fn handle(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(inner) = self.inner.upgrade() else {
@@ -387,7 +387,7 @@ impl NativeMeshNode {
     pub(super) async fn dispatch_room_verb(
         &self,
         verb: &str,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         match verb {
@@ -530,7 +530,7 @@ impl NativeMeshNode {
 
     async fn handle_room_send(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -642,7 +642,7 @@ impl NativeMeshNode {
 
     async fn handle_room_notify(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -697,7 +697,7 @@ impl NativeMeshNode {
 
     async fn handle_room_read(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -784,7 +784,7 @@ impl NativeMeshNode {
 
     async fn handle_room_members(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -820,7 +820,7 @@ impl NativeMeshNode {
 
     async fn handle_room_join(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1019,7 +1019,7 @@ impl NativeMeshNode {
     /// Only the room's owner invites to it, and says whether it has this device as a member. If it does not, this device is not in the room until it joins, whatever a record of the room says. If it does, a device that is in the room stays in it, and one that never joined is still only invited: nobody else decides that this device joins a room.
     async fn handle_room_invite(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1106,7 +1106,7 @@ impl NativeMeshNode {
 
     async fn handle_room_leave(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1592,7 +1592,7 @@ impl NativeMeshNode {
         if entries.is_empty() {
             return;
         }
-        let sessions: Vec<Arc<wire_mesh_kernel::domain::Session>> = {
+        let sessions: Vec<Arc<wire_mesh_tokio::domain::Session>> = {
             let state = self.lock_state();
             state
                 .peer_sessions
@@ -2097,7 +2097,7 @@ impl NativeMeshNode {
 
     async fn handle_account_join(
         &self,
-        request: wire_mesh_kernel::domain::IncomingManageRequest,
+        request: wire_mesh_tokio::domain::IncomingManageRequest,
     ) -> ManageOutcome {
         self.prune_expired_account_invites();
         let ManageParams::Json(ref map) = request.command.params else {

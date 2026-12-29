@@ -40,7 +40,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use wire_mesh_kernel::adapters::SystemClock;
-use wire_mesh_kernel::domain::IncomingManageRequest;
 use wire_mesh_kernel::domain::peer_advert::sign_peer_advert;
 use wire_mesh_kernel::ports::{Clock, Identity};
 use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
@@ -53,6 +52,7 @@ use wire_mesh_kernel::wire::transport::{
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_kernel::wire::{Frame, decode_frame, encode_frame};
 use wire_mesh_tokio::adapters::tcp_transport::MAX_FRAME_BYTES;
+use wire_mesh_tokio::domain::IncomingManageRequest;
 
 use ports::port_no_system_hands_out;
 

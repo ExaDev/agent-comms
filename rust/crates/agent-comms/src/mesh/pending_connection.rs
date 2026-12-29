@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
-use wire_mesh_kernel::domain::Session;
 use wire_mesh_kernel::wire::management::ManageOutcome;
+use wire_mesh_tokio::domain::Session;
 
 pub(crate) struct PendingConnectionEntry {
     pub session_id: u64,
