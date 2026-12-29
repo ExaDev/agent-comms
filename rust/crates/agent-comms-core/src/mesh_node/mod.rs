@@ -1271,6 +1271,7 @@ impl MeshNode {
                 agent_id,
                 &room_id,
                 DeliveryEvent::RoomMembers {
+                    id: None,
                     room: room_id.clone(),
                     members,
                 },
@@ -1282,6 +1283,7 @@ impl MeshNode {
             self.delivery.deliver_to_room(
                 &room_id,
                 &DeliveryEvent::MemberJoined {
+                    id: None,
                     room: room_id.clone(),
                     agent: agent_id.to_owned(),
                 },
@@ -1384,6 +1386,7 @@ impl MeshNode {
             self.delivery.deliver_to_room(
                 room_id,
                 &DeliveryEvent::MemberLeft {
+                    id: None,
                     room: room_id.to_owned(),
                     agent: agent_id.to_owned(),
                 },
@@ -1478,6 +1481,7 @@ impl MeshNode {
                 target_id,
                 &room_id,
                 DeliveryEvent::MemberLeft {
+                    id: None,
                     room: room_id.clone(),
                     agent: target_id.to_owned(),
                 },
@@ -1489,6 +1493,7 @@ impl MeshNode {
             self.delivery.deliver_to_room(
                 &room_id,
                 &DeliveryEvent::MemberLeft {
+                    id: None,
                     room: room_id.clone(),
                     agent: target_id.to_owned(),
                 },

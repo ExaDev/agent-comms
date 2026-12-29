@@ -62,16 +62,17 @@ pub fn format_for_terminal(event: &DeliveryEvent) -> String {
                 message.from, message.content
             )
         }
-        DeliveryEvent::MemberJoined { room, agent } => {
+        DeliveryEvent::MemberJoined { room, agent, .. } => {
             format!("{GREEN}→ {agent} joined {room}{RESET}")
         }
-        DeliveryEvent::MemberLeft { room, agent } => {
+        DeliveryEvent::MemberLeft { room, agent, .. } => {
             format!("{YELLOW}← {agent} left {room}{RESET}")
         }
         DeliveryEvent::MemberStatus {
             room,
             agent,
             status,
+            ..
         } => {
             format!(
                 "{CYAN}● {agent} is now {} in {room}{RESET}",
@@ -110,7 +111,7 @@ pub fn format_for_terminal(event: &DeliveryEvent) -> String {
         } => {
             format!("{YELLOW}✗ {agent_name} declined invite to {room}: \"{reason}\"{RESET}")
         }
-        DeliveryEvent::RoomMembers { room, members } => {
+        DeliveryEvent::RoomMembers { room, members, .. } => {
             let names: Vec<String> = members
                 .iter()
                 .map(|m| format!("{} ({})", m.name, agent_status_str(m.status)))
@@ -536,6 +537,7 @@ mod tests {
 
         assert_eq!(
             format_for_terminal(&DeliveryEvent::MemberJoined {
+                id: None,
                 room: "lobby".to_owned(),
                 agent: "alice".to_owned(),
             }),
@@ -543,6 +545,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::MemberLeft {
+                id: None,
                 room: "lobby".to_owned(),
                 agent: "alice".to_owned(),
             }),
@@ -550,6 +553,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::MemberStatus {
+                id: None,
                 room: "lobby".to_owned(),
                 agent: "alice".to_owned(),
                 status: AgentStatus::Busy,
@@ -558,6 +562,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::DeliveryStatus {
+                id: None,
                 message_id: "m3".to_owned(),
                 agent: "bob".to_owned(),
                 delivery: MessageDelivery::Queued {
@@ -569,6 +574,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::RoomInvite {
+                id: None,
                 room: "priv".to_owned(),
                 room_description: "Private team".to_owned(),
                 from: "a1".to_owned(),
@@ -579,6 +585,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::RoomInvite {
+                id: None,
                 room: "priv".to_owned(),
                 room_description: String::new(),
                 from: "a1".to_owned(),
@@ -589,6 +596,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::InviteDeclined {
+                id: None,
                 room: "priv".to_owned(),
                 agent: "b1".to_owned(),
                 agent_name: "Bob".to_owned(),
@@ -598,6 +606,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::RoomMembers {
+                id: None,
                 room: "lobby".to_owned(),
                 members: vec![
                     RoomMember {
@@ -616,6 +625,7 @@ mod tests {
         );
         assert_eq!(
             format_for_terminal(&DeliveryEvent::NameChanged {
+                id: None,
                 agent: "a1".to_owned(),
                 old_name: "Old".to_owned(),
                 new_name: "New".to_owned(),

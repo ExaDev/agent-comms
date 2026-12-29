@@ -467,6 +467,7 @@ impl FileStoreCore {
             host,
             room_id,
             &DeliveryEvent::MemberJoined {
+                id: None,
                 room: room_id.to_owned(),
                 agent: agent_id.to_owned(),
             },
@@ -505,6 +506,7 @@ impl FileStoreCore {
             host,
             room_id,
             &DeliveryEvent::MemberLeft {
+                id: None,
                 room: room_id.to_owned(),
                 agent: agent_id.to_owned(),
             },
@@ -551,6 +553,7 @@ impl FileStoreCore {
             host,
             target_id,
             &DeliveryEvent::RoomInvite {
+                id: None,
                 room: room_id.to_owned(),
                 room_description: room.description,
                 from: inviter_id.to_owned(),
@@ -596,6 +599,7 @@ impl FileStoreCore {
             host,
             &room.owner,
             &DeliveryEvent::InviteDeclined {
+                id: None,
                 room: room_id.to_owned(),
                 agent: agent_id.to_owned(),
                 agent_name: decliner.map_or_else(|| agent_id.to_owned(), |a| a.name),
@@ -1215,6 +1219,7 @@ mod tests {
         let poison = join_path(host.path_style(), &deliv_dir, "0-poison.json");
         host.write_text(&poison, "{not json", None).unwrap();
         let stuck_evt = DeliveryEvent::MemberJoined {
+            id: None,
             room: "room".to_owned(),
             agent: "other".to_owned(),
         };

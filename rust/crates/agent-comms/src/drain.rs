@@ -471,6 +471,7 @@ mod tests {
 
         // Informational status event appends without creating wake marker.
         let status = DeliveryEvent::DeliveryStatus {
+            id: None,
             message_id: "m0".to_owned(),
             agent: "alice".to_owned(),
             delivery: MessageDelivery::Delivered,

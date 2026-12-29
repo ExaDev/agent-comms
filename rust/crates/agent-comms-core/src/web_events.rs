@@ -454,6 +454,7 @@ mod tests {
         delivery_queues.set(
             "a1".to_owned(),
             vec![DeliveryEvent::MemberJoined {
+                id: None,
                 room: "r".to_owned(),
                 agent: "a1".to_owned(),
             }],

@@ -2478,6 +2478,7 @@ impl NativeMeshNode {
                     &host,
                     target_id,
                     DeliveryEvent::RoomInvite {
+                        id: None,
                         room: plan.room_id,
                         room_description,
                         from: inviter_id.to_owned(),
