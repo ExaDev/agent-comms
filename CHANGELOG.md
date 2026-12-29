@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v11.4.12 - 2026-12-29
+#### Bug Fixes
+- (**mesh**) give a busy coordinator time to announce its relay - (9844c85) - *Mearman*
+- (**mesh**) wait longer for a coordinator the node has been told of - (d0b2e75) - *Mearman*
+
+- - -
+
 ## v11.4.11 - 2026-12-28
 #### Bug Fixes
 - (**mesh**) never let an older advert arrive after a newer one - (88934f9) - *Mearman*
