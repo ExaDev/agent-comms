@@ -21,7 +21,7 @@ license = "MIT"
 repository = "https://github.com/ExaDev/agent-comms"
 
 [workspace.dependencies]
-aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 agent-comms = { path = "crates/agent-comms" }
 agent-comms-types = { path = "crates/agent-comms-types" }
