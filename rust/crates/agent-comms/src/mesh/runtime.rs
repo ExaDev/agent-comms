@@ -787,7 +787,6 @@ impl NativeMeshNode {
                 listen_host: config.relay_listen_host.clone(),
                 own_device_hex: peer_id.clone(),
                 wire_identity: Arc::clone(&wire_identity),
-                channel_tls,
                 known_adverts: relay_adverts,
                 is_machine_local: relay_local,
                 is_reachable: relay_reachable,

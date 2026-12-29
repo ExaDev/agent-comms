@@ -2493,7 +2493,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-domains"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh?rev=c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8#c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8"
+source = "git+https://github.com/ExaDev/wire-mesh?rev=6e9ec0f2fdf4831bb65fad31d2acc12816041a2e#6e9ec0f2fdf4831bb65fad31d2acc12816041a2e"
 dependencies = [
  "thiserror",
 ]
@@ -2501,7 +2501,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh?rev=c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8#c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8"
+source = "git+https://github.com/ExaDev/wire-mesh?rev=6e9ec0f2fdf4831bb65fad31d2acc12816041a2e#6e9ec0f2fdf4831bb65fad31d2acc12816041a2e"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2525,7 +2525,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-tokio"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh?rev=c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8#c9c3723619ef5cfbe4bf86baa9a60c2b925af1e8"
+source = "git+https://github.com/ExaDev/wire-mesh?rev=6e9ec0f2fdf4831bb65fad31d2acc12816041a2e#6e9ec0f2fdf4831bb65fad31d2acc12816041a2e"
 dependencies = [
  "async-trait",
  "blake3",
