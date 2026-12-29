@@ -2,13 +2,13 @@
 
 use std::fmt;
 
-use wire_mesh_core::domain::mint::{
+use wire_mesh_kernel::domain::mint::{
     MintCapabilityToken, MintError, MintRefusal, mint_capability_token,
 };
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::dm_token_verification::{DM_SEND_CAPABILITY, DM_SEND_SCOPE_KIND};
 use crate::grant_ledger::{GrantKind, GrantLedger, GrantLedgerError};
@@ -150,8 +150,8 @@ mod tests {
     use super::*;
     use crate::dm_token_verification::{DmSendTokenVerdict, verify_dm_send_token};
     use crate::grant_ledger::MemoryGrantLedger;
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::revocation::RevocationView;
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::revocation::RevocationView;
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const TTL_MS: u64 = 60_000;

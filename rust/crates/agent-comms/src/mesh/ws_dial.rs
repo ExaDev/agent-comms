@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{TlsTransport, WsTransport};
-use wire_mesh_core::ports::{Connection, Transport};
+use wire_mesh_kernel::ports::{Connection, Transport};
+use wire_mesh_tokio::adapters::{TlsTransport, WsTransport};
 
 use super::cbor_json::format_host_port;
 

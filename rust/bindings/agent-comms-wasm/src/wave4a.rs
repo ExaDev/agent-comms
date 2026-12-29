@@ -41,11 +41,11 @@ use agent_comms_types::{
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
-use wire_mesh_core::domain::mint::MintError;
-use wire_mesh_core::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::room::MessageRef;
+use wire_mesh_kernel::domain::mint::MintError;
+use wire_mesh_kernel::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::domain::tokens::{TokenVerdict, verify_capability_token};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::room::MessageRef;
 
 use crate::wave2a::{
     capability_token_to_js, err_comms, ok_js, parse_capability_token_js, prop_get, prop_set,

@@ -1,11 +1,11 @@
 //! Receiver-side verification of a `dm:send` capability token rooted at the receiving user principal.
 
-use wire_mesh_core::domain::revocation::RevocationCheck;
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::domain::tokens::{TokenRejection, TokenVerdict, verify_capability_token};
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::domain::revocation::RevocationCheck;
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::domain::tokens::{TokenRejection, TokenVerdict, verify_capability_token};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 
 /// The capability a user principal issues to admit a device into its DM-communication scope.
 pub const DM_SEND_CAPABILITY: &str = "dm:send";
@@ -88,10 +88,10 @@ pub async fn verify_dm_send_token(
 mod tests {
     use super::*;
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::mint::{MintCapabilityToken, mint_capability_token};
-    use wire_mesh_core::domain::revocation::RevocationView;
-    use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::mint::{MintCapabilityToken, mint_capability_token};
+    use wire_mesh_kernel::domain::revocation::RevocationView;
+    use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const TTL_MS: u64 = 60_000;

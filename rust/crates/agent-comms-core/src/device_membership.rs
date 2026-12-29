@@ -2,15 +2,15 @@
 
 use std::fmt;
 
-use wire_mesh_core::domain::mint::{
+use wire_mesh_kernel::domain::mint::{
     MintCapabilityToken, MintError, MintRefusal, mint_capability_token, mint_revocation_entry,
 };
-use wire_mesh_core::domain::revocation::{RevocationError, RevocationView};
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::management::RevocationEntry;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::domain::revocation::{RevocationError, RevocationView};
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::management::RevocationEntry;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::device_membership_verification::{DEVICE_MEMBER_CAPABILITY, group_path};
 use crate::grant_ledger::{GrantKind, GrantLedger, GrantLedgerError};
@@ -233,7 +233,7 @@ mod tests {
         DeviceMembershipVerdict, verify_device_membership,
     };
     use crate::grant_ledger::MemoryGrantLedger;
-    use wire_mesh_core::adapters::NodeIdentity;
+    use wire_mesh_kernel::adapters::NodeIdentity;
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const TTL_MS: u64 = 60_000;

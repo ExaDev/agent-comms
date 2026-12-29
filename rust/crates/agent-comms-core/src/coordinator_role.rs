@@ -1,6 +1,6 @@
 //! Sans-IO coordinator role election state machine (`#341`, `#507`).
 //!
-//! Wraps `wire_mesh_core::domain::coordinator_election::CoordinatorElection` with
+//! Wraps `wire_mesh_kernel::domain::coordinator_election::CoordinatorElection` with
 //! agent-comms' machine-local claim gating, per-sender pending wait buffer, reply
 //! deduplication (`term:holder`), exponential takeover backoff capped at `0x7fff_ffff` ms,
 //! lowest-survivor recovery, and serialized holding transition tracking.
@@ -9,11 +9,11 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
-use wire_mesh_core::domain::coordinator_election::{
+use wire_mesh_kernel::domain::coordinator_election::{
     ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome, is_supersedable_term,
 };
-use wire_mesh_core::domain::room_path::{device_id_from_hex, device_id_to_hex};
-use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::domain::room_path::{device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
 
 /// Maximum delay accepted by JS/Tokio timers: longer delays clamp here so backoff cannot burst.
 pub const MAX_TIMER_MS: u64 = 0x7fff_ffff;

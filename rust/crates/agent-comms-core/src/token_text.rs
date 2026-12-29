@@ -2,7 +2,7 @@
 //! so tokens can be pasted in messages and parsed back cleanly.
 
 use agent_comms_types::{CODE_INVALID_TOKEN, CommsError};
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::identity_store::{
     CapabilityTokenData, SerializedCapabilityToken, deserialize_token,

@@ -1,4 +1,4 @@
-//! `core/room`'s verifier obligations layered over `wire_mesh_core::domain::tokens::verify_capability_token`.
+//! `core/room`'s verifier obligations layered over `wire_mesh_kernel::domain::tokens::verify_capability_token`.
 //!
 //! Specifically enforces `capability == "room:member"` (`wrong_capability`), `scope.kind == "room"`
 //! (`wrong_scope_kind`), `scope.path == room_path` (`wrong_scope_path`), and root issuer equality
@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 
 use agent_comms_types::CommsError;
-use wire_mesh_core::domain::revocation::RevocationCheck;
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::domain::tokens::{TokenRejection, TokenVerdict, verify_capability_token};
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::domain::revocation::RevocationCheck;
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::domain::tokens::{TokenRejection, TokenVerdict, verify_capability_token};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 
 use crate::delegation_policy::DelegationPolicy;
 use crate::room_path::{ParsedRoomPath, parse_room_path};
@@ -125,12 +125,12 @@ mod tests {
     use super::*;
     use crate::room_path::{dm_room_path, owner_named_room_path};
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::mint::{
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::mint::{
         MintCapabilityToken, mint_capability_token, mint_revocation_entry,
     };
-    use wire_mesh_core::domain::revocation::RevocationView;
-    use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+    use wire_mesh_kernel::domain::revocation::RevocationView;
+    use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const HOUR_MS: u64 = 3_600_000;

@@ -12,7 +12,7 @@ use agent_comms_types::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wire_mesh_core::domain::room_path::bytes_from_hex;
+use wire_mesh_kernel::domain::room_path::bytes_from_hex;
 
 use crate::identity_store::{
     CapabilityTokenData, IdentitySlot, SlotStore, deserialize_token, load_room_tokens,

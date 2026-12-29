@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_core::Stream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-use wire_mesh_core::ports::{Connection, CoreError};
-use wire_mesh_wire::Frame;
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::ports::{Connection, CoreError};
+use wire_mesh_kernel::wire::Frame;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 /// Shared handle to the raw upstream hub connection so both `HubSession` and
 /// `RelayServer`'s uplink can send frames over the same socket.

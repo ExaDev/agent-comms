@@ -13,7 +13,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 use zeroize::Zeroizing;
 
 use crate::host::{Host, HostError};

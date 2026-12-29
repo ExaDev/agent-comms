@@ -44,7 +44,7 @@ use agent_comms_core::wire_mesh_bridge::token_data_from_cose_sign1;
 use agent_comms_types::DeliveryEvent;
 use js_sys::{Array, Function, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
-use wire_mesh_wire::management::RevocationEntry;
+use wire_mesh_kernel::wire::management::RevocationEntry;
 
 use crate::wave2a::{
     JsHost, capability_token_to_js, err_comms, err_host, err_msg, ok_js, parse_capability_token_js,

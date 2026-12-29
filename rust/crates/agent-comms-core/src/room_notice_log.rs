@@ -1,14 +1,14 @@
 //! Durable room-notice log minting and `core/data` append helpers (`#506`).
 
-use wire_mesh_core::domain::data_sync::append_own_entry;
-use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
-use wire_mesh_core::domain::room::{NewRoomNotice, create_room_notice};
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
-use wire_mesh_wire::data::DataHaveFrame;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::room::MessageRef;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::domain::data_sync::append_own_entry;
+use wire_mesh_kernel::domain::mint::MAX_EXACT_INTEGER;
+use wire_mesh_kernel::domain::room::{NewRoomNotice, create_room_notice};
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::data::DataHaveFrame;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::room::MessageRef;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::wire_mesh_bridge::{CaptureSigningIdentity, FixedClock, block_on_ready};
 
@@ -193,13 +193,13 @@ pub async fn record_room_send_notice(
 mod tests {
     use super::*;
     use crate::wire_mesh_bridge::FixedClock;
-    use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-    use wire_mesh_core::domain::data_sync::handle_data_request;
-    use wire_mesh_core::domain::mint::{MintCapabilityToken, mint_capability_token};
-    use wire_mesh_core::domain::revocation::RevocationView;
-    use wire_mesh_core::domain::room::{RoomNoticeVerdict, verify_room_notice};
-    use wire_mesh_wire::data::DataRequestFrame;
-    use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+    use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+    use wire_mesh_kernel::domain::data_sync::handle_data_request;
+    use wire_mesh_kernel::domain::mint::{MintCapabilityToken, mint_capability_token};
+    use wire_mesh_kernel::domain::revocation::RevocationView;
+    use wire_mesh_kernel::domain::room::{RoomNoticeVerdict, verify_room_notice};
+    use wire_mesh_kernel::wire::data::DataRequestFrame;
+    use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const HOUR_MS: u64 = 3_600_000;
@@ -345,7 +345,7 @@ mod tests {
         };
         let err = prepare_room_notice_sign(
             id,
-            wire_mesh_wire::identity::IdentityKey {
+            wire_mesh_kernel::wire::identity::IdentityKey {
                 alg: -7,
                 public_key: vec![0; 65],
             },

@@ -9,16 +9,16 @@ use agent_comms_core::ordered_json::hex_encode_lower;
 use agent_comms_core::room_router::FRAME_VERB;
 use agent_comms_types::MeshMessage;
 use serde_json::{Map, Number, Value};
-use wire_mesh_core::domain::topology::DirectoryEntry;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::domain::topology::DirectoryEntry;
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_wire::tokens::CapabilityVerb;
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::tokens::CapabilityVerb;
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
-/// Converts an arbitrary JSON value into `wire_mesh_wire::value::CborValue`.
+/// Converts an arbitrary JSON value into `wire_mesh_kernel::wire::value::CborValue`.
 /// Integral finite `f64` values within JavaScript's exact integer range are mapped
 /// to `UInt` or `Int` so numeric fields like `dataPort` and `version` round-trip
 /// cleanly in CDE CBOR.
@@ -93,7 +93,7 @@ pub fn json_map_to_canonical_string_map(
     Ok(map)
 }
 
-/// Converts a JSON gossip-extension map into `wire_mesh_core::Session::send_gossip_update` pairs.
+/// Converts a JSON gossip-extension map into `wire_mesh_kernel::Session::send_gossip_update` pairs.
 ///
 /// # Errors
 ///
@@ -221,7 +221,7 @@ pub fn peer_advert_to_gossip_entry(entry: &DirectoryEntry) -> GossipDirectoryEnt
 }
 
 /// Converts `agent_comms_core::mesh_node::ManageResponseOutcome` into a
-/// `wire_mesh_wire::management::ManageOutcome`.
+/// `wire_mesh_kernel::wire::management::ManageOutcome`.
 #[must_use]
 pub fn manage_outcome_from_core(outcome: &ManageResponseOutcome) -> ManageOutcome {
     if outcome.result == "ok" {
@@ -239,7 +239,7 @@ pub fn manage_outcome_from_core(outcome: &ManageResponseOutcome) -> ManageOutcom
     }
 }
 
-/// Converts a `wire_mesh_wire::management::ManageOutcome` into
+/// Converts a `wire_mesh_kernel::wire::management::ManageOutcome` into
 /// `agent_comms_core::mesh_node::ManageResponseOutcome`.
 #[must_use]
 pub fn manage_outcome_to_core(outcome: &ManageOutcome) -> ManageResponseOutcome {
@@ -291,7 +291,7 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Classifies whether an error string from `wire_mesh_core::adapters::TlsTransport::listen`
+/// Classifies whether an error string from `wire_mesh_tokio::adapters::TlsTransport::listen`
 /// represents an address-already-in-use bind failure.
 #[must_use]
 pub fn is_addr_in_use_transport_error(message: &str) -> bool {

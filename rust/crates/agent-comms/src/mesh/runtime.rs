@@ -75,26 +75,27 @@ use agent_comms_types::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
-use wire_mesh_core::adapters::node_identity::NodeIdentity;
-use wire_mesh_core::adapters::{SystemClock, TlsIdentity, TlsTransport};
-use wire_mesh_core::domain::path_trace::{
+use wire_mesh_kernel::adapters::SystemClock;
+use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
+use wire_mesh_kernel::domain::path_trace::{
     PathTraceLocal, PathTraceResult, TracePath, build_path_trace_command, path_trace_scope,
     trace_path,
 };
-use wire_mesh_core::domain::room_path::device_id_from_hex;
-use wire_mesh_core::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
-use wire_mesh_core::domain::topology::DirectoryEntry;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::room_path::device_id_from_hex;
+use wire_mesh_kernel::domain::topology::DirectoryEntry;
+use wire_mesh_kernel::ports::{Clock, Connection, Identity, ListenGuard, Transport};
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
+};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::adapters::{ChannelTls, TlsIdentity, TlsTransport};
+use wire_mesh_tokio::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
+use wire_mesh_tokio::domain::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
     SessionOptions,
 };
-use wire_mesh_core::ports::{Clock, Connection, Identity, ListenGuard, Transport};
-use wire_mesh_wire::management::{
-    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
-};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::transport::CoordinatorFrame;
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 use agent_comms_core::tool_format::WebUrlStatus;
 
@@ -553,6 +554,10 @@ impl NativeMeshNode {
                 .map_err(|err| format!("failed to build wire-mesh identity: {err}"))?,
         );
         let own_wire_device = *wire_identity.device_id();
+        let channel_tls = Arc::new(
+            ChannelTls::new(tls_identity.clone())
+                .map_err(|err| format!("failed to initialise relay TLS: {err}"))?,
+        );
         let wire_transport = Arc::new(TlsTransport::new(tls_identity));
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let host = StdHost::new();
@@ -677,7 +682,7 @@ impl NativeMeshNode {
             let hub_revocations = {
                 let w = weak.clone();
                 Arc::new(
-                    move |entries: Vec<wire_mesh_wire::management::RevocationEntry>| {
+                    move |entries: Vec<wire_mesh_kernel::wire::management::RevocationEntry>| {
                         if let Some(i) = w.upgrade() {
                             let node_handle = NativeMeshNode { inner: i };
                             tokio::spawn(async move {
@@ -699,6 +704,7 @@ impl NativeMeshNode {
                 own_device: own_wire_device,
                 room_join_approval_timeout_ms: approval_timeout_ms,
                 wire_identity: Arc::clone(&wire_identity),
+                channel_tls,
                 clock: Arc::clone(&clock),
                 callbacks: Arc::clone(&callbacks),
                 is_shutting_down: hub_shutdown,
@@ -781,6 +787,7 @@ impl NativeMeshNode {
                 listen_host: config.relay_listen_host.clone(),
                 own_device_hex: peer_id.clone(),
                 wire_identity: Arc::clone(&wire_identity),
+                channel_tls,
                 known_adverts: relay_adverts,
                 is_machine_local: relay_local,
                 is_reachable: relay_reachable,
@@ -1442,24 +1449,24 @@ impl NativeMeshNode {
         let mut params = CanonicalMap::new();
         let _ = params.insert(
             "verb".to_owned(),
-            wire_mesh_wire::value::CborValue::Text(
+            wire_mesh_kernel::wire::value::CborValue::Text(
                 agent_comms_core::account_join::ACCOUNT_JOIN_VERB.to_owned(),
             ),
         );
         let _ = params.insert(
             "code".to_owned(),
-            wire_mesh_wire::value::CborValue::Text(candidate.code.clone()),
+            wire_mesh_kernel::wire::value::CborValue::Text(candidate.code.clone()),
         );
         if let Some(ref label) = clean_label {
             let _ = params.insert(
                 "label".to_owned(),
-                wire_mesh_wire::value::CborValue::Text(label.clone()),
+                wire_mesh_kernel::wire::value::CborValue::Text(label.clone()),
             );
         }
         if let Some(ref m) = machine_id {
             let _ = params.insert(
                 "machine".to_owned(),
-                wire_mesh_wire::value::CborValue::Text(m.clone()),
+                wire_mesh_kernel::wire::value::CborValue::Text(m.clone()),
             );
         }
         let command = ManageCommand {
@@ -1490,7 +1497,7 @@ impl NativeMeshNode {
             match outcome {
                 ManageOutcome::Ok(ok) => {
                     let sealed = ok.extra.get(&"sealed".to_owned()).and_then(|v| match v {
-                        wire_mesh_wire::value::CborValue::Text(s) => Some(s.as_str()),
+                        wire_mesh_kernel::wire::value::CborValue::Text(s) => Some(s.as_str()),
                         _ => None,
                     });
                     break agent_comms_core::account_join::extract_sealed_invite_reply(
@@ -3089,7 +3096,7 @@ impl NativeMeshNode {
         member_id: &str,
         command: ManageCommand,
         scope: CapabilityScope,
-        token: Option<wire_mesh_wire::tokens::CoseSign1>,
+        token: Option<wire_mesh_kernel::wire::tokens::CoseSign1>,
     ) -> ManageOutcome {
         let (session, is_reachable, approval_timeout_ms) = {
             let mut state = self.lock_state();
@@ -3157,7 +3164,7 @@ impl NativeMeshNode {
         member_id: &str,
         command: ManageCommand,
         scope: CapabilityScope,
-        token: Option<wire_mesh_wire::tokens::CoseSign1>,
+        token: Option<wire_mesh_kernel::wire::tokens::CoseSign1>,
     ) -> SendOutcome {
         let outcome = self
             .send_room_request(member_id, command, scope, token)
@@ -3175,7 +3182,7 @@ impl NativeMeshNode {
         let mut params = CanonicalMap::new();
         let _ = params.insert(
             "verb".to_owned(),
-            wire_mesh_wire::value::CborValue::Text("version.get".to_owned()),
+            wire_mesh_kernel::wire::value::CborValue::Text("version.get".to_owned()),
         );
         self.send_room_request(
             device_id,
@@ -3207,7 +3214,7 @@ impl NativeMeshNode {
     ///
     /// # Errors
     ///
-    /// Propagates send or response-format failures from `wire_mesh_core::domain::path_trace::trace_path`.
+    /// Propagates send or response-format failures from `wire_mesh_kernel::domain::path_trace::trace_path`.
     pub async fn trace_path_result(
         &self,
         device_id: &str,
@@ -4012,6 +4019,9 @@ impl NativeMeshNode {
                     | SessionEvent::AdvertsRefused { .. }
                     | SessionEvent::Data { .. }
                     | SessionEvent::RelayedData { .. }
+                    | SessionEvent::DirectPathOpened { .. }
+                    | SessionEvent::DirectPathClosed { .. }
+                    | SessionEvent::ChannelLost { .. }
                     | SessionEvent::Bulk { .. } => {}
                 }
             }
@@ -6260,7 +6270,7 @@ impl MeshOnlyFeatures for NativeMeshFeaturesAdapter {
                     .extra
                     .get(&key)
                     .and_then(|v| match v {
-                        wire_mesh_wire::value::CborValue::Text(s) => Some(s.clone()),
+                        wire_mesh_kernel::wire::value::CborValue::Text(s) => Some(s.clone()),
                         _ => None,
                     })
                     .unwrap_or_else(|| "unknown".to_owned());
@@ -6512,8 +6522,8 @@ mod hub_admission_tests {
     use agent_comms_core::identity::generate_identity;
     use agent_comms_core::identity_store::IdentitySlot;
     use agent_comms_core::membership_proof::mint_membership_proof;
-    use wire_mesh_wire::transport::PeerAdvert;
-    use wire_mesh_wire::value::CanonicalMap;
+    use wire_mesh_kernel::wire::transport::PeerAdvert;
+    use wire_mesh_kernel::wire::value::CanonicalMap;
 
     use super::*;
     use crate::mesh::cbor_json::json_to_cbor;

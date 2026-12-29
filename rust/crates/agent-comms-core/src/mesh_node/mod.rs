@@ -16,7 +16,7 @@ use agent_comms_types::{
     RoomMessage, RoomType, SerialisedState, StreamingBehavior, Visibility, format_iso_timestamp_ms,
 };
 use serde_json::Value;
-use wire_mesh_core::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
 
 use crate::account_join::AccountInviteTable;
 use crate::agent_details::AgentDetailsCache;

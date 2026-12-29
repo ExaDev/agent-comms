@@ -19,7 +19,7 @@ pub mod udp_shared;
 pub mod web_beacon;
 pub mod ws_dial;
 
-use wire_mesh_wire::tokens::CapabilityScope;
+use wire_mesh_kernel::wire::tokens::CapabilityScope;
 
 /// Namespaced domain advertised during the `wire-mesh` capability handshake.
 pub const DOMAIN: &str = "exadev.io/agent-comms-v1";

@@ -1,6 +1,6 @@
 //! State holder for one grouping issuer's rolling self display name claim.
 
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
 
 use crate::membership_proof::MEMBERSHIP_PROOF_LIFETIME_MS;
 use crate::name_claim::mint_name_claim;
@@ -53,7 +53,7 @@ impl SelfNameClaimCore {
 mod tests {
     use super::*;
     use crate::wire_mesh_bridge::{FixedClock, VerifierIdentity, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
+    use wire_mesh_kernel::adapters::NodeIdentity;
 
     #[test]
     fn refresh_sets_and_clears_and_preserves_on_error() {

@@ -7,7 +7,7 @@ use agent_comms_types::{
     AgentStatus, MeshMessage, MeshStatePatch, PeerInfo, SerialisedState, format_iso_timestamp_ms,
 };
 use serde_json::{Map, Value};
-use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
 
 use crate::agent_registry::KnownDeviceAdvert;
 use crate::connection_approval::InboundConnectionRequest;

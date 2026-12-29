@@ -31,15 +31,15 @@ use agent_comms_types::{
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::ports::{Connection, ListenGuard, Transport};
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::value::CanonicalMap;
+use wire_mesh_tokio::adapters::{TlsIdentity, TlsTransport};
+use wire_mesh_tokio::domain::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
 };
-use wire_mesh_core::ports::{Connection, ListenGuard, Transport};
-use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::transport::CoordinatorFrame;
-use wire_mesh_wire::value::CanonicalMap;
 
 use ports::port_no_system_hands_out;
 
@@ -961,7 +961,7 @@ async fn listener_registry_dial_dedup_device_mismatch_no_route_and_presence_dedu
     sess_c
         .send_coordinator_claim(CoordinatorFrame {
             term: 999,
-            coordinator: wire_mesh_wire::identity::DeviceId([0x11; 32]),
+            coordinator: wire_mesh_kernel::wire::identity::DeviceId([0x11; 32]),
             capacity_hint: None,
         })
         .await
@@ -1527,7 +1527,7 @@ async fn a_node_whose_introduction_fails_does_not_go_on_counting_on_that_coordin
     let tls = TlsTransport::new(
         TlsIdentity::from_pem(&identity.certificate, &identity.private_key).expect("tls id"),
     );
-    let coordinator = wire_mesh_wire::identity::DeviceId(identity.device_id);
+    let coordinator = wire_mesh_kernel::wire::identity::DeviceId(identity.device_id);
     let hung_up = Arc::new(AtomicBool::new(false));
     let sessions = Arc::new(Mutex::new(Vec::new()));
     let on_connection = {

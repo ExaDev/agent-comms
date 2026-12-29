@@ -11,7 +11,7 @@ use agent_comms_core::bind_retry::{
 use agent_comms_core::mesh_node::ListenerPolicy;
 use agent_comms_core::nanoid::nanoid;
 use agent_comms_core::tool_format::ListenerInfoInput;
-use wire_mesh_core::ports::ListenGuard;
+use wire_mesh_kernel::ports::ListenGuard;
 
 use super::cbor_json::is_addr_in_use_transport_error;
 use crate::std_host::StdHost;

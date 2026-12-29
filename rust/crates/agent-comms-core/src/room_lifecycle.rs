@@ -9,11 +9,11 @@ use agent_comms_types::errors::{
 };
 use agent_comms_types::{CommsError, OrderedMap, Room, RoomType};
 use serde::Serialize;
-use wire_mesh_core::domain::mint::{MintCapabilityToken, MintError, mint_capability_token};
-use wire_mesh_core::domain::room_path::{device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::domain::mint::{MintCapabilityToken, MintError, mint_capability_token};
+use wire_mesh_kernel::domain::room_path::{device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::delegation_policy::resolve_delegations_remaining;
 use crate::dm_token_verification::{DM_SEND_CAPABILITY, DM_SEND_SCOPE_KIND};
@@ -828,9 +828,9 @@ pub fn parse_bearer_device_id(bearer_hex: &str) -> Result<DeviceId, CommsError> 
 mod tests {
     use super::*;
     use crate::room_discovery::HostedRoomType;
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::revocation::RevocationView;
-    use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::revocation::RevocationView;
+    use wire_mesh_kernel::domain::tokens::{TokenVerdict, verify_capability_token};
 
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

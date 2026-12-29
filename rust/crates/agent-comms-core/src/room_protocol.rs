@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 use trilean_json_shape::{Shape, Value as ShapeValue};
-use wire_mesh_core::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
 
 use crate::delivery_engine::{DirectedRoomPayload, DirectedRoomRequest, RoomRequestSender};
 use crate::identity_store::TokenHolder;
