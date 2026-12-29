@@ -64,8 +64,8 @@ trilean-json-shape = { git = "https://github.com/ExaDev/trilean", rev = "70efc14
 wasm-bindgen = { version = "0.2.130", default-features = false, features = ["std", "msrv"] }
 wasm-npm = { git = "https://github.com/ExaDev/trilean", rev = "70efc14cf3bf4731cbfbcd5ff6c9eb05e4c6daa4", default-features = false }
 webpki-roots = { version = "1", default-features = false }
-wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh", rev = "6e9ec0f2fdf4831bb65fad31d2acc12816041a2e", default-features = false, features = ["cbor"] }
-wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh", rev = "6e9ec0f2fdf4831bb65fad31d2acc12816041a2e", default-features = false }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh", rev = "fd16498df11b4ce312d6ea355c73484877814782", default-features = false, features = ["cbor"] }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh", rev = "fd16498df11b4ce312d6ea355c73484877814782", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
