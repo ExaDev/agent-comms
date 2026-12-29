@@ -301,10 +301,11 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The sibling projects the library crates build on, pinned by revision in Cargo.toml, and nothing else.
+# Git dependencies pinned by revision in Cargo.lock, including those brought in by sibling projects.
 allow-git = [
     "https://github.com/ExaDev/agent-session",
     "https://github.com/ExaDev/crossmap.git",
+    "https://github.com/ExaDev/fabric.git",
     "https://github.com/ExaDev/wire-mesh",
     "https://github.com/ExaDev/trilean",
 ]
