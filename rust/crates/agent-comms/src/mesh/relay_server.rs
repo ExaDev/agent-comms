@@ -1,4 +1,4 @@
-//! Plain `ws://` RelayServer fronting local and LAN clients via `wire_mesh_core::domain::relay_hub::RelayHub`
+//! Plain `ws://` RelayServer fronting local and LAN clients via `wire_mesh_kernel::domain::relay_hub::RelayHub`
 //! with pre-buffer `MAX_RELAY_FRAME_BYTES` (16 MiB) enforcement, HTTP upgrade deadlines, admission timeout,
 //! and upstream hub uplink forwarding (`src/core/relay-server.ts`, `#516`).
 
@@ -13,12 +13,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
-use wire_mesh_core::domain::relay_hub::{HubConnection, RelayHub, RelayHubOptions};
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Connection, CoreError, Identity};
-use wire_mesh_wire::transport::GossipFrame;
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{Frame, decode_exact, decode_frame, encode_frame};
+use wire_mesh_kernel::domain::relay_hub::{HubConnection, RelayHub, RelayHubOptions};
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity};
+use wire_mesh_kernel::wire::transport::GossipFrame;
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{Frame, decode_exact, decode_frame, encode_frame};
 
 use super::cbor_json::format_host_port;
 use super::relay_uplink::{SharedRawConnection, UplinkFeed, create_uplink};
@@ -96,7 +96,7 @@ struct ActiveClientState {
     control_tx: mpsc::Sender<OutboundControl>,
 }
 
-/// Plain-`ws://` coordinator relay server wrapping `wire_mesh_core::domain::relay_hub::RelayHub`.
+/// Plain-`ws://` coordinator relay server wrapping `wire_mesh_kernel::domain::relay_hub::RelayHub`.
 pub struct RelayServer {
     host: String,
     port: u16,
@@ -129,7 +129,10 @@ impl RelayServer {
             .local_addr()
             .map_err(|err| format!("RelayServer local_addr failed: {err}"))?
             .port();
-        let hub = Arc::new(RelayHub::new(RelayHubOptions::new(options.identity)));
+        let hub = Arc::new(RelayHub::new(RelayHubOptions::new(
+            options.identity,
+            Arc::new(wire_mesh_kernel::adapters::MonotonicClock::new()),
+        )));
         let server = Arc::new(Self {
             host: options.host,
             port,
@@ -629,7 +632,7 @@ impl RelayServer {
                         hc
                     }
                 };
-                if let Err(err) = serve_server.hub.on_frame(&hc, &admitted).await {
+                if let Err(err) = serve_server.hub.on_frame(&hc, admitted).await {
                     (serve_server.on_error)(&err.to_string());
                 }
                 if !verified && serve_server.hub.export_connection(&hc).is_some() {

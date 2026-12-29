@@ -7,7 +7,7 @@ use agent_comms_types::{
     CommsError, DmMessage, MessageDelivery, RoomMessage, StreamingBehavior, Visibility,
 };
 use serde::Serialize;
-use wire_mesh_core::domain::room_path::{bytes_from_hex, bytes_to_hex};
+use wire_mesh_kernel::domain::room_path::{bytes_from_hex, bytes_to_hex};
 
 use crate::room_path::dm_room_path;
 use crate::send_outcome::{SendOutcome, describe_refusal};

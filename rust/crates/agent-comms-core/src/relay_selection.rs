@@ -13,7 +13,7 @@ const KIB_PER_MIB: usize = 1024;
 const BYTES_PER_KIB: usize = 1024;
 
 /// Maximum byte length of one WebSocket message accepted by the relay server (16 MiB).
-/// Matches `wire_mesh_core::adapters::framing::MAX_FRAME_BYTES` and TS `MAX_RELAY_FRAME_BYTES`.
+/// Matches `wire_mesh_tokio::adapters::framing::MAX_FRAME_BYTES` and TS `MAX_RELAY_FRAME_BYTES`.
 pub const MAX_RELAY_FRAME_BYTES: usize = RELAY_FRAME_MIB * KIB_PER_MIB * BYTES_PER_KIB;
 
 /// Single gossipped relay offer from a peer.

@@ -403,7 +403,7 @@ async fn bridge_mesh_loads_identities_persists_device_id_and_reports_version_dri
         .expect("add_trusted_gateway");
 
     // Explicit hub URL connects once an agent trusts a gateway, and disconnects on shutdown.
-    let hub_id: Arc<dyn wire_mesh_core::ports::Identity> = Arc::new(
+    let hub_id: Arc<dyn wire_mesh_kernel::ports::Identity> = Arc::new(
         generate_identity(&host)
             .expect("hub id")
             .to_wire_mesh_identity()

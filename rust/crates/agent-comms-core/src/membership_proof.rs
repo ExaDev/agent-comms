@@ -4,11 +4,11 @@
 //! line of text (`<= 4096` UTF-16 code units).
 
 use agent_comms_types::{CODE_MINT_FAILED, CommsError};
-use wire_mesh_core::domain::mint::MintError;
-use wire_mesh_core::domain::revocation::RevocationCheck;
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::domain::mint::MintError;
+use wire_mesh_kernel::domain::revocation::RevocationCheck;
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::device_membership::mint_group_membership;
 use crate::device_membership_verification::{
@@ -156,11 +156,11 @@ mod tests {
     use crate::host::MemoryHost;
     use crate::ordered_json::base64_encode;
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::mint::{MintCapabilityToken, mint_capability_token};
-    use wire_mesh_core::domain::revocation::RevocationView;
-    use wire_mesh_core::domain::room_path::device_id_to_hex;
-    use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::mint::{MintCapabilityToken, mint_capability_token};
+    use wire_mesh_kernel::domain::revocation::RevocationView;
+    use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+    use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
     const NOW_MS: u64 = 1_893_456_000_000;
 

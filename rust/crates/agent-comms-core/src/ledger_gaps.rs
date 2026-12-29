@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use wire_mesh_core::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
 
 /// Consecutive replication rounds a log may stay behind without advancing before being reported.
 pub const LEDGER_STALL_ROUNDS: u64 = 3;

@@ -3,7 +3,7 @@
 use agent_comms_types::{AgentStatus, DeliveryEvent, MeshMessage, MeshStatePatch, PeerInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
 
 use crate::connection_approval::InboundConnectionRequest;
 use crate::delivery_engine::DirectedRoomPayload;

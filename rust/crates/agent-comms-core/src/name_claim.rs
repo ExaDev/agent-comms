@@ -2,10 +2,10 @@
 //! formatting, lone-surrogate escaping, and self-certifying signature checks.
 
 use agent_comms_types::parse_display_name_utf16;
-use wire_mesh_core::domain::identity_key::{ed25519_public_key, es256_public_key};
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::IdentityKey;
+use wire_mesh_kernel::domain::identity_key::{ed25519_public_key, es256_public_key};
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::IdentityKey;
 
 use crate::display_name::json_quote_utf16_to_utf8;
 use crate::ordered_json::{base64_decode_lenient, base64url_encode};
@@ -503,7 +503,7 @@ impl<'a> JsonScanner<'a> {
 mod tests {
     use super::*;
     use crate::wire_mesh_bridge::{FixedClock, VerifierIdentity, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
+    use wire_mesh_kernel::adapters::NodeIdentity;
 
     const NOW_MS: u64 = 1_893_456_000_000;
     const TTL_MS: u64 = 60_000;

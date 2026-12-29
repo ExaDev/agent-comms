@@ -39,19 +39,20 @@ use agent_comms_types::{AgentStatus, DeliveryEvent, RoomType, Visibility};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use wire_mesh_core::adapters::{SystemClock, tcp_transport::MAX_FRAME_BYTES};
-use wire_mesh_core::domain::IncomingManageRequest;
-use wire_mesh_core::domain::peer_advert::sign_peer_advert;
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
-use wire_mesh_wire::room_params::{RoomInvite, RoomSend};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::transport::{
+use wire_mesh_kernel::adapters::SystemClock;
+use wire_mesh_kernel::domain::IncomingManageRequest;
+use wire_mesh_kernel::domain::peer_advert::sign_peer_advert;
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::room_params::{RoomInvite, RoomSend};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::transport::{
     GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
 };
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{Frame, decode_frame, encode_frame};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{Frame, decode_frame, encode_frame};
+use wire_mesh_tokio::adapters::tcp_transport::MAX_FRAME_BYTES;
 
 use ports::port_no_system_hands_out;
 
@@ -1882,8 +1883,8 @@ async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
         cfg.hub_link_poll_interval_ms = FAST_HUB_POLL_MS;
     });
 
-    let dev_a = wire_mesh_core::domain::room_path::device_id_from_hex(&id_a).unwrap();
-    let dev_b = wire_mesh_core::domain::room_path::device_id_from_hex(&id_b).unwrap();
+    let dev_a = wire_mesh_kernel::domain::room_path::device_id_from_hex(&id_a).unwrap();
+    let dev_b = wire_mesh_kernel::domain::room_path::device_id_from_hex(&id_b).unwrap();
     let proof_a = mint_membership_proof(principal_port.as_ref(), &clock, &host, dev_a)
         .await
         .expect("mint proof_a");
@@ -2365,11 +2366,21 @@ async fn hub_session_answers_a_frame_of_many_adverts_with_one_directory_pass() {
 
     let passes = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&passes);
-    let (wire_identity, own_device, _) = wire_id(&host);
+    let identity = generate_identity(&host).expect("generate identity");
+    let wire_identity = Arc::new(identity.to_wire_mesh_identity().expect("wire identity"));
+    let own_device = *wire_identity.device_id();
+    let tls_identity = wire_mesh_tokio::adapters::TlsIdentity::from_pem(
+        &identity.certificate,
+        &identity.private_key,
+    )
+    .expect("TLS identity");
+    let channel_tls =
+        Arc::new(wire_mesh_tokio::adapters::ChannelTls::new(tls_identity).expect("relay TLS"));
     let session = HubSession::new(HubSessionDeps {
         own_device,
         room_join_approval_timeout_ms: SHORT_REQUEST_TIMEOUT_MS,
         wire_identity,
+        channel_tls,
         clock: Arc::new(SystemClock),
         callbacks: Arc::new(Mutex::new(NativeMeshCallbacks::default())),
         is_shutting_down: Arc::new(|| false),
@@ -2407,11 +2418,21 @@ async fn a_hub_session_that_hears_gossip_during_shutdown_leaves_no_connection_op
     let is_shutting_down = Arc::clone(&shutting_down);
     let passes = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&passes);
-    let (wire_identity, own_device, _) = wire_id(&host);
+    let identity = generate_identity(&host).expect("generate identity");
+    let wire_identity = Arc::new(identity.to_wire_mesh_identity().expect("wire identity"));
+    let own_device = *wire_identity.device_id();
+    let tls_identity = wire_mesh_tokio::adapters::TlsIdentity::from_pem(
+        &identity.certificate,
+        &identity.private_key,
+    )
+    .expect("TLS identity");
+    let channel_tls =
+        Arc::new(wire_mesh_tokio::adapters::ChannelTls::new(tls_identity).expect("relay TLS"));
     let session = HubSession::new(HubSessionDeps {
         own_device,
         room_join_approval_timeout_ms: SHORT_REQUEST_TIMEOUT_MS,
         wire_identity,
+        channel_tls,
         clock: Arc::new(SystemClock),
         callbacks: Arc::new(Mutex::new(NativeMeshCallbacks::default())),
         is_shutting_down: Arc::new(move || is_shutting_down.load(Ordering::SeqCst)),
@@ -2528,7 +2549,7 @@ async fn an_unchanged_advert_waits_for_the_heartbeat_and_a_changed_one_does_not(
             .await
             .expect("trust a device");
         wait_until(|| async { node.hub_is_connected() }, "node on the hub").await;
-        let device = wire_mesh_core::domain::room_path::device_id_from_hex(&id).expect("device");
+        let device = wire_mesh_kernel::domain::room_path::device_id_from_hex(&id).expect("device");
         nodes.push((node, id, device));
     }
     let settle = Duration::from_millis(20 * TICK_MS);

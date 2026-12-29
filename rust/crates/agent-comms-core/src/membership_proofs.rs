@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use wire_mesh_core::domain::revocation::RevocationCheck;
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::domain::revocation::RevocationCheck;
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::membership_proof::{
     MEMBERSHIP_PROOF_LIFETIME_MS, MembershipProofVerdict, verify_membership_proof,
@@ -145,8 +145,8 @@ mod tests {
     use crate::host::MemoryHost;
     use crate::membership_proof::mint_membership_proof;
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::revocation::RevocationView;
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::revocation::RevocationView;
 
     #[test]
     fn refresh_guard_and_account_verdict_cache_work() {

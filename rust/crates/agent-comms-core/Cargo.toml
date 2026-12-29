@@ -24,8 +24,7 @@ sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 trilean-json-shape.workspace = true
-wire-mesh-core.workspace = true
-wire-mesh-wire.workspace = true
+wire-mesh-kernel.workspace = true
 zeroize.workspace = true
 
 [lints]

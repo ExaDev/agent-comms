@@ -43,24 +43,24 @@ use agent_comms_types::{
 };
 use serde_json::Value;
 use tokio::sync::{RwLock, oneshot};
-use wire_mesh_core::domain::mint::mint_revocation_entry;
-use wire_mesh_core::domain::revocation::{
+use wire_mesh_kernel::domain::mint::mint_revocation_entry;
+use wire_mesh_kernel::domain::revocation::{
     RevocationCheck, RevocationError, RevocationUnavailable, RevocationView,
 };
-use wire_mesh_core::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::ports::Identity;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams, RevocationClaims,
     RevocationEntry,
 };
-use wire_mesh_wire::room::MessageRef;
-use wire_mesh_wire::room_params::{
+use wire_mesh_kernel::wire::room::MessageRef;
+use wire_mesh_kernel::wire::room_params::{
     RoomInvite, RoomJoinOk, RoomLeave, RoomMember as WireRoomMember, RoomMembersOk, RoomRead,
     RoomSend,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 use agent_comms_core::account_join::{ACCOUNT_JOIN_VERB, BeginRedeemStep, ParamField};
 use agent_comms_core::data_directory::resolve_data_dir;
@@ -124,7 +124,7 @@ struct WeakRoomVerbHandler {
 impl NativeRoomVerbHandler for WeakRoomVerbHandler {
     async fn handle(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(inner) = self.inner.upgrade() else {
@@ -387,7 +387,7 @@ impl NativeMeshNode {
     pub(super) async fn dispatch_room_verb(
         &self,
         verb: &str,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         match verb {
@@ -530,7 +530,7 @@ impl NativeMeshNode {
 
     async fn handle_room_send(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -642,7 +642,7 @@ impl NativeMeshNode {
 
     async fn handle_room_notify(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -697,7 +697,7 @@ impl NativeMeshNode {
 
     async fn handle_room_read(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -784,7 +784,7 @@ impl NativeMeshNode {
 
     async fn handle_room_members(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -820,7 +820,7 @@ impl NativeMeshNode {
 
     async fn handle_room_join(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1019,7 +1019,7 @@ impl NativeMeshNode {
     /// Only the room's owner invites to it, and says whether it has this device as a member. If it does not, this device is not in the room until it joins, whatever a record of the room says. If it does, a device that is in the room stays in it, and one that never joined is still only invited: nobody else decides that this device joins a room.
     async fn handle_room_invite(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1106,7 +1106,7 @@ impl NativeMeshNode {
 
     async fn handle_room_leave(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
         context: SessionRequestContext,
     ) -> ManageOutcome {
         let Some(room_path) = request.scope.path else {
@@ -1592,7 +1592,7 @@ impl NativeMeshNode {
         if entries.is_empty() {
             return;
         }
-        let sessions: Vec<Arc<wire_mesh_core::domain::Session>> = {
+        let sessions: Vec<Arc<wire_mesh_kernel::domain::Session>> = {
             let state = self.lock_state();
             state
                 .peer_sessions
@@ -2097,7 +2097,7 @@ impl NativeMeshNode {
 
     async fn handle_account_join(
         &self,
-        request: wire_mesh_core::domain::IncomingManageRequest,
+        request: wire_mesh_kernel::domain::IncomingManageRequest,
     ) -> ManageOutcome {
         self.prune_expired_account_invites();
         let ManageParams::Json(ref map) = request.command.params else {

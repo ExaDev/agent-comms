@@ -7,16 +7,16 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
-use wire_mesh_core::adapters::node_identity::{
+use wire_mesh_kernel::adapters::node_identity::{
     derive_device_id_from_public_key, verify_with_identity_key,
 };
-use wire_mesh_core::domain::revocation::{RevocationCheck, RevocationUnavailable};
-use wire_mesh_core::domain::tokens::MAX_CHAIN_DEPTH;
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::management::RevocationClaims;
-use wire_mesh_wire::tokens::{CoseSign1, CoseTokenHeaders};
-use wire_mesh_wire::value::CanonicalMap;
+use wire_mesh_kernel::domain::revocation::{RevocationCheck, RevocationUnavailable};
+use wire_mesh_kernel::domain::tokens::MAX_CHAIN_DEPTH;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::management::RevocationClaims;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, CoseTokenHeaders};
+use wire_mesh_kernel::wire::value::CanonicalMap;
 
 use crate::identity_store::CapabilityTokenData;
 
@@ -115,7 +115,7 @@ pub fn collect_token_chain_ids_from_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-/// Fixed wall-clock implementation of `wire_mesh_core::ports::Clock`.
+/// Fixed wall-clock implementation of `wire_mesh_kernel::ports::Clock`.
 #[derive(Clone, Copy, Debug)]
 pub struct FixedClock(pub u64);
 
@@ -125,7 +125,7 @@ impl Clock for FixedClock {
     }
 }
 
-/// Read-only `wire_mesh_core::ports::Identity` verifier using `wire-mesh-core`'s pure
+/// Read-only `wire_mesh_kernel::ports::Identity` verifier using `wire-mesh-core`'s pure
 /// ES256/Ed25519 signature checks and matching TS `verifiesOrRefuses` (crypto parse/import
 /// errors return `Ok(false)` rather than failing with `Malformed`).
 #[derive(Clone, Debug)]
@@ -282,7 +282,7 @@ pub fn block_on_ready<F: Future>(future: F) -> Result<F::Output, &'static str> {
 mod tests {
     use super::*;
     use crate::identity_store::CapabilityTokenData;
-    use wire_mesh_core::adapters::NodeIdentity;
+    use wire_mesh_kernel::adapters::NodeIdentity;
 
     #[test]
     fn capability_token_data_roundtrips_through_cose_sign1() {

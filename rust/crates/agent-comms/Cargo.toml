@@ -33,8 +33,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 tokio-rustls.workspace = true
 toml_edit.workspace = true
 webpki-roots.workspace = true
-wire-mesh-core = { workspace = true, features = ["session", "net", "tls", "websocket"] }
-wire-mesh-wire.workspace = true
+wire-mesh-kernel.workspace = true
+wire-mesh-tokio = { workspace = true, features = ["websocket"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

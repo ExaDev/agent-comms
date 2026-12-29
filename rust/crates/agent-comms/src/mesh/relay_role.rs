@@ -14,7 +14,7 @@ use agent_comms_core::relay_selection::{
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
-use wire_mesh_core::ports::Identity;
+use wire_mesh_kernel::ports::Identity;
 
 use super::hub_link::{HubLink, HubLinkOptions, HubLinkSession, ShouldConnectFn};
 use super::hub_session::{HubSession, HubSessionLinkAdapter};
@@ -596,16 +596,16 @@ mod tests {
     use super::*;
 
     struct DummyIdentity {
-        device: wire_mesh_wire::identity::DeviceId,
-        key: wire_mesh_wire::identity::IdentityKey,
+        device: wire_mesh_kernel::wire::identity::DeviceId,
+        key: wire_mesh_kernel::wire::identity::IdentityKey,
     }
 
     impl DummyIdentity {
         fn new() -> Self {
             Self {
-                device: wire_mesh_wire::identity::DeviceId([0u8; 32]),
-                key: wire_mesh_wire::identity::IdentityKey {
-                    alg: wire_mesh_wire::identity::IdentityKey::ALG_ED25519,
+                device: wire_mesh_kernel::wire::identity::DeviceId([0u8; 32]),
+                key: wire_mesh_kernel::wire::identity::IdentityKey {
+                    alg: wire_mesh_kernel::wire::identity::IdentityKey::ALG_ED25519,
                     public_key: vec![0u8; 32],
                 },
             }
@@ -613,30 +613,33 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl wire_mesh_core::ports::Identity for DummyIdentity {
-        fn device_id(&self) -> &wire_mesh_wire::identity::DeviceId {
+    impl wire_mesh_kernel::ports::Identity for DummyIdentity {
+        fn device_id(&self) -> &wire_mesh_kernel::wire::identity::DeviceId {
             &self.device
         }
 
-        fn identity_key(&self) -> &wire_mesh_wire::identity::IdentityKey {
+        fn identity_key(&self) -> &wire_mesh_kernel::wire::identity::IdentityKey {
             &self.key
         }
 
-        async fn sign(&self, _data: &[u8]) -> Result<Vec<u8>, wire_mesh_core::ports::CoreError> {
+        async fn sign(&self, _data: &[u8]) -> Result<Vec<u8>, wire_mesh_kernel::ports::CoreError> {
             Ok(Vec::new())
         }
 
         async fn verify(
             &self,
-            _key: &wire_mesh_wire::identity::IdentityKey,
+            _key: &wire_mesh_kernel::wire::identity::IdentityKey,
             _message: &[u8],
             _signature: &[u8],
-        ) -> Result<bool, wire_mesh_core::ports::CoreError> {
+        ) -> Result<bool, wire_mesh_kernel::ports::CoreError> {
             Ok(false)
         }
 
-        fn derive_device_id(&self, _public_key: &[u8]) -> wire_mesh_wire::identity::DeviceId {
-            wire_mesh_wire::identity::DeviceId([0u8; 32])
+        fn derive_device_id(
+            &self,
+            _public_key: &[u8],
+        ) -> wire_mesh_kernel::wire::identity::DeviceId {
+            wire_mesh_kernel::wire::identity::DeviceId([0u8; 32])
         }
     }
 

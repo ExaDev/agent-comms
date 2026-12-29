@@ -55,10 +55,10 @@ use agent_comms_types::PeerInfo;
 use js_sys::{Array, Function, JSON, Object, Reflect, Uint8Array};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
-use wire_mesh_core::domain::room_path::{bytes_to_hex, device_id_to_hex};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::introspection::RelayedPeer;
-use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::domain::room_path::{bytes_to_hex, device_id_to_hex};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::introspection::RelayedPeer;
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
 
 use crate::wave2a::{
     js_to_ordered_object, js_to_ordered_value, ordered_value_to_js, prop_get, prop_set,

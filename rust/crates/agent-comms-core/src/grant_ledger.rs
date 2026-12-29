@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use wire_mesh_wire::management::RevocationEntry;
+use wire_mesh_kernel::wire::management::RevocationEntry;
 
 /// Category of capability grant recorded in an account's grant ledger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

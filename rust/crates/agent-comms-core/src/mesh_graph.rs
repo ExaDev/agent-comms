@@ -4,16 +4,16 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use wire_mesh_core::domain::path_trace::build_path_trace_response;
-use wire_mesh_core::domain::room_path::device_id_to_hex;
-use wire_mesh_core::domain::topology::{
+use wire_mesh_kernel::domain::path_trace::build_path_trace_response;
+use wire_mesh_kernel::domain::room_path::device_id_to_hex;
+use wire_mesh_kernel::domain::topology::{
     DirectoryEntry, TOPOLOGY_PEERS_GOSSIP_KEY, TopologyEdge, assemble_topology_graph,
 };
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::introspection::{RelayedPeer, TopologyPeers};
-use wire_mesh_wire::minicbor;
-use wire_mesh_wire::transport::PeerAdvert;
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::introspection::{RelayedPeer, TopologyPeers};
+use wire_mesh_kernel::wire::minicbor;
+use wire_mesh_kernel::wire::transport::PeerAdvert;
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 /// Hex-addressed edge of the assembled mesh connection graph.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -129,14 +129,14 @@ pub fn compute_mesh_graph(directory: &[DirectoryEntry]) -> MeshGraph {
     MeshGraph { nodes, edges }
 }
 
-/// Computes the `path.trace` manage outcome JSON using `wire_mesh_core::domain::path_trace`.
+/// Computes the `path.trace` manage outcome JSON using `wire_mesh_kernel::domain::path_trace`.
 #[must_use]
 pub fn handle_path_trace_request(relayed: bool, relay_hub_address: Option<&str>) -> Value {
     let outcome = build_path_trace_response(relayed, relay_hub_address);
-    let wire_mesh_wire::management::ManageOutcome::Ok(ok) = outcome else {
+    let wire_mesh_kernel::wire::management::ManageOutcome::Ok(ok) = outcome else {
         return json!({ "result": "error", "code": "internal_error" });
     };
-    let Ok(parsed) = wire_mesh_wire::introspection::PathTraceOk::from_ok(&ok) else {
+    let Ok(parsed) = wire_mesh_kernel::wire::introspection::PathTraceOk::from_ok(&ok) else {
         return json!({ "result": "error", "code": "malformed" });
     };
     let mut obj = serde_json::Map::new();
@@ -172,7 +172,7 @@ pub fn not_connected_trace_result() -> Value {
 
 fn parse_device_id_value(val: &Value) -> Option<DeviceId> {
     if let Some(hex) = val.as_str() {
-        return wire_mesh_core::domain::room_path::device_id_from_hex(hex);
+        return wire_mesh_kernel::domain::room_path::device_id_from_hex(hex);
     }
     if let Some(arr) = val.as_array()
         && arr.len() == 32
@@ -192,7 +192,7 @@ fn parse_device_id_value(val: &Value) -> Option<DeviceId> {
 pub fn compute_mesh_graph_from_adverts(known_devices: &[(String, Value)]) -> MeshGraph {
     let mut directory = Vec::with_capacity(known_devices.len());
     for (device_hex, advert) in known_devices {
-        let Some(device) = wire_mesh_core::domain::room_path::device_id_from_hex(device_hex)
+        let Some(device) = wire_mesh_kernel::domain::room_path::device_id_from_hex(device_hex)
             .or_else(|| advert.get("device").and_then(parse_device_id_value))
         else {
             continue;
@@ -264,10 +264,10 @@ fn cbor_value_to_json(val: &CborValue) -> Value {
     }
 }
 
-/// Converts a `wire_mesh_core::domain::path_trace::PathTraceResult` into the TS `MeshTraceResult` JSON object.
+/// Converts a `wire_mesh_kernel::domain::path_trace::PathTraceResult` into the TS `MeshTraceResult` JSON object.
 #[must_use]
 pub fn format_mesh_trace_result_json(
-    result: &wire_mesh_core::domain::path_trace::PathTraceResult,
+    result: &wire_mesh_kernel::domain::path_trace::PathTraceResult,
 ) -> Value {
     let mut local = serde_json::Map::new();
     local.insert("relayed".to_owned(), Value::Bool(result.local.relayed));
@@ -289,7 +289,7 @@ pub fn format_mesh_trace_result_json(
     }
 
     let outcome_val = match &result.outcome {
-        wire_mesh_wire::management::ManageOutcome::Ok(ok) => {
+        wire_mesh_kernel::wire::management::ManageOutcome::Ok(ok) => {
             let mut obj = serde_json::Map::new();
             obj.insert("result".to_owned(), Value::String("ok".to_owned()));
             for (k, v) in ok.extra.iter() {
@@ -297,7 +297,7 @@ pub fn format_mesh_trace_result_json(
             }
             Value::Object(obj)
         }
-        wire_mesh_wire::management::ManageOutcome::Error(err) => {
+        wire_mesh_kernel::wire::management::ManageOutcome::Error(err) => {
             let mut obj = serde_json::Map::new();
             obj.insert("result".to_owned(), Value::String("error".to_owned()));
             obj.insert("code".to_owned(), Value::String(err.code.clone()));
@@ -377,10 +377,10 @@ mod tests {
 
     #[test]
     fn format_mesh_trace_result_serializes_ok_and_error() {
-        use wire_mesh_core::domain::path_trace::{
+        use wire_mesh_kernel::domain::path_trace::{
             PathTraceLocal, PathTraceRemote, PathTraceResult,
         };
-        use wire_mesh_wire::management::{ManageError, ManageOk, ManageOutcome};
+        use wire_mesh_kernel::wire::management::{ManageError, ManageOk, ManageOutcome};
 
         let mut extra = CanonicalMap::new();
         let _ = extra.insert("relayed".to_owned(), CborValue::Bool(true));

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wire_mesh_wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
 
 #[derive(Clone, Debug)]
 struct OutboundSlot {
@@ -126,7 +126,7 @@ impl ElectionSessionsState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_wire::identity::DeviceId;
+    use wire_mesh_kernel::wire::identity::DeviceId;
 
     fn frame(term: u64) -> CoordinatorFrame {
         CoordinatorFrame {

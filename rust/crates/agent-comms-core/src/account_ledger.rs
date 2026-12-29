@@ -14,18 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
-use wire_mesh_core::domain::data_sync::{
+use wire_mesh_kernel::domain::data_sync::{
     handle_data_entries, handle_data_have, handle_data_request, head_seq_for,
 };
-use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
-use wire_mesh_core::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::ports::{Clock, CoreError, KeyValueStorage};
-use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
-use wire_mesh_wire::frame::Frame;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::RevocationEntry;
-use wire_mesh_wire::minicbor::{Decode, Decoder, Encode, Encoder, data::Type};
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::domain::mint::MAX_EXACT_INTEGER;
+use wire_mesh_kernel::domain::room_path::{bytes_to_hex, device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::ports::{Clock, CoreError, KeyValueStorage};
+use wire_mesh_kernel::wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
+use wire_mesh_kernel::wire::frame::Frame;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::RevocationEntry;
+use wire_mesh_kernel::wire::minicbor::{Decode, Decoder, Encode, Encoder, data::Type};
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::account_ledger_crypto::{
     AccountLedgerKeys, LEDGER_IV_BYTES, WRITER_LOG_ID_BYTES, derive_account_ledger_keys,
@@ -1200,7 +1200,7 @@ impl AccountLedger {
                     let _guard = self.lock.lock().await.map_err(AccountLedgerError)?;
                     handle_data_entries(self.storage.as_ref(), entries).await?
                 };
-                if outcome != wire_mesh_core::domain::data_sync::DataEntriesOutcome::Applied {
+                if outcome != wire_mesh_kernel::domain::data_sync::DataEntriesOutcome::Applied {
                     return Ok(None);
                 }
                 let decoded = {
@@ -1456,9 +1456,9 @@ mod tests {
     use crate::host::MemoryHost;
     use crate::identity::generate_identity;
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
-    use wire_mesh_core::adapters::MemoryStorage;
-    use wire_mesh_core::domain::mint::mint_revocation_entry;
-    use wire_mesh_wire::tokens::{CoseSign1, CoseTokenHeaders};
+    use wire_mesh_kernel::adapters::MemoryStorage;
+    use wire_mesh_kernel::domain::mint::mint_revocation_entry;
+    use wire_mesh_kernel::wire::tokens::{CoseSign1, CoseTokenHeaders};
 
     fn make_ledger(
         pem: &str,

@@ -1,6 +1,6 @@
 //! Account ledger directory layout and legacy `user-identity.json` grant migration (`#344`, `#509`).
 
-use wire_mesh_core::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
 
 use crate::account_ledger::{AccountLedger, AccountLedgerError};
 use crate::grant_ledger::GrantKind;
@@ -96,7 +96,7 @@ mod tests {
     use crate::wire_mesh_bridge::{FixedClock, block_on_ready};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use wire_mesh_core::adapters::MemoryStorage;
+    use wire_mesh_kernel::adapters::MemoryStorage;
 
     struct CounterHost(AtomicU64);
     impl LedgerHost for CounterHost {

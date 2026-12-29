@@ -11,7 +11,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use wire_mesh_core::adapters::NodeIdentity;
+use wire_mesh_kernel::adapters::NodeIdentity;
 use zeroize::Zeroize;
 
 use crate::host::Host;
@@ -105,7 +105,7 @@ impl PeerIdentity {
     }
 }
 
-/// Polls an immediate future (such as [`wire_mesh_core::ports::Identity::sign`]) without tokio.
+/// Polls an immediate future (such as [`wire_mesh_kernel::ports::Identity::sign`]) without tokio.
 ///
 /// # Panics
 ///
@@ -694,7 +694,7 @@ pub fn derive_device_id(private_key_pem: &str) -> Result<[u8; 32], IdentityError
 
 #[cfg(test)]
 mod tests {
-    use wire_mesh_core::ports::Identity as WireMeshIdentityPort;
+    use wire_mesh_kernel::ports::Identity as WireMeshIdentityPort;
 
     use super::*;
     use crate::host::MemoryHost;

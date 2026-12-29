@@ -41,10 +41,10 @@ use agent_comms_core::wire_mesh_bridge::{
 };
 use js_sys::{Array, Function, JsString, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
-use wire_mesh_core::domain::mint::MintError;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::management::RevocationClaims;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::domain::mint::MintError;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::management::RevocationClaims;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 
 use crate::wave2a::{
     capability_token_to_js, err_comms, ok_js, parse_capability_token_js, prop_get, prop_set,

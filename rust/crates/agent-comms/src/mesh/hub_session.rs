@@ -14,23 +14,25 @@ use agent_comms_core::room_router::{
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
-use wire_mesh_core::domain::path_trace::{
+use wire_mesh_kernel::domain::path_trace::{
     ManageRequestSender, PathTraceLocal, PathTraceResult, TracePath, trace_path,
 };
-use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_core::domain::relay_client::RelayClient;
-use wire_mesh_core::domain::room_path::device_id_from_hex;
-use wire_mesh_core::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
-use wire_mesh_core::domain::topology::DirectoryEntry;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::room_path::device_id_from_hex;
+use wire_mesh_kernel::domain::topology::DirectoryEntry;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageError, ManageOutcome, RevocationEntry,
+};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CoseSign1};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_tokio::adapters::ChannelTls;
+use wire_mesh_tokio::domain::relay_client::{RelayClient, RelayOptions};
+use wire_mesh_tokio::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
+use wire_mesh_tokio::domain::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
     SessionOptions,
 };
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageError, ManageOutcome, RevocationEntry};
-use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
-use wire_mesh_wire::value::CborValue;
 
 use super::DOMAIN;
 use super::cbor_json::manage_command_to_json;
@@ -53,6 +55,7 @@ pub struct HubSessionDeps {
     pub own_device: DeviceId,
     pub room_join_approval_timeout_ms: u64,
     pub wire_identity: Arc<dyn Identity>,
+    pub channel_tls: Arc<ChannelTls>,
     pub clock: Arc<dyn Clock>,
     pub callbacks: Arc<StdMutex<NativeMeshCallbacks>>,
     pub is_shutting_down: HubBoolFn,
@@ -118,7 +121,7 @@ impl HubSession {
             .map(|act| act.url.clone())
     }
 
-    /// Clones the currently active `wire_mesh_core::Session`, if connected.
+    /// Clones the currently active `wire_mesh_tokio::domain::Session`, if connected.
     #[must_use]
     pub fn current_session(&self) -> Option<Arc<Session>> {
         self.active
@@ -220,7 +223,7 @@ impl HubSession {
 
         let (wrapped_conn, wire_handle) = wrap_hub_connection(raw_conn, self.deps.own_device)?;
 
-        let relay_id = Arc::clone(&self.deps.wire_identity);
+        let channel_tls = Arc::clone(&self.deps.channel_tls);
         let relay_clock = Arc::clone(&self.deps.clock);
         let gossip_cfg = GossipConfig {
             identity: Arc::clone(&self.deps.wire_identity),
@@ -242,14 +245,7 @@ impl HubSession {
         let registry = HandlerRegistry::new().fallback(handler);
         let options = SessionOptions::new()
             .relayed(move |link| {
-                let sender = RelayClient::hello_sender(Arc::clone(&link));
-                let channels = Arc::new(RelayChannels::new(
-                    relay_id,
-                    sender,
-                    relay_clock,
-                    RelayOptions::default(),
-                ));
-                Arc::new(RelayClient::new(link, channels))
+                RelayClient::new(link, channel_tls, relay_clock, RelayOptions::default())
             })
             .gossiping(gossip_cfg)
             .hub_address(url.to_owned());
@@ -372,6 +368,9 @@ impl HubSession {
                     | SessionEvent::CoordinatorClaimed { .. }
                     | SessionEvent::Data { .. }
                     | SessionEvent::RelayedData { .. }
+                    | SessionEvent::DirectPathOpened { .. }
+                    | SessionEvent::DirectPathClosed { .. }
+                    | SessionEvent::ChannelLost { .. }
                     | SessionEvent::Bulk { .. } => {}
                 }
             }
@@ -440,7 +439,7 @@ impl HubSession {
         }
     }
 
-    /// Traces the relayed hop to `peer_device_hex` via `wire_mesh_core::domain::path_trace::trace_path`.
+    /// Traces the relayed hop to `peer_device_hex` via `wire_mesh_kernel::domain::path_trace::trace_path`.
     ///
     /// # Errors
     ///
