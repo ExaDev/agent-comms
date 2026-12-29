@@ -186,8 +186,8 @@ importers:
         specifier: 9.6.1
         version: 9.6.1(react@19.3.0)
       '@orpc/client':
-        specifier: 2.0.0-beta.44
-        version: 2.0.0-beta.44
+        specifier: 2.0.0-beta.55
+        version: 2.0.0-beta.55
       '@orpc/contract':
         specifier: 2.0.0-beta.35
         version: 2.0.0-beta.35
@@ -978,8 +978,8 @@ packages:
   '@orpc/client@2.0.0-beta.42':
     resolution: {integrity: sha512-5UVRiHw9UsOVsfK1EweJoOqDhnseIz1TG4U/pcGe/P6I/yBDafh+ijZ/ZaBrql2hC7PSgEwfCFljEG8IfxVGqA==}
 
-  '@orpc/client@2.0.0-beta.44':
-    resolution: {integrity: sha512-x78eWZACv7Xzc6qGyrG6BvbH9/p6zoG+urnmOo8Vr6U63fnk9yLN4AA0B5n3/Ndb2lA6kmW8fNCyYbqj2DzH7A==}
+  '@orpc/client@2.0.0-beta.55':
+    resolution: {integrity: sha512-N7cCqfA7B6JntDiu35H/Z948gPXAw/dTENgCE28qDHnbtQM8qicIf0lDLKD/CeP/+tIulhKKj1Xym3foP55xQQ==}
 
   '@orpc/contract@2.0.0-beta.35':
     resolution: {integrity: sha512-NjuzRNQAhIeozt3alkOVXrXlTTzgpUo9XDAdt/FPcmSEsUyv4BgJfY19WcIpclqSWv6yO7Wp/i5f4CGmUiGG8A==}
@@ -1032,8 +1032,8 @@ packages:
   '@orpc/shared@2.0.0-beta.42':
     resolution: {integrity: sha512-jPmLnx9ZD39bXOlbCTYdopz/xN9iqGVHZnlo3QDVruRLHN0dUDzcVyfJE38DaBCJs5A6tFYRJTG3BJlO5rM/kw==}
 
-  '@orpc/shared@2.0.0-beta.44':
-    resolution: {integrity: sha512-3R+et5pRqGXJ0GKeU/Xzm+Ia0pgfN7C2Ur01RxvDQmkPnFCfU5XxPWmHq0AmiTbOwt5dV3xpSeP7JTgy8P8A9Q==}
+  '@orpc/shared@2.0.0-beta.55':
+    resolution: {integrity: sha512-lVLkr2lWjTT6McS0Wkip5Kj8PXyDpeJrOnIVBpkFFxKrOQYWj0qazz6jQRY0+WLEN1kDSO6RpwZPcV/w583uhw==}
 
   '@orpc/tanstack-query@2.0.0-beta.42':
     resolution: {integrity: sha512-yLhmDw5Y5JR4mRrdq3J+vWnzF64g4eL63PqHDewvIPu240QQCxMeZLlKY1QPTdHZhE1ytwYnUu43Z+R2G8oCwQ==}
@@ -1341,8 +1341,8 @@ packages:
   '@standard-server/core@0.10.1':
     resolution: {integrity: sha512-LtTjCg2x2FfbExGRdtu5J1biNVyNOfLs1/4zHAh/t0qZlbY+jIIbFYT5BPwbiYjF4o+Va5/JKjrA6uZeOQ184w==}
 
-  '@standard-server/core@0.10.3':
-    resolution: {integrity: sha512-0ZnZg6F+VxqH6jsicQwKrLCKWOblrlLJPRkga7HRadQd+Dx6nLXd2ujcRIceLvSD2Yc/QzX2VGAT/vyc2CG72A==}
+  '@standard-server/core@0.16.0':
+    resolution: {integrity: sha512-5jETsZoqjSuVZh2vV5zfQzcAsl8+6qFZK4tMngk0lm/1u3o2Az36GOjxF24z5grVxrnxSjsLrF+hc9+DwxmwAg==}
 
   '@standard-server/core@0.9.1':
     resolution: {integrity: sha512-wdCAdCH3M/GxNqEnDW/YQnzNz1T5hWuALzjh7lVyWwIZ2i9OBsOp4PFqFDhkAO2erfhOT1zVSrnJn9t8v6LbkQ==}
@@ -1366,8 +1366,8 @@ packages:
   '@standard-server/fetch@0.10.1':
     resolution: {integrity: sha512-YK16ZUjJNRl7BZkqsA9dimTqNgjC/pfhXVcRcox22G1x4hrzTd993JLaQSduJ79g8hEyx0LuMCkjLavumwmonQ==}
 
-  '@standard-server/fetch@0.10.3':
-    resolution: {integrity: sha512-cdRUrxfYjUv7F3rLeq+1y+d1tBNEI7YgMgyAS715p1mCZAKvueA2dDmM/DPQwM7BsjndfX1teDyc5GKmlj4tyw==}
+  '@standard-server/fetch@0.16.0':
+    resolution: {integrity: sha512-oacHxCfyYsc1ooPwvaSRXSivGjm4xVuHXBN03Q1z9uVKuX583FSqmKAaRsh4VjYzIwMep8Ng8mBTZ8xQ7YusQQ==}
 
   '@standard-server/fetch@0.9.1':
     resolution: {integrity: sha512-5bLvjTFXkx2BLZIhTll6orEZcmSmgcz9W2YCm+9UsvQ/DvxCtsWNW+myIyVSOMiTXxs3JpahLUu5vtNTo+5keg==}
@@ -1381,8 +1381,8 @@ packages:
   '@standard-server/peer@0.10.1':
     resolution: {integrity: sha512-M1CXBNKMzCSTq33bNHxvUoGSwjjw6rqA+EJ1Cv6UJZSdAN9GoXQPVkmf1qmpPIDlc+0WhXHPoMbND1pqrblMog==}
 
-  '@standard-server/peer@0.10.3':
-    resolution: {integrity: sha512-ukNYt8+yQM8YoQ9+gC1DtwrKQWVFnNC1PlWy+7+ph8oCPQJE5hvOfDptfVPv5Ho6nDnyXZdtsGAPQkqJhJLNxw==}
+  '@standard-server/peer@0.16.0':
+    resolution: {integrity: sha512-EGUuLbTpa4XvRRqoncpuv09q1t02TMplejN8qGEAVvm+AmdjjAfZz5NqLifKcw+PCwxnoBVb/HOKKDDbOCfN1w==}
 
   '@standard-server/peer@0.9.1':
     resolution: {integrity: sha512-YH/Nfp5WKACs4ohB5rcB/NsD8CvkYJeycx6cHDhYufoLRxtae404j7ttlvmCTPMspnqmC/G2ZizgqYe5U6LelA==}
@@ -1390,8 +1390,8 @@ packages:
   '@standard-server/shared@0.10.1':
     resolution: {integrity: sha512-8OhXcAY13iAtEzprBFDlfOvGVLCrNnf31oiPOJ/aZaR+i2BzT8U7qsUhYU5VPbD++KKfkzsJ7hN2kDlOxJ9C6w==}
 
-  '@standard-server/shared@0.10.3':
-    resolution: {integrity: sha512-2HRC/4SByyIMttPHo6UQznFlgNkZf7lL+5nawzuyaEIFYh6i+UA6D9pSbIx0S4WqvP7iSI2Ec36q3p7OD5qjWw==}
+  '@standard-server/shared@0.16.0':
+    resolution: {integrity: sha512-biBTEcL1dbAOW8ou5DorzWNPmMZyXmu9CpxHd724RbrKvqo91fpzrJrS8QoyGUIr7hbgR8xHqejL6GYM6za6Dw==}
 
   '@standard-server/shared@0.9.1':
     resolution: {integrity: sha512-RVldmIg9j6a0o3IF/LZWc677ukSeBJWmhBr3pvgRq7bO4HymRlf5h7OjEL5rrT/BGTptjLYvw/SEWsiZht4rjA==}
@@ -3455,12 +3455,12 @@ snapshots:
       '@standard-server/fetch': 0.10.1
       '@standard-server/peer': 0.10.1
 
-  '@orpc/client@2.0.0-beta.44':
+  '@orpc/client@2.0.0-beta.55':
     dependencies:
-      '@orpc/shared': 2.0.0-beta.44
-      '@standard-server/core': 0.10.3
-      '@standard-server/fetch': 0.10.3
-      '@standard-server/peer': 0.10.3
+      '@orpc/shared': 2.0.0-beta.55
+      '@standard-server/core': 0.16.0
+      '@standard-server/fetch': 0.16.0
+      '@standard-server/peer': 0.16.0
 
   '@orpc/contract@2.0.0-beta.35':
     dependencies:
@@ -3540,10 +3540,9 @@ snapshots:
       radash: 12.1.1
       type-fest: 5.8.0
 
-  '@orpc/shared@2.0.0-beta.44':
+  '@orpc/shared@2.0.0-beta.55':
     dependencies:
-      '@standard-server/shared': 0.10.3
-      radash: 12.1.1
+      '@standard-server/shared': 0.16.0
       type-fest: 5.10.0
 
   '@orpc/tanstack-query@2.0.0-beta.42(@tanstack/query-core@5.104.5)':
@@ -3747,9 +3746,9 @@ snapshots:
     dependencies:
       '@standard-server/shared': 0.10.1
 
-  '@standard-server/core@0.10.3':
+  '@standard-server/core@0.16.0':
     dependencies:
-      '@standard-server/shared': 0.10.3
+      '@standard-server/shared': 0.16.0
 
   '@standard-server/core@0.9.1':
     dependencies:
@@ -3770,10 +3769,10 @@ snapshots:
       '@standard-server/core': 0.10.1
       '@standard-server/shared': 0.10.1
 
-  '@standard-server/fetch@0.10.3':
+  '@standard-server/fetch@0.16.0':
     dependencies:
-      '@standard-server/core': 0.10.3
-      '@standard-server/shared': 0.10.3
+      '@standard-server/core': 0.16.0
+      '@standard-server/shared': 0.16.0
 
   '@standard-server/fetch@0.9.1':
     dependencies:
@@ -3797,10 +3796,10 @@ snapshots:
       '@standard-server/core': 0.10.1
       '@standard-server/shared': 0.10.1
 
-  '@standard-server/peer@0.10.3':
+  '@standard-server/peer@0.16.0':
     dependencies:
-      '@standard-server/core': 0.10.3
-      '@standard-server/shared': 0.10.3
+      '@standard-server/core': 0.16.0
+      '@standard-server/shared': 0.16.0
 
   '@standard-server/peer@0.9.1':
     dependencies:
@@ -3809,7 +3808,7 @@ snapshots:
 
   '@standard-server/shared@0.10.1': {}
 
-  '@standard-server/shared@0.10.3': {}
+  '@standard-server/shared@0.16.0': {}
 
   '@standard-server/shared@0.9.1': {}
 
