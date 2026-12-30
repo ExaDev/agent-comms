@@ -88,3 +88,30 @@ opt-level = 3
 
 [profile.release.package.salsa20]
 opt-level = 3
+
+[profile.release.package.p256]
+opt-level = 3
+
+[profile.release.package.primeorder]
+opt-level = 3
+
+[profile.release.package.primefield]
+opt-level = 3
+
+[profile.release.package.elliptic-curve]
+opt-level = 3
+
+[profile.release.package.ecdsa]
+opt-level = 3
+
+[profile.release.package.crypto-bigint]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.rfc6979]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
